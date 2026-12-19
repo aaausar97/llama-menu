@@ -2,6 +2,11 @@
 
 Keep the newest five dated entries here. See [README.md](README.md) for setup and checks.
 
+## 2026-12-19 — t_e33ba77d
+
+- Menu and CLI health checks now use cancellable URLSession requests. Occupancy is distinct from readiness; missing metrics no longer show old or zero values. See README for wire assumptions.
+- RED: stalled preflight blocked the menu and the CLI used curl instead of retrying 503. GREEN: `bash tests/check.sh` passed with isolated loopback fixtures, including socket cancellation, gated startup, stale menu results and child ownership. Download curl is unchanged.
+
 ## 2026-12-19 — t_24b535a6
 
 - The app controls only its own child; `llama` and `models serve` share a separate, short-lived CLI supervisor. No name-based stops or legacy server agent unloads. See README for read-only endpoints and stale state recovery.

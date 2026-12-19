@@ -2,10 +2,19 @@
 set -eu
 
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
-helper=${1:-"$root/.build/llama-launch"}
-tmp=$(mktemp -d "${TMPDIR:?}/llama-shell-test.XXXXXXXX")
-tmp=$(cd "$tmp" && pwd -P)
-trap 'rm -rf "$tmp"' EXIT
+if [[ ${1:-} != --fixture ]]; then
+    tmp=$(mktemp -d "${TMPDIR:?}/llama-shell-test.XXXXXXXX")
+    tmp=$(cd "$tmp" && pwd -P)
+    trap 'rm -rf "$tmp"' EXIT
+    cd "$root"
+    xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -D PROBE_TEST -o "$tmp/llama-launch" \
+        LaunchCore.swift OwnedChild.swift ProbeClient.swift llama-launch.swift
+    /usr/bin/python3 tests/fixture.py "$tmp" /bin/bash tests/shell-launch.sh --fixture "$tmp"
+    exit
+fi
+tmp=$2
+helper="$tmp/llama-launch"
+export PREFLIGHT_URL=$REFUSED_URL
 checkout="$tmp/checkout ; [x]"
 installed="$tmp/installed bin"
 mkdir -p "$tmp/bin" "$tmp/home" "$checkout/.build" "$installed"
@@ -44,20 +53,8 @@ if [[ $# == 6 && "$1 $2 $3 $4" == '-L -C - -o' &&
     printf 'fake GGUF\n' > "$5"
     exit
 fi
-[[ "${!#}" == http://127.0.0.1:11434/health ]] || exit 2
-printf 'curl\n' >> "$CONTROL"
-[[ ! -e "$HOME/occupied" ]] || exit 0
-[[ ! -e "$HOME/uncertain" ]] || exit 28
-[[ -e "$CAPTURE" ]] || exit 7
-if [[ ${GATE_READY:-} == yes ]]; then
-    touch "$HOME/waiting"
-    for ((i=0;i<500;i++)); do
-        [[ ! -e "$HOME/ready" ]] || exit 0
-        /bin/sleep .02
-    done
-    exit 28
-fi
-[[ ! -e "$HOME/waiting" ]] || exit 7
+echo 'unexpected curl polling' >> "$CONTROL"
+exit 2
 EOF
 cat > "$LLAMA_SERVER_BIN" <<'EOF'
 #!/bin/bash
@@ -80,7 +77,7 @@ cp "$helper" "$checkout/.build/llama-launch"
 install -m 755 "$root/llama" "$root/models" "$helper" "$installed/"
 
 : > "$CONTROL"
-if llama stop > "$tmp/out" 2>&1; then fail "unowned stop succeeded: $(cat "$CONTROL")"; fi
+if PREFLIGHT_URL=$PROBE_URL llama stop > "$tmp/out" 2>&1; then fail "unowned stop succeeded: $(cat "$CONTROL")"; fi
 [[ ! -s "$CONTROL" ]] || fail 'unowned stop attempted process discovery or control'
 echo 'PASS: unowned stop refuses without legacy control'
 
@@ -115,14 +112,15 @@ endpoint=(--host 127.0.0.1 --port 11434 --sleep-idle-seconds 180)
 llama_default=(-ngl 99 --ctx-size 16384 --batch-size 512 "${common[@]}" --metrics "${endpoint[@]}")
 
 : > "$CONTROL"
-GATE_READY=yes bash "$checkout/llama" start > "$tmp/out" 2> "$tmp/err" &
+touch "$HOME/gate"
+bash "$checkout/llama" start > "$tmp/out" 2> "$tmp/err" &
 starting=$!
 for ((i=0;i<250;i++)); do
     [[ ! -e "$HOME/waiting" ]] || break
     /bin/sleep .02
 done
-[[ -e "$HOME/waiting" ]] || fail 'startup did not reach gated readiness probe'
-offline=$(llama status)
+[[ -e "$HOME/waiting" ]] || { cat "$CONTROL" "$tmp/err"; fail 'startup did not retry loading and reach gated readiness probe'; }
+offline=$(PROBE_URL=$REFUSED_URL llama status)
 touch "$HOME/occupied"
 online=$(llama status)
 current=$(models current)
@@ -130,7 +128,7 @@ listing=$(models list)
 rm "$HOME/occupied"
 touch "$HOME/ready"
 wait "$starting" || { cat "$tmp/err"; fail start; }
-rm "$HOME/waiting" "$HOME/ready"
+rm "$HOME/gate" "$HOME/loading" "$HOME/waiting" "$HOME/ready"
 owned=$(llama status)
 LLAMA_SERVER_BIN=/missing llama stop || fail 'custom child not stopped across invocations'
 [[ $(<"$STOPPED") == stopped ]] || fail 'wrong child stopped'
@@ -179,7 +177,7 @@ done
 echo 'PASS: installed models serve: exact/partial/HF slug resolution, exact argv and quiet background'
 llama stop
 [[ $(wc -l < "$STOPPED") -eq 5 ]] || fail 'wrappers did not replace each other'
-if grep -v '^curl$' "$CONTROL"; then fail 'blanket process control'; fi
+if grep -v '^health$' "$CONTROL"; then fail 'blanket process control or curl polling'; fi
 echo 'PASS: shared ownership, custom executable, no blanket control'
 
 refuse() {
@@ -219,14 +217,13 @@ for report in 'llama status' 'models list' 'models current'; do
     output=$($report)
     [[ $output == *external/unverified* && $output != *PID:* && $output != *'● running'* ]] || fail "guessed external identity: $output"
 done
-refuse llama start
+PREFLIGHT_URL=$PROBE_URL refuse llama start
 refuse llama restart
 refuse llama stop
-refuse models serve "$model"
+PREFLIGHT_URL=$PROBE_URL refuse models serve "$model"
 rm "$HOME/occupied"
-touch "$HOME/uncertain"
-refuse llama start
-rm "$HOME/uncertain"
+PREFLIGHT_URL=$PROBE_URL/stall refuse llama start
+[[ -e "$tmp/stall" ]] || fail 'timeout probe never reached fixture'
 touch "$tmp/external.release"
 wait "$foreign"
 [[ ! -e "$tmp/foreign-term" && ! -e "$CAPTURE" ]] || fail 'external endpoint adopted'
@@ -248,7 +245,7 @@ rm "$CAPTURE.release"
 refuse llama stop
 refuse llama restart
 touch "$HOME/occupied"
-refuse llama start
+PREFLIGHT_URL=$PROBE_URL refuse llama start
 rm "$HOME/occupied"
 [[ ! -e "$CAPTURE" ]] || fail 'implicit replacement or missing preflight'
 echo 'PASS: reaped exits allow fresh start only after preflight'
@@ -324,7 +321,7 @@ expect_launch_failure() {
     local expected=$1
     shift
     : > "$CONTROL"
-    if "$@" > "$tmp/out" 2> "$tmp/err"; then fail "accepted invalid launch: $*"; fi
+    if PREFLIGHT_URL=$PROBE_URL "$@" > "$tmp/out" 2> "$tmp/err"; then fail "accepted invalid launch: $*"; fi
     grep -Fq -- "$expected" "$tmp/err" || { cat "$tmp/err" >&2; fail "missing error: $expected"; }
     [[ ! -s "$CONTROL" && ! -e "$CAPTURE" ]] || fail "side effects before validating: $*"
 }

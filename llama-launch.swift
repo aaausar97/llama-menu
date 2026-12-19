@@ -89,8 +89,16 @@ private struct Snapshot: Codable {
 
 private struct SnapshotBusy: Error {}
 
-private func report(_ command: String) {
-    let endpoint = Endpoint.probe(curl: "/usr/bin/env")
+#if PROBE_TEST
+private let probe = ProbeClient(baseURL: URL(string: ProcessInfo.processInfo.environment["PROBE_URL"]!)!)
+private let preflight = ProbeClient(baseURL: URL(string: ProcessInfo.processInfo.environment["PREFLIGHT_URL"]!)!)
+#else
+private let probe = ProbeClient(baseURL: URL(string: "http://\(LaunchCore.host):\(LaunchCore.port)")!)
+private let preflight = probe
+#endif
+
+private func report(_ command: String) async {
+    let health = await probe.health()
     var path = ""
     let message: String
     do {
@@ -99,16 +107,15 @@ private func report(_ command: String) {
         let model = (snapshot.path as NSString).lastPathComponent
         let ram = snapshot.megabytes.map { "\($0) MB" } ?? "unavailable"
         let mode = snapshot.speculative ? "speculative decoding" : "standard"
-        let health = endpoint == .occupied ? "responding" : "not ready"
         message = command == "current" ? model :
-            "CLI server (\(health))\nPID: \(snapshot.pid)  RAM: \(ram)\nMode: \(mode)\nModel: \(model)"
+            "CLI server (\(health.message))\nPID: \(snapshot.pid)  RAM: \(ram)\nMode: \(mode)\nModel: \(model)"
     } catch is SnapshotBusy {
         message = "CLI ownership busy (status unknown)"
     } catch {
-        switch endpoint {
-        case .occupied: message = "Endpoint responding (external/unverified)"
+        switch health.endpoint {
+        case .occupied: message = "Endpoint responding (external/unverified): \(health.message)"
         case .unavailable: message = "Not running"
-        case .uncertain: message = "Endpoint status unknown"
+        case .uncertain: message = "Endpoint status unknown: \(health.message)"
         }
     }
     if command == "list-status" {
@@ -179,7 +186,7 @@ private func openDirectory(create: Bool, exclusive: Bool) throws -> Int32 {
     return directory
 }
 
-private func control(_ plan: LaunchPlan?, quiet: Bool = false, restart: Bool = false) throws {
+private func control(_ plan: LaunchPlan?, quiet: Bool = false, restart: Bool = false) async throws {
     let directory = try openDirectory(create: plan != nil && !restart, exclusive: true)
     defer { close(directory) }
 
@@ -206,8 +213,9 @@ private func control(_ plan: LaunchPlan?, quiet: Bool = false, restart: Bool = f
         guard unlinkat(directory, "owner", 0) == 0 else { throw unavailable }
     } else if errno != ENOENT || restart || plan == nil { throw unavailable }
     guard let plan else { return }
-    guard Endpoint.probe(curl: "/usr/bin/env") == .unavailable else {
-        throw LaunchFailure("Endpoint occupied or unavailable for inspection; not starting")
+    let initial = await preflight.health()
+    guard initial.endpoint == .unavailable else {
+        throw LaunchFailure("Endpoint occupied or unavailable for inspection (\(initial.message)); not starting")
     }
 
     let fd = openat(directory, "owner", flags | O_CREAT | O_EXCL | O_EXLOCK, 0o600)
@@ -229,7 +237,8 @@ private func control(_ plan: LaunchPlan?, quiet: Bool = false, restart: Bool = f
     guard try live(current) == .running else { throw unavailable }
     let attempts = quiet ? 20 : 15
     for attempt in 1...attempts {
-        let ready = Endpoint.probe(curl: "/usr/bin/env") == .occupied
+        let health = await probe.health()
+        let ready = health == .ready
         guard try live(current) == .running else { throw unavailable }
         if ready || attempt == attempts {
             // Require a fresh waitpid after the probe, not a cached live byte.
@@ -237,16 +246,16 @@ private func control(_ plan: LaunchPlan?, quiet: Bool = false, restart: Bool = f
             let limit = DispatchTime.now() + 2
             while try live(current) == .check && DispatchTime.now() < limit { usleep(25_000) }
             guard try live(current) == .running else { throw unavailable }
-            print(ready ? "Server ready on http://\(LaunchCore.host):\(LaunchCore.port)" : "Server still loading")
+            print(ready ? "Server ready on http://\(LaunchCore.host):\(LaunchCore.port)" : "Server still loading (\(health.message))")
             return
         }
-        sleep(1)
+        try await Task.sleep(for: .seconds(1))
     }
 }
 
 @main
 struct LaunchHelper {
-    static func main() {
+    static func main() async {
         let args = Array(CommandLine.arguments.dropFirst())
         let environment = LaunchEnvironment()
         do {
@@ -257,8 +266,8 @@ struct LaunchHelper {
                 FileHandle.standardOutput.write(Data((try environment.serverExecutable() + "\0").utf8))
             case "supervise" where args.count >= 2:
                 try supervise(LaunchPlan(executable: args[1], arguments: Array(args.dropFirst(2))))
-            case "status", "current", "list-status": report(args[0])
-            case "stop": try control(nil)
+            case "status", "current", "list-status": await report(args[0])
+            case "stop": try await control(nil)
             case "start", "restart":
                 let draft = args.dropFirst().first == "spec" ? LaunchCore.defaultDraft : nil
                 let plan = try LaunchCore.plan(.llama, model: LaunchCore.defaultModel, draft: draft, environment: environment)
@@ -267,11 +276,11 @@ struct LaunchHelper {
                 } else {
                     print("Starting (no speculative decoding)...")
                 }
-                try control(plan, restart: args.first == "restart")
+                try await control(plan, restart: args.first == "restart")
             case "models-serve" where args.count == 2:
                 let plan = try LaunchCore.plan(.modelsServe, model: args[1], environment: environment)
                 print("Serving: \(args[1])")
-                try control(plan, quiet: true)
+                try await control(plan, quiet: true)
             default: throw LaunchFailure("Invalid launch command")
             }
         } catch {

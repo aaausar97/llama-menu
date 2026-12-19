@@ -1,25 +1,5 @@
 import Foundation
 
-enum Endpoint {
-    case occupied, unavailable, uncertain
-
-    static func probe(curl: String) -> Endpoint {
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: curl)
-        task.arguments = (curl == "/usr/bin/env" ? ["curl"] : []) +
-            ["-q", "-s", "--noproxy", "*", "--max-time", "2", "http://\(LaunchCore.host):\(LaunchCore.port)/health"]
-        task.standardOutput = FileHandle.nullDevice
-        task.standardError = FileHandle.nullDevice
-        do { try task.run(); task.waitUntilExit() } catch { return .uncertain }
-        guard task.terminationReason == .exit else { return .uncertain }
-        switch task.terminationStatus {
-        case 0: return .occupied
-        case 7: return .unavailable
-        default: return .uncertain
-        }
-    }
-}
-
 // Confined to one caller (the menu's main thread or the supervisor loop).
 // Never hand this PID to Foundation.Process or a second waiter. With normal
 // SIGCHLD semantics an exit between waitpid and kill leaves a zombie, not a

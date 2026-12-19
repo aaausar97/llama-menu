@@ -205,7 +205,7 @@ llama-menu displays real-time performance data with near-zero overhead:
 - `Generated: 847 tokens` — total tokens generated this session
 - `Decodes: 971` — total decode iterations
 
-Metrics are polled every 5 seconds from llama-server's native `/metrics` endpoint.
+The menu checks health every 5 seconds and reads `/metrics` only for its own ready server. Checks don't overlap. Missing measurements and failed metrics requests show **unavailable**, not zero or an earlier sample.
 
 ## Menu Bar App Usage
 
@@ -363,6 +363,7 @@ llama status             # Check health and CLI child details
 - `llama` and `models serve` share one CLI owner per user and home directory. Either launch command can replace that owner's server. `llama stop` and `llama restart` require a live CLI owner, even if `LLAMA_SERVER_BIN` has since changed. A small `llama-launch` supervisor runs only for the lifetime of the CLI child; it isn't an installed service.
 - `llama status`, `models list` and `models current` report the CLI supervisor's model, not a guess from process names. Status and list include the owned PID, mode and RAM when available. Without a verified CLI owner, a responding endpoint is **external/unverified**, including GUI and legacy launch-agent servers.
 - Servers started elsewhere are read-only. If the default endpoint already responds, or the preflight probe is inconclusive, start is refused. Stop the server from its original controller first. Custom Flags don't change which endpoint the app checks.
+- Any HTTP reply means the port is occupied, including redirects, authentication errors and loading responses. Checks don't follow redirects. Only a failed connection to the fixed loopback address permits launch; a timeout does not. Readiness requires both a live owned child and a successful health response.
 - Replacements validate the launch plan first and wait for the owned child to exit. A busy controller, lost ownership or a three-second stop timeout blocks replacement; there's no forced kill. An interrupted stop can still finish, but won't start a replacement.
 - Once the supervisor confirms the child exited, use `llama start` or `models serve` again, even after a late stop.
 - CLI control uses a private `$HOME/.llama-menu` directory (0700) and `owner` file (0600). Use a real, non-symlinked home directory. Damaged state or a supervisor crash without a confirmed exit blocks control. Remove stale `owner` only after independently confirming both the supervisor and server have exited. Never bypass a busy or slow stop.
@@ -380,10 +381,19 @@ All generated launches include `--metrics` and bind to `127.0.0.1:11434`. With C
 ```bash
 bash build.sh                    # .build/llama-menu.app and .build/llama-launch
 bash models list                 # wrappers in the checkout use .build/llama-launch
-bash tests/check.sh              # temporary build, core tests, fake-server shell tests
+bash tests/check.sh              # temporary build, core, HTTP, menu and shell regressions
 ```
 
 `bash setup.sh` builds both Swift executables for macOS 14+ and installs the newly built app to `/Applications/llama-menu.app` and `llama`, `models`, and their sibling `llama-launch` to `/usr/local/bin`. The installed CLI does not need Swift build tools. The tracked app binary is not used for the source install. Setup, the rebuilt app and both wrappers leave the legacy launch agent untouched.
+
+Tests use macOS `sandbox-exec`, system Python 3 and temporary files under `TMPDIR`. The test-only CLI helper checks ephemeral loopback ports, not the configured server. Menu tests exercise menu items and fake children without launching the app. No model or live server is required.
+
+### llama.cpp response assumptions
+
+- `GET /health`: HTTP 200 with `{"status":"ok"}` means ready; 503 means loading. A malformed success body isn't ready.
+- `GET /metrics`: Prometheus text, one sample per series. Rates are `llamacpp:predicted_tokens_seconds` and `llamacpp:prompt_tokens_seconds`. Counts are `llamacpp:tokens_predicted_total`, `llamacpp:prompt_tokens_total` and `llamacpp:n_decode_total`; whole values can use decimal or exponent notation.
+- The read-only client also understands `/v1/models` (`data[].id` verbatim), `/props` (`model_path`, `total_slots`, `default_generation_settings.n_ctx`) and `/slots` (array of slot IDs with optional `n_ctx` and `is_processing`). The menu doesn't poll these routes or enable slots.
+- HTTP 401/403 indicate authentication problems; 404/405/501 indicate unsupported routes. For metrics and slots, an explicit `not_supported_error` or “This server does not support … endpoint” error also means disabled, not a generic server failure.
 
 See [MAINTENANCE.md](MAINTENANCE.md) for the handoff and check history.
 

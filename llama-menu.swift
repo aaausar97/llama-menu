@@ -3,6 +3,7 @@
 import Cocoa
 import Foundation
 
+@MainActor
 class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem!
     private var child: OwnedChild?
@@ -10,7 +11,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var external = false
     var currentModel: String = ""
     var isRunning: Bool { child != nil }
-    var modelLoaded: Bool = false
+    private var lastHealth: Health?
+    var modelLoaded: Bool { isRunning && lastHealth == .ready }
     var lastActivity: Date = Date()
     var customFlags: [String] = []
 
@@ -18,16 +20,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var useSpeculative: Bool = false
     var draftModel: String = ""
 
-    // Metrics
-    var tokensPerSecond: Double = 0
-    var promptTokensPerSecond: Double = 0
-    var totalTokensGenerated: Int = 0
-    var totalPromptTokens: Int = 0
-    var nDecodeCalls: Int = 0
-    var metricsGenItem: NSMenuItem?
-    var metricsPromptItem: NSMenuItem?
-    var metricsTotalItem: NSMenuItem?
-    var metricsDecodeItem: NSMenuItem?
+    private var metrics: Metrics?
+    private var polling: Task<Void, Never>?
+    private lazy var client = ProbeClient(baseURL: URL(string: serverURL)!)
 
     let launchEnvironment = LaunchEnvironment()
     var modelsDir: String { launchEnvironment.modelsDirectory }
@@ -78,64 +73,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func ctx(_ v: Int) -> String { v >= 1024 ? "\(v/1024)K" : "\(v)" }
 
-    // ─── METRICS ──────────────────────────────────────────────────────────────────
-
-    func updateMetricsMenu() {
-        // This will be called from updateMenu to refresh metrics display
-        // The actual menu items are updated via tags
-    }
-
-    func fetchMetrics() {
-        guard isRunning && modelLoaded else {
-            if tokensPerSecond > 0 || promptTokensPerSecond > 0 {
-                tokensPerSecond = 0; promptTokensPerSecond = 0
-                DispatchQueue.main.async { [weak self] in self?.updateMenu() }
-            }
-            return
-        }
-        let generation = child
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-        task.arguments = ["-s", "--max-time", "2", "\(serverURL)/metrics"]
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = pipe
-        do {
-            try task.run()
-            task.waitUntilExit()
-            guard child === generation, modelLoaded, task.terminationStatus == 0,
-                  let data = try? pipe.fileHandleForReading.readDataToEndOfFile(),
-                  let output = String(data: data, encoding: .utf8) else { return }
-            var newGenTps: Double = 0
-            var newPromptTps: Double = 0
-            for line in output.components(separatedBy: "\n") {
-                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.hasPrefix("llamacpp:predicted_tokens_seconds") {
-                    let parts = trimmed.components(separatedBy: " ")
-                    if parts.count >= 2, let val = Double(parts[1]) { newGenTps = val }
-                } else if trimmed.hasPrefix("llamacpp:prompt_tokens_seconds") {
-                    let parts = trimmed.components(separatedBy: " ")
-                    if parts.count >= 2, let val = Double(parts[1]) { newPromptTps = val }
-                } else if trimmed.hasPrefix("llamacpp:tokens_predicted_total") {
-                    let parts = trimmed.components(separatedBy: " ")
-                    if parts.count >= 2, let val = Int(parts[1]) { totalTokensGenerated = val }
-                } else if trimmed.hasPrefix("llamacpp:prompt_tokens_total") {
-                    let parts = trimmed.components(separatedBy: " ")
-                    if parts.count >= 2, let val = Int(parts[1]) { totalPromptTokens = val }
-                } else if trimmed.hasPrefix("llamacpp:n_decode_total") {
-                    let parts = trimmed.components(separatedBy: " ")
-                    if parts.count >= 2, let val = Int(parts[1]) { nDecodeCalls = val }
-                }
-            }
-            let changed = abs(newGenTps - tokensPerSecond) > 0.5 || abs(newPromptTps - promptTokensPerSecond) > 0.5
-            tokensPerSecond = newGenTps
-            promptTokensPerSecond = newPromptTps
-            if changed {
-                DispatchQueue.main.async { [weak self] in self?.updateMenu() }
-            }
-        } catch { return }
-    }
-
     // ─── LIFECYCLE ───────────────────────────────────────────────────────────────
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -144,8 +81,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.font = NSFont.systemFont(ofSize: 14)
         updateMenu()
         Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-            self?.checkHealth()
-            self?.fetchMetrics()
+            MainActor.assumeIsolated { self?.checkHealth() }
         }
     }
 
@@ -164,12 +100,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let statusTitle: String
         if child?.stopping == true {
             statusTitle = "Stopping..."
+        } else if changing {
+            statusTitle = "Checking endpoint..."
         } else if external {
-            statusTitle = "External server (read-only)"
-        } else if isRunning && modelLoaded {
-            if tokensPerSecond > 0 {
-                statusTitle = String(format: "● %@ ~%.0f tok/s", currentModel, tokensPerSecond)
-            } else if promptTokensPerSecond > 0 {
+            statusTitle = "External server (read-only): \(lastHealth?.message ?? "unknown")"
+        } else if modelLoaded {
+            if let rate = metrics?.generationRate, rate > 0 {
+                statusTitle = String(format: "● %@ ~%.0f tok/s", currentModel, rate)
+            } else if let rate = metrics?.promptRate, rate > 0 {
                 statusTitle = "● \(currentModel) reading..."
             } else {
                 let idleMin = Int(Date().timeIntervalSince(lastActivity) / 60)
@@ -177,7 +115,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 statusTitle = "● \(currentModel)\(idleStr)"
             }
         } else if isRunning {
-            statusTitle = "● \(currentModel) loading..."
+            statusTitle = "● \(currentModel) \(lastHealth?.message ?? "loading")..."
+        } else if let lastHealth, lastHealth.endpoint == .uncertain {
+            statusTitle = "Endpoint status unknown: \(lastHealth.message)"
         } else {
             statusTitle = "○ Stopped"
         }
@@ -267,10 +207,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Metrics submenu
         let metricsMenu = NSMenu(title: "Metrics")
-        metricsGenItem = NSMenuItem(title: String(format: "Gen: %.0f tok/s", tokensPerSecond), action: nil, keyEquivalent: ""); metricsMenu.addItem(metricsGenItem!)
-        metricsPromptItem = NSMenuItem(title: String(format: "Prompt: %.0f tok/s", promptTokensPerSecond), action: nil, keyEquivalent: ""); metricsMenu.addItem(metricsPromptItem!)
-        metricsTotalItem = NSMenuItem(title: String(format: "Generated: %d tokens", totalTokensGenerated), action: nil, keyEquivalent: ""); metricsMenu.addItem(metricsTotalItem!)
-        metricsDecodeItem = NSMenuItem(title: String(format: "Decodes: %d", nDecodeCalls), action: nil, keyEquivalent: ""); metricsMenu.addItem(metricsDecodeItem!)
+        func measurement(_ label: String, _ value: String?) {
+            metricsMenu.addItem(withTitle: "\(label): \(value ?? "unavailable")", action: nil, keyEquivalent: "")
+        }
+        measurement("Gen", metrics?.generationRate.map { String(format: "%.0f tok/s", $0) })
+        measurement("Prompt", metrics?.promptRate.map { String(format: "%.0f tok/s", $0) })
+        measurement("Generated", metrics?.generated.map { "\($0) tokens" })
+        measurement("Decodes", metrics?.decodes.map(String.init))
         let metricsItem = NSMenuItem(title: "📊 Metrics", action: nil, keyEquivalent: "")
         metricsItem.submenu = metricsMenu; adv.addItem(metricsItem)
 
@@ -325,7 +268,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func resetAll() {
         settings.reset()
         useSpeculative = false; draftModel = ""; customFlags = []
-        tokensPerSecond = 0; promptTokensPerSecond = 0; totalTokensGenerated = 0; totalPromptTokens = 0; nDecodeCalls = 0
+        metrics = nil
         updateMenu()
     }
 
@@ -380,48 +323,43 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func start(_ plan: LaunchPlan, model: String, flags: [String]) {
+        cancelPolling()
         changing = true
-        defer { changing = false; updateMenu() }
-        let endpoint = probe()
-        external = endpoint == .occupied
-        guard endpoint == .unavailable else {
-            sa("Not starting", "Endpoint occupied or unavailable for inspection.")
-            return
-        }
-        do {
-            let launched = try OwnedChild(plan)
-            child = launched
-            currentModel = model
-            customFlags = flags
-            lastActivity = Date()
-            poll(launched, attempts: 60)
-        } catch { sa("Failed", error.localizedDescription) }
-    }
-
-    private func poll(_ launched: OwnedChild, attempts: Int) {
-        DispatchQueue.global().async { [weak self] in
-            let ready = self?.probe() == .occupied
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.child === launched, !launched.stopping, !self.modelLoaded else { return }
-                guard launched.running else { self.clearChild(); return }
-                if ready {
-                    self.modelLoaded = true
-                    self.updateMenu()
-                } else if attempts > 1 {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-                        guard self?.child === launched, !launched.stopping else { return }
-                        self?.poll(launched, attempts: attempts - 1)
-                    }
-                } else {
-                    self.sa("Timeout", "Server is not responding")
-                }
+        updateMenu()
+        polling = Task {
+            let initial = await health()
+            guard !Task.isCancelled else { return }
+            changing = false
+            polling = nil
+            guard initial.endpoint == .unavailable else {
+                showEndpoint(initial)
+                sa("Not starting", "Endpoint occupied or unavailable for inspection: \(initial.message).")
+                return
+            }
+            do {
+                child = try OwnedChild(plan)
+                currentModel = model
+                customFlags = flags
+                lastActivity = Date()
+                updateMenu()
+                schedulePoll(attempts: 60)
+            } catch {
+                updateMenu()
+                sa("Failed", error.localizedDescription)
             }
         }
     }
 
+    private func cancelPolling() {
+        polling?.cancel()
+        polling = nil
+        lastHealth = nil
+        metrics = nil
+    }
+
     private func clearChild() {
-        child = nil; modelLoaded = false
-        tokensPerSecond = 0; promptTokensPerSecond = 0; totalTokensGenerated = 0; totalPromptTokens = 0; nDecodeCalls = 0
+        cancelPolling()
+        child = nil
         updateMenu()
     }
 
@@ -435,10 +373,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         changing = true
-        modelLoaded = false
+        cancelPolling()
         updateMenu()
         let deadline = DispatchTime.now() + 3
-        func waitForExit() {
+        @MainActor func waitForExit() {
             guard child === owned else { return }
             if !owned.running {
                 changing = false
@@ -449,10 +387,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 sa("Stop timed out", "The server is still stopping.")
                 completion(false)
             } else {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: waitForExit)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { waitForExit() }
             }
         }
-        DispatchQueue.main.async(execute: waitForExit)
+        DispatchQueue.main.async { waitForExit() }
     }
 
     @objc func stopServer() { stop { _ in } }
@@ -465,8 +403,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func prepareToQuit(reply: @escaping (Bool) -> Void) -> NSApplication.TerminateReply {
+        if !isRunning {
+            cancelPolling()
+            changing = false
+            return .terminateNow
+        }
         guard !changing, child?.stopping != true else { return .terminateCancel }
-        guard isRunning else { return .terminateNow }
         stop { stopped in
             // A successful stop already completes asynchronously. Reply before
             // a new menu action can launch another child.
@@ -476,24 +418,53 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
 
-    func probe() -> Endpoint { Endpoint.probe(curl: "/usr/bin/curl") }
+    func health() async -> Health { await client.health() }
+    func fetchMetrics() async throws -> Metrics { try await client.metrics() }
+
+    private func showEndpoint(_ result: Health) {
+        if result.endpoint != .uncertain { external = result.endpoint == .occupied }
+        lastHealth = result
+        updateMenu()
+    }
 
     @objc func checkHealth() {
         guard !changing else { return }
         if let owned = child, !owned.running { clearChild() }
-        if child?.stopping == true { return }
-        let generation = child
-        let result = probe()
-        guard !changing, child === generation else { return }
-        if let owned = generation {
-            guard owned.running else { clearChild(); return }
-            guard modelLoaded != (result == .occupied) else { return }
-            modelLoaded = result == .occupied
-        } else {
-            guard result != .uncertain, external != (result == .occupied) else { return }
-            external = result == .occupied
+        guard child?.stopping != true, polling == nil else { return }
+        schedulePoll(attempts: 1)
+    }
+
+    private func schedulePoll(attempts: Int) {
+        polling = Task { [child] in
+            // A cancelled generation must never release its successor's reservation.
+            defer { if !Task.isCancelled { polling = nil } }
+            for attempt in 1...attempts {
+                let result = await health()
+                guard !Task.isCancelled, self.child === child else { return }
+                guard let child else {
+                    if lastHealth != result { showEndpoint(result) }
+                    return
+                }
+                guard child.running else { clearChild(); return }
+                if lastHealth != result {
+                    lastHealth = result
+                    metrics = nil
+                    updateMenu()
+                }
+                if result == .ready {
+                    let sample = try? await fetchMetrics()
+                    guard !Task.isCancelled, self.child === child else { return }
+                    guard child.running else { clearChild(); return }
+                    if metrics != sample { metrics = sample; updateMenu() }
+                    return
+                }
+                if attempt < attempts {
+                    do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                } else if attempts > 1 {
+                    sa("Timeout", "Server not ready: \(result.message).")
+                }
+            }
         }
-        updateMenu()
     }
 
     func sa(_ t: String, _ m: String) { DispatchQueue.main.async { let a = NSAlert(); a.messageText = t; a.informativeText = m; a.runModal() } }

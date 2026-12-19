@@ -1,0 +1,22 @@
+#!/bin/bash
+# Build both Swift executables without writing into the tracked app bundle.
+set -eu
+
+root=$(cd -- "$(dirname -- "$0")" && pwd)
+out=${1:-"$root/.build"}
+mkdir -p "$out"
+out=$(cd -- "$out" && pwd)
+if [[ "$out/llama-menu.app" -ef "$root/llama-menu.app" ]]; then
+    echo 'build.sh: output must not be the tracked app bundle' >&2
+    exit 1
+fi
+if ! xcrun --find swiftc >/dev/null; then
+    echo 'build.sh: install Xcode or Xcode Command Line Tools (xcode-select --install).' >&2
+    exit 1
+fi
+
+target="$(uname -m)-apple-macosx14.0"
+xcrun swiftc -target "$target" -o "$out/llama-launch" "$root/LaunchCore.swift" "$root/llama-launch.swift"
+ditto "$root/llama-menu.app" "$out/llama-menu.app"
+xcrun swiftc -target "$target" -o "$out/llama-menu.app/Contents/MacOS/llama-menu" \
+    "$root/LaunchCore.swift" "$root/llama-menu.swift" -framework Cocoa

@@ -10,55 +10,40 @@
 
 set -e
 
-MODEL="/Users/ausarmundra/.models/Qwen_Qwen3.5-9B-Q4_K_M.gguf"
-DRAFT="/Users/ausarmundra/.models/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
-COMMON_FLAGS=(
-    -ngl 99
-    --ctx-size 16384
-    --batch-size 512
-    --threads 8
-    --cache-type-k q8_0
-    --cache-type-v q8_0
-    -fa auto
-    --tools all
-    --jinja
-    --host 127.0.0.1
-    --port 11434
-    --sleep-idle-seconds 180
-)
-
 cmd="${1:-status}"
 shift || true
 
 case "$cmd" in
     start)
-        # Kill any running server
-        launchctl unload ~/Library/LaunchAgents/com.llama.server.plist 2>/dev/null
+        script_dir=$(dirname -- "$0")
+        helper="$script_dir/llama-launch"
+        if [[ ! -x "$helper" ]]; then helper="$script_dir/.build/llama-launch"; fi
+        if [[ ! -x "$helper" ]]; then
+            echo "llama: llama-launch helper missing; run bash build.sh in the checkout or reinstall." >&2
+            exit 1
+        fi
+
+        profile=(llama)
+        if [[ "${1:-}" == spec ]]; then profile+=(spec); fi
+        # The helper validates before emitting executable + argv as NUL-delimited fields.
+        server=()
+        while IFS= read -r -d '' field; do server+=("$field"); done < <("$helper" "${profile[@]}")
+        [[ ${#server[@]} -gt 0 ]] || exit 1
+
+        # Keep the legacy unload for existing installations; a fresh install has no agent.
+        launchctl unload ~/Library/LaunchAgents/com.llama.server.plist 2>/dev/null || true
         kill $(pgrep -f "llama-server") 2>/dev/null || true
         sleep 2
 
-        if [ "$1" = "spec" ]; then
-            if [ ! -f "$DRAFT" ]; then
-                echo "✗ Draft model not found: $DRAFT"
-                echo "  Download a small Qwen3.5 GGUF into ~/models/ first"
-                exit 1
-            fi
+        if [[ "${1:-}" == spec ]]; then
             echo "Starting WITH speculative decoding..."
-            echo "  Main:  $(basename $MODEL)"
-            echo "  Draft: $(basename $DRAFT)"
-            /opt/homebrew/bin/llama-server \
-                -m "$MODEL" \
-                --spec-draft-model "$DRAFT" \
-                --spec-draft-type-k q8_0 \
-                --spec-draft-type-v q8_0 \
-                --spec-type draft-simple \
-                "${COMMON_FLAGS[@]}" &
+            # The plan begins with executable, -m <path>, --spec-draft-model <path>.
+            echo "  Main:  ${server[2]##*/}"
+            echo "  Draft: ${server[4]##*/}"
         else
             echo "Starting (no speculative decoding)..."
-            /opt/homebrew/bin/llama-server \
-                -m "$MODEL" \
-                "${COMMON_FLAGS[@]}" &
         fi
+        "${server[@]}" &
 
         # Wait for server to be ready
         for i in $(seq 1 15); do
@@ -73,7 +58,7 @@ case "$cmd" in
 
     stop)
         echo "Stopping..."
-        launchctl unload ~/Library/LaunchAgents/com.llama.server.plist 2>/dev/null
+        launchctl unload ~/Library/LaunchAgents/com.llama.server.plist 2>/dev/null || true
         kill $(pgrep -f "llama-server") 2>/dev/null || true
         sleep 1
         echo "✓ Stopped"

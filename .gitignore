@@ -1,6 +1,7 @@
 .DS_Store
 *.log
 llama-menu-bin
+/.build/
 *.icns
 *.png
 gen-icon.swift

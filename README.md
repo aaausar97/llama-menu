@@ -86,6 +86,7 @@ Open Web Chat  Refresh  Quit
 
 - macOS 14+ (Apple Silicon)
 - [Homebrew](https://brew.sh)
+- Xcode or Xcode Command Line Tools (`xcrun swiftc`; `xcode-select --install` if needed)
 - ~20GB free disk space (for models)
 
 ## Quick Start
@@ -327,10 +328,10 @@ For a 24GB Mac, this sets the limit to ~16GB. This is a **ceiling**, not a reser
 
 ### `models` — Model Management (no registry needed)
 
-All commands accept HF repo IDs, partial names, or exact filenames:
+`serve` and `delete` accept HF repo IDs, partial names, or exact filenames. `download` takes an HF repo ID.
 
 ```bash
-models list                                    # Show all .gguf files in ~/.models/
+models list                                    # Show all .gguf files in the model directory
 models download unsloth/Qwen3.5-9B-GGUF       # Download any HF repo (auto-detects Q4_K_M)
 models serve Qwen3.5-9B-Q4_K_M.gguf          # Start server with model (by exact name)
 models serve unsloth/Qwen3.5-9B-GGUF          # Start server with model (by HF slug)
@@ -340,7 +341,7 @@ models delete unsloth/Qwen3.5-9B-GGUF         # Delete model file (by HF slug)
 models current                                 # Show running model
 ```
 
-**Name resolution:** All commands (except `list` and `current`) accept:
+**Name resolution** for `serve` and `delete`:
 - **HF repo ID** — e.g. `unsloth/Qwen3.5-9B-GGUF` (matched by repo name components)
 - **Partial name** — e.g. `Qwen3.5-9B` (matched by filename substring)
 - **Exact filename** — e.g. `Qwen3.5-9B-Q4_K_M.gguf`
@@ -348,25 +349,32 @@ models current                                 # Show running model
 ### `llama` — Server Control
 
 ```bash
-llama start              # Start with default model
+llama start              # Start Qwen_Qwen3.5-9B-Q4_K_M.gguf
+llama start spec         # Also use Qwen_Qwen3.5-0.8B-Q4_K_M.gguf as draft
 llama stop               # Stop server
-llama restart            # Restart with current model
-llama status             # Check health + which model is loaded
+llama restart [spec]     # Stop and start the default model, optionally with draft
+llama status             # Check health and speculative mode
 ```
+
+### Launch paths and overrides
+
+- `LLAMA_SERVER_BIN`: an optional executable file path. An invalid override is an error; with no override, lookup checks `PATH`, then `/opt/homebrew/bin` and `/usr/local/bin`.
+- `LLAMA_MODELS_DIR`: an optional model directory used by the app, `llama start`, and `models` (including list, download, and delete). Defaults to `$HOME/.models`, or the account home when `HOME` is unset. Relative overrides are resolved from the working directory; quote values containing spaces.
+- The GUI reads its own environment, which need not match an interactive shell. Custom Flags are seeded from the GUI launch settings. A nonempty edit replaces the whole argument list; quotes group tokens without shell expansion.
+
+The GUI enables metrics and MCP proxy; `llama start` sets batch size 512 and enables neither; `models serve` enables MCP proxy without an explicit batch size. The default endpoint remains `127.0.0.1:11434`.
 
 ## Building from Source
 
 ```bash
-cd ~/dev/llama-menu
-
-# Build the menu bar app
-swiftc -o llama-menu llama-menu.swift -framework Cocoa
-
-# Install
-cp llama-menu /Applications/llama-menu.app/Contents/MacOS/
-cp llama models /usr/local/bin/
-open /Applications/llama-menu.app
+bash build.sh                    # .build/llama-menu.app and .build/llama-launch
+bash models list                 # wrappers in the checkout use .build/llama-launch
+bash tests/check.sh              # temporary build, core tests, fake-server shell tests
 ```
+
+`bash setup.sh` builds both Swift executables for macOS 14+ and installs the newly built app to `/Applications/llama-menu.app` and `llama`, `models`, and their sibling `llama-launch` to `/usr/local/bin`. The installed CLI does not need Swift build tools. The tracked app binary is not used for the source install. Setup does not install or unload the legacy launch agent; existing installations can still reference it during lifecycle operations.
+
+See [MAINTENANCE.md](MAINTENANCE.md) for the handoff and check history.
 
 ## Performance
 

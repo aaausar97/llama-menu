@@ -1,5 +1,4 @@
-// llama-menu.swift — clean v5 (with metrics)
-// Build: swiftc -o llama-menu-bin llama-menu.swift -framework Cocoa
+// llama-menu.swift — menu bar app (build with bash build.sh)
 
 import Cocoa
 import Foundation
@@ -12,29 +11,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var modelLoaded: Bool = false
     var lastActivity: Date = Date()
     var customFlags: [String] = []
-    var useCustomFlags: Bool = false
 
-    // Defaults (mlock/prio OFF)
-    var contextSize: Int = 16384
-    var kvCacheType: String = "q8_0"
-    var useMlock: Bool = false
-    var useHighPrio: Bool = false
-    var useFlashAttn: Bool = true
+    var settings = GUISettings()
     var useSpeculative: Bool = false
     var draftModel: String = ""
-
-    // Sampling presets
-    var samplingPreset: String = "standard"
-    var temperature: Double = 0.7
-    var topP: Double = 0.9
-    var topK: Int = 40
-    var minP: Double = 0.05
-    var repeatPenalty: Double = 1.1
-    var dryMultiplier: Double = 0.8
-    var dryBase: Double = 1.75
-    var dryAllowedLength: Int = 2
-    var xtcProbability: Double = 0.5
-    var xtcThreshold: Double = 0.1
 
     // Metrics
     var tokensPerSecond: Double = 0
@@ -47,14 +27,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var metricsTotalItem: NSMenuItem?
     var metricsDecodeItem: NSMenuItem?
 
-    let modelsDir = "\(NSHomeDirectory())/.models"
-    let serverBinary = "/opt/homebrew/bin/llama-server"
-    let port = "11434"
-
-    // Models hidden from main list (shown only in speculative decoding)
-    let hiddenModels: Set<String> = [
-        "Qwen_Qwen3.5-0.8B-Q4_K_M.gguf",
-    ]
+    let launchEnvironment = LaunchEnvironment()
+    var modelsDir: String { launchEnvironment.modelsDirectory }
+    let serverURL = "http://\(LaunchCore.host):\(LaunchCore.port)"
 
     // ─── SCAN ────────────────────────────────────────────────────────────────────
 
@@ -63,7 +38,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let fm = FileManager.default
         if let files = try? fm.contentsOfDirectory(atPath: modelsDir) {
             for f in files {
-                if f.hasSuffix(".gguf") && !f.hasPrefix(".cache") && !hiddenModels.contains(f) {
+                if f.hasSuffix(".gguf") && !f.hasPrefix(".cache") && f != LaunchCore.defaultDraft {
                     let path = "\(modelsDir)/\(f)"
                     if let attr = try? fm.attributesOfItem(atPath: path),
                        let size = attr[.size] as? Int64 {
@@ -80,7 +55,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let fm = FileManager.default
         if let files = try? fm.contentsOfDirectory(atPath: modelsDir) {
             for f in files {
-                if f.hasSuffix(".gguf") && hiddenModels.contains(f) {
+                if f == LaunchCore.defaultDraft {
                     let path = "\(modelsDir)/\(f)"
                     if let attr = try? fm.attributesOfItem(atPath: path),
                        let size = attr[.size] as? Int64 {
@@ -101,34 +76,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func ctx(_ v: Int) -> String { v >= 1024 ? "\(v/1024)K" : "\(v)" }
 
-    // ─── SAMPLING PRESETS ─────────────────────────────────────────────────────────
-
-    func applySamplingPreset(_ preset: String) {
-        samplingPreset = preset
-        switch preset {
-        case "standard":
-            temperature = 0.7; topP = 0.9; topK = 40; minP = 0.05; repeatPenalty = 1.1
-            dryMultiplier = 0.8; dryBase = 1.75; xtcProbability = 0.5; xtcThreshold = 0.1
-        case "reasoning":
-            temperature = 1.0; topP = 1.0; topK = 0; minP = 0.0; repeatPenalty = 1.0
-            dryMultiplier = 0.8; dryBase = 1.75; xtcProbability = 0.5; xtcThreshold = 0.1
-        case "creative":
-            temperature = 0.8; topP = 0.95; topK = 40; minP = 0.02; repeatPenalty = 1.15
-            dryMultiplier = 0.8; dryBase = 1.75; dryAllowedLength = 2; xtcProbability = 0.5; xtcThreshold = 0.1
-        case "structured":
-            temperature = 0.3; topP = 0.7; topK = 20; minP = 0.1; repeatPenalty = 1.0
-            dryMultiplier = 0.8; dryBase = 1.75; xtcProbability = 0.5; xtcThreshold = 0.1
-        default: break
-        }
-    }
-
-    func hasSamplingOverrides() -> Bool {
-        if samplingPreset != "standard" { return true }
-        if temperature != 0.7 || topP != 0.9 || topK != 40 || minP != 0.05 || repeatPenalty != 1.1 { return true }
-        if dryMultiplier != 0.8 || dryBase != 1.75 || xtcProbability != 0.5 || xtcThreshold != 0.1 { return true }
-        return false
-    }
-
     // ─── METRICS ──────────────────────────────────────────────────────────────────
 
     func updateMetricsMenu() {
@@ -146,7 +93,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-        task.arguments = ["-s", "--max-time", "2", "http://127.0.0.1:\(port)/metrics"]
+        task.arguments = ["-s", "--max-time", "2", "\(serverURL)/metrics"]
         let pipe = Pipe()
         task.standardOutput = pipe
         task.standardError = pipe
@@ -233,7 +180,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             item.target = self; item.representedObject = m.file; menu.addItem(item)
         }
         if models.isEmpty {
-            let i = NSMenuItem(title: "No .gguf files in ~/.models/", action: nil, keyEquivalent: "")
+            let i = NSMenuItem(title: "No .gguf files in \(modelsDir)", action: nil, keyEquivalent: "")
             i.isEnabled = false; menu.addItem(i)
         }
 
@@ -241,27 +188,27 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Advanced submenu — all selectable, no modals
         let adv = NSMenu(title: "Advanced Settings")
-        adv.addItem(toggleItem("Memory Lock", on: useMlock, action: #selector(tMlock)))
-        adv.addItem(toggleItem("High Priority", on: useHighPrio, action: #selector(tPrio)))
-        adv.addItem(toggleItem("Flash Attention", on: useFlashAttn, action: #selector(tFA)))
+        adv.addItem(toggleItem("Memory Lock", on: settings.useMlock, action: #selector(tMlock)))
+        adv.addItem(toggleItem("High Priority", on: settings.useHighPrio, action: #selector(tPrio)))
+        adv.addItem(toggleItem("Flash Attention", on: settings.useFlashAttn, action: #selector(tFA)))
         adv.addItem(NSMenuItem.separator())
 
         // Context Size submenu
         let ctxMenu = NSMenu(title: "Context Size")
         for (label,val) in [("4K",4096),("8K",8192),("16K",16384),("32K",32768),("64K",65536),("128K",131072)] {
-            let item = NSMenuItem(title: label + (contextSize == val ? " ✓" : ""), action: #selector(setCtx(_:)), keyEquivalent: "")
+            let item = NSMenuItem(title: label + (settings.contextSize == val ? " ✓" : ""), action: #selector(setCtx(_:)), keyEquivalent: "")
             item.target = self; item.representedObject = val; ctxMenu.addItem(item)
         }
-        let ctxItem = NSMenuItem(title: "Context: \(ctx(contextSize))", action: nil, keyEquivalent: "")
+        let ctxItem = NSMenuItem(title: "Context: \(ctx(settings.contextSize))", action: nil, keyEquivalent: "")
         ctxItem.submenu = ctxMenu; adv.addItem(ctxItem)
 
         // KV Cache submenu
         let kvMenu = NSMenu(title: "KV Cache")
         for (label,val) in [("F16","f16"),("Q8_0","q8_0"),("Q4_0","q4_0"),("Q4_1","q4_1"),("Q5_0","q5_0"),("Q5_1","q5_1"),("IQ4_NL","iq4_nl")] {
-            let item = NSMenuItem(title: label + (kvCacheType == val ? " ✓" : ""), action: #selector(setKV(_:)), keyEquivalent: "")
+            let item = NSMenuItem(title: label + (settings.kvCacheType == val ? " ✓" : ""), action: #selector(setKV(_:)), keyEquivalent: "")
             item.target = self; item.representedObject = val; kvMenu.addItem(item)
         }
-        let kvItem = NSMenuItem(title: "KV Cache: \(kvCacheType)", action: nil, keyEquivalent: "")
+        let kvItem = NSMenuItem(title: "KV Cache: \(settings.kvCacheType)", action: nil, keyEquivalent: "")
         kvItem.submenu = kvMenu; adv.addItem(kvItem)
 
         // Batch Size submenu
@@ -291,17 +238,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Sampling presets
         adv.addItem(NSMenuItem.separator())
         let samplingMenu = NSMenu(title: "Sampling Presets")
-        for (label, preset) in [("Standard", "standard"), ("Reasoning", "reasoning"), ("Creative", "creative"), ("Structured", "structured")] {
-            let check = (samplingPreset == preset) ? " ✓" : ""
-            let item = NSMenuItem(title: label + check, action: #selector(setSamplingPreset(_:)), keyEquivalent: "")
-            item.target = self; item.representedObject = preset; samplingMenu.addItem(item)
+        for preset in SamplingPreset.allCases {
+            let check = (settings.sampling == preset) ? " ✓" : ""
+            let item = NSMenuItem(title: preset.rawValue.capitalized + check, action: #selector(setSamplingPreset(_:)), keyEquivalent: "")
+            item.target = self; item.representedObject = preset.rawValue; samplingMenu.addItem(item)
         }
         samplingMenu.addItem(NSMenuItem.separator())
-        samplingMenu.addItem(NSMenuItem(title: "Temperature: \(temperature)", action: nil, keyEquivalent: ""))
-        samplingMenu.addItem(NSMenuItem(title: "Top-P: \(topP)", action: nil, keyEquivalent: ""))
-        samplingMenu.addItem(NSMenuItem(title: "Min-P: \(minP)", action: nil, keyEquivalent: ""))
-        samplingMenu.addItem(NSMenuItem(title: "Repeat Penalty: \(repeatPenalty)", action: nil, keyEquivalent: ""))
-        let samplingTitle = "Sampling: " + samplingPreset.capitalized
+        let sampling = settings.sampling.values
+        samplingMenu.addItem(NSMenuItem(title: "Temperature: \(sampling.temperature)", action: nil, keyEquivalent: ""))
+        samplingMenu.addItem(NSMenuItem(title: "Top-P: \(sampling.topP)", action: nil, keyEquivalent: ""))
+        samplingMenu.addItem(NSMenuItem(title: "Min-P: \(sampling.minP)", action: nil, keyEquivalent: ""))
+        samplingMenu.addItem(NSMenuItem(title: "Repeat Penalty: \(sampling.repeatPenalty)", action: nil, keyEquivalent: ""))
+        let samplingTitle = "Sampling: " + settings.sampling.rawValue.capitalized
         let samplingItem = NSMenuItem(title: samplingTitle, action: nil, keyEquivalent: "")
         samplingItem.submenu = samplingMenu; adv.addItem(samplingItem)
 
@@ -342,30 +290,38 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     // ─── TOGGLES ─────────────────────────────────────────────────────────────────
 
-    @objc func tMlock() { useMlock.toggle(); if isRunning { restartServer() } else { updateMenu() } }
-    @objc func tPrio() { useHighPrio.toggle(); if isRunning { restartServer() } else { updateMenu() } }
-    @objc func tFA() { useFlashAttn.toggle(); if isRunning { restartServer() } else { updateMenu() } }
+    @objc func tMlock() { settings.useMlock.toggle(); if isRunning { restartServer() } else { updateMenu() } }
+    @objc func tPrio() { settings.useHighPrio.toggle(); if isRunning { restartServer() } else { updateMenu() } }
+    @objc func tFA() { settings.useFlashAttn.toggle(); if isRunning { restartServer() } else { updateMenu() } }
     @objc func toggleSpec() { useSpeculative.toggle(); if isRunning { restartServer() } else { updateMenu() } }
     @objc func pickDraft(_ s: NSMenuItem) { if let f = s.representedObject as? String { draftModel = f; updateMenu() } }
-    @objc func setCtx(_ s: NSMenuItem) { if let v = s.representedObject as? Int { contextSize = v }; if isRunning { restartServer() } else { updateMenu() } }
-    @objc func setKV(_ s: NSMenuItem) { if let v = s.representedObject as? String { kvCacheType = v }; if isRunning { restartServer() } else { updateMenu() } }
+    @objc func setCtx(_ s: NSMenuItem) { if let v = s.representedObject as? Int { settings.contextSize = v }; if isRunning { restartServer() } else { updateMenu() } }
+    @objc func setKV(_ s: NSMenuItem) { if let v = s.representedObject as? String { settings.kvCacheType = v }; if isRunning { restartServer() } else { updateMenu() } }
     @objc func setBatch(_ s: NSMenuItem) { if let v = s.representedObject as? Int { _ = v }; if isRunning { restartServer() } else { updateMenu() } }
-    @objc func setSamplingPreset(_ s: NSMenuItem) { if let p = s.representedObject as? String { applySamplingPreset(p) }; if isRunning { restartServer() } else { updateMenu() } }
+    @objc func setSamplingPreset(_ s: NSMenuItem) {
+        if let p = s.representedObject as? String, let preset = SamplingPreset(rawValue: p) { settings.sampling = preset }
+        if isRunning { restartServer() } else { updateMenu() }
+    }
 
     @objc func resetAll() {
-        contextSize = 16384; kvCacheType = "q8_0"; useMlock = false; useHighPrio = false
-        useFlashAttn = true; useSpeculative = false; draftModel = ""; customFlags = []; useCustomFlags = false
-        applySamplingPreset("standard"); tokensPerSecond = 0; promptTokensPerSecond = 0; totalTokensGenerated = 0; totalPromptTokens = 0; nDecodeCalls = 0
+        settings = GUISettings()
+        useSpeculative = false; draftModel = ""; customFlags = []
+        tokensPerSecond = 0; promptTokensPerSecond = 0; totalTokensGenerated = 0; totalPromptTokens = 0; nDecodeCalls = 0
         updateMenu()
     }
 
     @objc func customCmd() {
-        let a = NSAlert(); a.messageText = "Custom Flags"; a.informativeText = "Enter flags, include -m path:"
+        let a = NSAlert(); a.messageText = "Custom Flags"; a.informativeText = "Enter replacement arguments, including -m path. Quote paths containing spaces."
         let i = NSTextField(frame: NSRect(x:0,y:0,width:500,height:60))
-        i.stringValue = "-m \(modelsDir)/\(currentModel) -ngl 99 --ctx-size 16384 -fa auto --tools all --jinja --ui-mcp-proxy --metrics --host 127.0.0.1 --port 11434"
+        let draftPath = selectedDraft.map(launchEnvironment.modelPath)
+        i.stringValue = ArgumentText.render(LaunchCore.guiArguments(settings,
+            modelPath: launchEnvironment.modelPath(currentModel), draftPath: draftPath))
         a.accessoryView = i; a.addButton(withTitle: "Start"); a.addButton(withTitle: "Cancel")
         if a.runModal() == .alertFirstButtonReturn {
-            customFlags = i.stringValue.split(separator: " ").map(String.init); useCustomFlags = true; restartServer()
+            do {
+                customFlags = try ArgumentText.parse(i.stringValue)
+                restartServer()
+            } catch { sa("Invalid flags", error.localizedDescription) }
         }
     }
 
@@ -373,49 +329,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func switchModel(_ s: NSMenuItem) {
         guard let f = s.representedObject as? String else { return }
-        currentModel = f; useCustomFlags = false
+        currentModel = f; customFlags = []
         if isRunning { restartServer() } else { startServer() }
     }
 
     // ─── SERVER CONTROL ─────────────────────────────────────────────────────────
 
+    var selectedDraft: String? { useSpeculative && !draftModel.isEmpty ? draftModel : nil }
+
     @objc func startServer() {
         guard !isRunning else { return }
-        let mp = "\(modelsDir)/\(currentModel)"
-        guard FileManager.default.fileExists(atPath: mp) else { sa("Not found", "File: \(mp)"); return }
-        var flags: [String]
-        if useCustomFlags && !customFlags.isEmpty { flags = customFlags }
-        else {
-            flags = ["-m", mp, "-ngl","99","--ctx-size","\(contextSize)","--threads","8",
-                     "--cache-type-k",kvCacheType,"--cache-type-v",kvCacheType,
-                     "--tools","all","--jinja","--ui-mcp-proxy","--metrics",
-                     "--host","127.0.0.1","--port",port,"--sleep-idle-seconds","180"]
-            if useFlashAttn { flags += ["-fa","auto"] }
-            if useMlock { flags += ["--mlock"] }
-            if useHighPrio { flags += ["--prio","2"] }
-            if useSpeculative && !draftModel.isEmpty {
-                let dp = "\(modelsDir)/\(draftModel)"
-                if FileManager.default.fileExists(atPath: dp) {
-                    flags += ["--spec-draft-model", dp, "--spec-draft-type-k", "q8_0", "--spec-draft-type-v", "q8_0", "--spec-type", "draft-simple"]
-                }
-            }
-            if hasSamplingOverrides() || samplingPreset != "standard" {
-                flags += ["--temp", String(format: "%.2f", temperature)]
-                flags += ["--top-p", String(format: "%.2f", topP)]
-                flags += ["--top-k", "\(topK)"]
-                flags += ["--min-p", String(format: "%.2f", minP)]
-                flags += ["--repeat-penalty", String(format: "%.2f", repeatPenalty)]
-                if samplingPreset == "creative" {
-                    flags += ["--dry-multiplier", String(format: "%.2f", dryMultiplier)]
-                    flags += ["--dry-base", String(format: "%.2f", dryBase)]
-                    flags += ["--dry-allowed-length", "\(dryAllowedLength)"]
-                    flags += ["--xtc-probability", String(format: "%.2f", xtcProbability)]
-                    flags += ["--xtc-threshold", String(format: "%.2f", xtcThreshold)]
-                }
-            }
-        }
-        let t = Process(); t.executableURL = URL(fileURLWithPath: serverBinary); t.arguments = flags
         do {
+            let plan = try LaunchCore.plan(.gui(settings), model: currentModel, draft: selectedDraft,
+                                           custom: customFlags, environment: launchEnvironment)
+            let t = Process(); t.executableURL = URL(fileURLWithPath: plan.executable); t.arguments = plan.arguments
             try t.run(); serverTask = t; lastActivity = Date()
             t.terminationHandler = { [weak self] _ in DispatchQueue.main.async { self?.isRunning = false; self?.modelLoaded = false; self?.serverTask = nil; self?.updateMenu() } }
             DispatchQueue.global().async { [weak self] in
@@ -437,14 +364,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func restartServer() { stopServer(); DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.startServer() } }
     @objc func unload() { stopServer() }
-    @objc func openWeb() { NSWorkspace.shared.open(URL(string: "http://127.0.0.1:\(port)")!) }
+    @objc func openWeb() { NSWorkspace.shared.open(URL(string: serverURL)!) }
     @objc func quitApp() { stopServer(); NSApp.terminate(nil) }
 
     // ─── HEALTH ─────────────────────────────────────────────────────────────────
 
     @objc func checkHealth() {
         let t = Process(); t.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-        t.arguments = ["-s","--max-time","2","http://127.0.0.1:\(port)/health"]
+        t.arguments = ["-s","--max-time","2","\(serverURL)/health"]
         let p = Pipe(); t.standardOutput = p; t.standardError = p
         do { try t.run(); t.waitUntilExit()
             let was = isRunning; isRunning = (t.terminationStatus == 0)
@@ -454,7 +381,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func healthy() -> Bool {
         let t = Process(); t.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-        t.arguments = ["-s","--max-time","2","http://127.0.0.1:\(port)/health"]
+        t.arguments = ["-s","--max-time","2","\(serverURL)/health"]
         let p = Pipe(); t.standardOutput = p; t.standardError = p
         do { try t.run(); t.waitUntilExit(); return t.terminationStatus == 0 }
         catch { return false }
@@ -470,5 +397,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-let app = NSApplication.shared
-let d = AppDelegate(); app.delegate = d; app.setActivationPolicy(.accessory); app.run()
+@main
+struct MenuBarApp {
+    static func main() {
+        let app = NSApplication.shared
+        let d = AppDelegate(); app.delegate = d; app.setActivationPolicy(.accessory); app.run()
+    }
+}

@@ -1,0 +1,132 @@
+import Foundation
+
+@main
+struct LaunchCoreTests {
+    static func equal<T: Equatable>(_ actual: T, _ expected: T, _ label: String) {
+        guard actual == expected else { fail("\(label)\nexpected: \(expected)\nactual:   \(actual)") }
+    }
+
+    static func fail(_ message: String) -> Never {
+        FileHandle.standardError.write(Data("FAIL: \(message)\n".utf8))
+        exit(1)
+    }
+
+    static func rejects(_ text: String, _ work: () throws -> Void) {
+        do { try work() } catch {
+            if error.localizedDescription.contains(text) { return }
+            fail("expected error containing \(text), got \(error.localizedDescription)")
+        }
+        fail("expected error containing \(text)")
+    }
+
+    static func main() throws {
+        try checkResolversAndPlans(in: CommandLine.arguments[1])
+        print("PASS: core profiles, GUI settings, draft and custom argv, quoting, resolver precedence and errors")
+    }
+
+    static func checkResolversAndPlans(in root: String) throws {
+        let fm = FileManager.default
+        func directory(_ path: String) throws { try fm.createDirectory(atPath: path, withIntermediateDirectories: true) }
+        func file(_ path: String, mode: Int = 0o644) throws {
+            try Data().write(to: URL(fileURLWithPath: path))
+            try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: path)
+        }
+        let prefixA = root + "/brew a", prefixB = root + "/brew b", pathDir = root + "/PATH ; dir"
+        let first = prefixA + "/bin/llama-server", second = prefixB + "/bin/llama-server"
+        let pathBin = pathDir + "/llama-server", override = root + "/literal ; $server"
+        for path in [prefixA + "/bin", prefixB + "/bin", pathDir] { try directory(path) }
+        try file(first, mode: 0o755); try file(second, mode: 0o755); try file(pathBin)
+        try fm.createSymbolicLink(atPath: override, withDestinationPath: first)
+        var environment = LaunchEnvironment(env: ["PATH": "\(pathDir):\(prefixB)/bin", "HOME": root + "/env home"],
+                                            home: root + "/account home", cwd: root,
+                                            homebrewPrefixes: [prefixA, prefixB])
+        equal(environment.modelsDirectory, root + "/env home/.models", "HOME default")
+        environment.env.removeValue(forKey: "HOME")
+        equal(environment.modelsDirectory, root + "/account home/.models", "account-home fallback")
+        environment.env["LLAMA_MODELS_DIR"] = "models [x] ; space"
+        let models = root + "/models [x] ; space"
+        equal(environment.modelsDirectory, models, "relative directory override")
+        try directory(models)
+        equal(try environment.serverExecutable(), second, "skip nonexecutable PATH entry, then PATH before Homebrew")
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: pathBin)
+        equal(try environment.serverExecutable(), pathBin, "PATH order")
+        environment.env["LLAMA_SERVER_BIN"] = "literal ; $server"
+        equal(try environment.serverExecutable(), override, "explicit relative symlink wins")
+        for bad in [root + "/missing", pathDir] {
+            environment.env["LLAMA_SERVER_BIN"] = bad
+            rejects("LLAMA_SERVER_BIN is not an executable regular file: \(bad)") { _ = try environment.serverExecutable() }
+        }
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: pathBin)
+        environment.env["LLAMA_SERVER_BIN"] = pathBin
+        rejects("LLAMA_SERVER_BIN") { _ = try environment.serverExecutable() }
+        environment.env.removeValue(forKey: "LLAMA_SERVER_BIN")
+        environment.env.removeValue(forKey: "PATH")
+        equal(try environment.serverExecutable(), first, "first Homebrew prefix")
+        try fm.removeItem(atPath: first)
+        equal(try environment.serverExecutable(), second, "second Homebrew prefix")
+        environment.homebrewPrefixes = []
+        rejects("Install llama.cpp or set LLAMA_SERVER_BIN") { _ = try environment.serverExecutable() }
+        let localBin = root + "/llama-server"
+        try file(localBin, mode: 0o755)
+        environment.env["PATH"] = ":\(prefixB)/bin"
+        equal(try environment.serverExecutable(), localBin, "empty PATH entry refers to current directory")
+        environment.env["LLAMA_SERVER_BIN"] = second
+
+        let name = "model ; ' \" $|[x].gguf", draft = "draft space.gguf"
+        let mainPath = models + "/" + name, draftPath = models + "/" + draft
+        try file(mainPath)
+        let gui = LaunchProfile.gui(GUISettings())
+        let shared = ["-ngl", "99", "--ctx-size", "16384"]
+        let cache = ["--threads", "8", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0"]
+        let tools = ["--tools", "all", "--jinja"]
+        let endpoint = ["--host", "127.0.0.1", "--port", "11434", "--sleep-idle-seconds", "180"]
+        let base = ["-m", mainPath]
+        let guiArgs = base + shared + cache + tools + ["--ui-mcp-proxy", "--metrics"] + endpoint + ["-fa", "auto"]
+        equal(try LaunchCore.plan(gui, model: name, environment: environment).arguments, guiArgs, "GUI default argv")
+        equal(try LaunchCore.plan(gui, model: name, draft: draft, environment: environment).arguments, guiArgs, "GUI missing optional draft")
+        let editorModelPath = models + "/not selected.gguf"
+        let editorArgs = ["-m", editorModelPath] + guiArgs.dropFirst(2)
+        equal(LaunchCore.guiArguments(GUISettings(), modelPath: editorModelPath, draftPath: draftPath),
+              editorArgs, "GUI editor seed omits missing draft without requiring a main model")
+        rejects("Draft model not found: \(draftPath)") { _ = try LaunchCore.plan(.llama, model: name, draft: draft, environment: environment) }
+        rejects("Model not found: \(models)/gone.gguf") { _ = try LaunchCore.plan(.modelsServe, model: "gone.gguf", environment: environment) }
+        try file(draftPath)
+        let spec = ["--spec-draft-model", draftPath, "--spec-draft-type-k", "q8_0", "--spec-draft-type-v", "q8_0", "--spec-type", "draft-simple"]
+        equal(LaunchCore.guiArguments(GUISettings(), modelPath: editorModelPath, draftPath: draftPath),
+              editorArgs + spec, "GUI editor seed includes existing draft without requiring a main model")
+        equal(try LaunchCore.plan(gui, model: name, draft: draft, environment: environment).arguments,
+              guiArgs + spec, "GUI launch includes existing draft")
+        let llamaArgs = shared + ["--batch-size", "512"] + cache + ["-fa", "auto"] + tools + endpoint
+        equal(try LaunchCore.plan(.llama, model: name, environment: environment).arguments, base + llamaArgs, "llama default argv")
+        equal(try LaunchCore.plan(.llama, model: name, draft: draft, environment: environment).arguments, base + spec + llamaArgs, "llama spec argv")
+        let serve = try LaunchCore.plan(.modelsServe, model: name, environment: environment)
+        equal(serve.executable, second, "plan resolves the executable")
+        equal(serve.arguments, base + shared + cache + ["-fa", "auto"] + tools + ["--ui-mcp-proxy"] + endpoint, "models serve argv")
+
+        var settings = GUISettings(contextSize: 4096, kvCacheType: "f16", useMlock: true,
+                                   useHighPrio: true, useFlashAttn: false, sampling: .creative)
+        let tuned = base + ["-ngl", "99", "--ctx-size", "4096", "--threads", "8", "--cache-type-k", "f16", "--cache-type-v", "f16"]
+        let creative = ["--temp", "0.80", "--top-p", "0.95", "--top-k", "40", "--min-p", "0.02", "--repeat-penalty", "1.15",
+                        "--dry-multiplier", "0.80", "--dry-base", "1.75", "--dry-allowed-length", "2", "--xtc-probability", "0.50", "--xtc-threshold", "0.10"]
+        let tunedBase = tuned + tools + ["--ui-mcp-proxy", "--metrics"] + endpoint + ["--mlock", "--prio", "2"]
+        equal(try LaunchCore.plan(.gui(settings), model: name, draft: draft, environment: environment).arguments,
+              tunedBase + spec + creative, "GUI toggles, draft and creative preset")
+        settings.sampling = .reasoning
+        equal(LaunchCore.guiArguments(settings, modelPath: mainPath),
+              tunedBase + ["--temp", "1.00", "--top-p", "1.00", "--top-k", "0", "--min-p", "0.00", "--repeat-penalty", "1.00"], "reasoning preset")
+        settings.sampling = .structured
+        equal(LaunchCore.guiArguments(settings, modelPath: mainPath),
+              tunedBase + ["--temp", "0.30", "--top-p", "0.70", "--top-k", "20", "--min-p", "0.10", "--repeat-penalty", "1.00"], "structured preset")
+
+        let tokens = ["-m", mainPath, "--other", "$(not a command);*", "", "line\nbreak", "back\\slash", "a'b"]
+        equal(try ArgumentText.parse(ArgumentText.render(tokens)), tokens, "argument editor round trip")
+        equal(try ArgumentText.parse(#"--prompt "a b" literal\ space '$HOME' ; *"#),
+              ["--prompt", "a b", "literal space", "$HOME", ";", "*"], "quotes without shell expansion")
+        rejects("Unclosed quote or trailing backslash") { _ = try ArgumentText.parse("'unfinished") }
+        rejects("Unclosed quote or trailing backslash") { _ = try ArgumentText.parse("trailing\\") }
+        equal(try LaunchCore.plan(gui, model: "", draft: draft, custom: tokens, environment: environment).arguments,
+              tokens, "custom replaces entire argv even without a menu selection")
+        equal(try LaunchCore.plan(gui, model: name, custom: [], environment: environment).arguments,
+              guiArgs, "empty custom uses generated argv")
+    }
+}

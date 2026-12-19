@@ -219,7 +219,7 @@ Metrics are polled every 5 seconds from llama-server's native `/metrics` endpoin
 ### Quick Settings (always visible in Advanced)
 - **Context Size** — pick 4K, 8K, 16K (default), 32K, 64K, 128K
 - **KV Cache** — pick F16, Q8_0 (default), Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL
-- **Batch Size** — pick 512, 1024, 2048 (default), 4096
+- **Batch Size** — pick 512, 1024, 2048 (default), or 4096. The app remembers this choice across launches for all models. **Reset to Defaults** clears it.
 - **Memory Lock** — toggle --mlock on/off (OFF by default)
 - **High Priority** — toggle --prio 2 on/off (OFF by default)
 - **Flash Attention** — toggle -fa on/off (ON by default)
@@ -261,6 +261,7 @@ Applied automatically when you click "Start Server":
 -m /path/to/model.gguf    # Model file path
 -ngl 99                    # Offload ALL layers to Metal GPU
 --ctx-size 16384           # Context window (configurable in menu)
+--batch-size 2048          # Prompt batch size (configurable in menu)
 --threads 8                # CPU threads (match P-cores)
 --cache-type-k q8_0        # KV cache K quantization (configurable)
 --cache-type-v q8_0        # KV cache V quantization (configurable)
@@ -362,7 +363,7 @@ llama status             # Check health and speculative mode
 - `LLAMA_MODELS_DIR`: an optional model directory used by the app, `llama start`, and `models` (including list, download, and delete). Defaults to `$HOME/.models`, or the account home when `HOME` is unset. Relative overrides are resolved from the working directory; quote values containing spaces.
 - The GUI reads its own environment, which need not match an interactive shell. Custom Flags are seeded from the GUI launch settings. A nonempty edit replaces the whole argument list; quotes group tokens without shell expansion.
 
-The GUI enables metrics and MCP proxy; `llama start` sets batch size 512 and enables neither; `models serve` enables MCP proxy without an explicit batch size. The default endpoint remains `127.0.0.1:11434`.
+All generated launches include `--metrics` and bind to `127.0.0.1:11434`. With Custom Flags, include `--metrics` yourself if wanted. The GUI uses the selected batch size; `llama start` (including `spec`) sets 512; `models serve` leaves it to llama-server. Only the GUI and `models serve` enable the MCP proxy by default.
 
 ## Building from Source
 

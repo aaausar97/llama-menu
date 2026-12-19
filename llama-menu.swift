@@ -12,7 +12,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var lastActivity: Date = Date()
     var customFlags: [String] = []
 
-    var settings = GUISettings()
+    var settings = GUISettings.load()
     var useSpeculative: Bool = false
     var draftModel: String = ""
 
@@ -213,11 +213,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Batch Size submenu
         let batchMenu = NSMenu(title: "Batch Size")
-        for val in [512,1024,2048,4096] {
-            let item = NSMenuItem(title: "\(val)" + (2048 == val ? " ✓" : ""), action: #selector(setBatch(_:)), keyEquivalent: "")
+        for val in GUISettings.batchSizes {
+            let item = NSMenuItem(title: "\(val)" + (settings.batchSize == val ? " ✓" : ""), action: #selector(setBatch(_:)), keyEquivalent: "")
             item.target = self; item.representedObject = val; batchMenu.addItem(item)
         }
-        let batchItem = NSMenuItem(title: "Batch Size: 2048", action: nil, keyEquivalent: "")
+        let batchItem = NSMenuItem(title: "Batch Size: \(settings.batchSize)", action: nil, keyEquivalent: "")
         batchItem.submenu = batchMenu; adv.addItem(batchItem)
 
         // Speculative decoding
@@ -297,14 +297,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func pickDraft(_ s: NSMenuItem) { if let f = s.representedObject as? String { draftModel = f; updateMenu() } }
     @objc func setCtx(_ s: NSMenuItem) { if let v = s.representedObject as? Int { settings.contextSize = v }; if isRunning { restartServer() } else { updateMenu() } }
     @objc func setKV(_ s: NSMenuItem) { if let v = s.representedObject as? String { settings.kvCacheType = v }; if isRunning { restartServer() } else { updateMenu() } }
-    @objc func setBatch(_ s: NSMenuItem) { if let v = s.representedObject as? Int { _ = v }; if isRunning { restartServer() } else { updateMenu() } }
+    @objc func setBatch(_ s: NSMenuItem) {
+        if let size = s.representedObject as? Int { settings.selectBatchSize(size) }
+        if isRunning { restartServer() } else { updateMenu() }
+    }
     @objc func setSamplingPreset(_ s: NSMenuItem) {
         if let p = s.representedObject as? String, let preset = SamplingPreset(rawValue: p) { settings.sampling = preset }
         if isRunning { restartServer() } else { updateMenu() }
     }
 
     @objc func resetAll() {
-        settings = GUISettings()
+        settings.reset()
         useSpeculative = false; draftModel = ""; customFlags = []
         tokensPerSecond = 0; promptTokensPerSecond = 0; totalTokensGenerated = 0; totalPromptTokens = 0; nDecodeCalls = 0
         updateMenu()

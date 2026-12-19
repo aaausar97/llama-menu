@@ -81,7 +81,8 @@ struct LaunchCoreTests {
         let tools = ["--tools", "all", "--jinja"]
         let endpoint = ["--host", "127.0.0.1", "--port", "11434", "--sleep-idle-seconds", "180"]
         let base = ["-m", mainPath]
-        let guiArgs = base + shared + cache + tools + ["--ui-mcp-proxy", "--metrics"] + endpoint + ["-fa", "auto"]
+        let guiTail = cache + tools + ["--ui-mcp-proxy", "--metrics"] + endpoint + ["-fa", "auto"]
+        let guiArgs = base + shared + ["--batch-size", "2048"] + guiTail
         equal(try LaunchCore.plan(gui, model: name, environment: environment).arguments, guiArgs, "GUI default argv")
         equal(try LaunchCore.plan(gui, model: name, draft: draft, environment: environment).arguments, guiArgs, "GUI missing optional draft")
         let editorModelPath = models + "/not selected.gguf"
@@ -90,22 +91,46 @@ struct LaunchCoreTests {
               editorArgs, "GUI editor seed omits missing draft without requiring a main model")
         rejects("Draft model not found: \(draftPath)") { _ = try LaunchCore.plan(.llama, model: name, draft: draft, environment: environment) }
         rejects("Model not found: \(models)/gone.gguf") { _ = try LaunchCore.plan(.modelsServe, model: "gone.gguf", environment: environment) }
+        let suite = "LaunchCoreTests.\(UUID().uuidString)"
+        func defaults() -> UserDefaults { UserDefaults(suiteName: suite)! }
+        let store = defaults()
+        defer { store.removePersistentDomain(forName: suite) }
+        var fresh = GUISettings.load(from: store)
+        equal(fresh.batchSize, 2048, "fresh GUI batch")
+        fresh.selectBatchSize(1024, defaults: store)
+        equal(fresh.batchSize, 1024, "current GUI batch")
+        var reloaded = GUISettings.load(from: defaults())
+        equal(reloaded.batchSize, 1024, "persisted GUI batch")
+        let selectedArgs = base + shared + ["--batch-size", "1024"] + guiTail
+        equal(try LaunchCore.plan(.gui(reloaded), model: name, environment: environment).arguments,
+              selectedArgs, "reloaded GUI launch")
+        equal(LaunchCore.guiArguments(reloaded, modelPath: editorModelPath),
+              ["-m", editorModelPath] + selectedArgs.dropFirst(2), "reloaded GUI editor seed")
+        reloaded.reset(defaults: defaults())
+        equal(reloaded.batchSize, 2048, "reset current GUI batch")
+        equal(store.object(forKey: "batchSize") == nil, true, "reset removes persisted batch")
+        equal(GUISettings.load(from: defaults()).batchSize, 2048, "reset survives reload")
+        for invalid in [777, "1024", 512.5] as [Any] {
+            store.set(invalid, forKey: "batchSize")
+            equal(GUISettings.load(from: defaults()).batchSize, 2048, "invalid GUI batch: \(invalid)")
+        }
+
         try file(draftPath)
         let spec = ["--spec-draft-model", draftPath, "--spec-draft-type-k", "q8_0", "--spec-draft-type-v", "q8_0", "--spec-type", "draft-simple"]
         equal(LaunchCore.guiArguments(GUISettings(), modelPath: editorModelPath, draftPath: draftPath),
               editorArgs + spec, "GUI editor seed includes existing draft without requiring a main model")
         equal(try LaunchCore.plan(gui, model: name, draft: draft, environment: environment).arguments,
               guiArgs + spec, "GUI launch includes existing draft")
-        let llamaArgs = shared + ["--batch-size", "512"] + cache + ["-fa", "auto"] + tools + endpoint
+        let llamaArgs = shared + ["--batch-size", "512"] + cache + ["-fa", "auto"] + tools + ["--metrics"] + endpoint
         equal(try LaunchCore.plan(.llama, model: name, environment: environment).arguments, base + llamaArgs, "llama default argv")
         equal(try LaunchCore.plan(.llama, model: name, draft: draft, environment: environment).arguments, base + spec + llamaArgs, "llama spec argv")
         let serve = try LaunchCore.plan(.modelsServe, model: name, environment: environment)
         equal(serve.executable, second, "plan resolves the executable")
-        equal(serve.arguments, base + shared + cache + ["-fa", "auto"] + tools + ["--ui-mcp-proxy"] + endpoint, "models serve argv")
+        equal(serve.arguments, base + shared + cache + ["-fa", "auto"] + tools + ["--ui-mcp-proxy", "--metrics"] + endpoint, "models serve argv")
 
         var settings = GUISettings(contextSize: 4096, kvCacheType: "f16", useMlock: true,
                                    useHighPrio: true, useFlashAttn: false, sampling: .creative)
-        let tuned = base + ["-ngl", "99", "--ctx-size", "4096", "--threads", "8", "--cache-type-k", "f16", "--cache-type-v", "f16"]
+        let tuned = base + ["-ngl", "99", "--ctx-size", "4096", "--batch-size", "2048", "--threads", "8", "--cache-type-k", "f16", "--cache-type-v", "f16"]
         let creative = ["--temp", "0.80", "--top-p", "0.95", "--top-k", "40", "--min-p", "0.02", "--repeat-penalty", "1.15",
                         "--dry-multiplier", "0.80", "--dry-base", "1.75", "--dry-allowed-length", "2", "--xtc-probability", "0.50", "--xtc-threshold", "0.10"]
         let tunedBase = tuned + tools + ["--ui-mcp-proxy", "--metrics"] + endpoint + ["--mlock", "--prio", "2"]

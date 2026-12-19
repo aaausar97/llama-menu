@@ -90,7 +90,7 @@ check_argv() {
 ready() { grep -Fq 'Server ready on http://127.0.0.1:11434' "$tmp/out" || fail 'health did not report ready'; }
 common=(--threads 8 --cache-type-k q8_0 --cache-type-v q8_0 -fa auto --tools all --jinja)
 endpoint=(--host 127.0.0.1 --port 11434 --sleep-idle-seconds 180)
-llama_default=(-ngl 99 --ctx-size 16384 --batch-size 512 "${common[@]}" "${endpoint[@]}")
+llama_default=(-ngl 99 --ctx-size 16384 --batch-size 512 "${common[@]}" --metrics "${endpoint[@]}")
 
 bash "$checkout/llama" start > "$tmp/out" 2> "$tmp/err"
 ready
@@ -111,7 +111,7 @@ for query in "$model" 'space ; $[x]|' owner/Qwen3.5-9B-space-GGUF; do
     models serve "$query" > "$tmp/out" 2> "$tmp/err"
     ready
     check_argv -m "$LLAMA_MODELS_DIR/$model" -ngl 99 --ctx-size 16384 \
-        "${common[@]}" --ui-mcp-proxy "${endpoint[@]}"
+        "${common[@]}" --ui-mcp-proxy --metrics "${endpoint[@]}"
     grep -Fq -- "Serving: $model" "$tmp/out" || fail "models did not report the resolved model for $query"
     if grep -Fq 'fake server' "$tmp/out" "$tmp/err"; then fail 'models serve leaked server output'; fi
 done

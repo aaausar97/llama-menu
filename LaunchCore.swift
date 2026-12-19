@@ -85,12 +85,35 @@ enum SamplingPreset: String, CaseIterable {
 }
 
 struct GUISettings {
+    static let batchSizes = [512, 1024, 2048, 4096]
+    private static let batchKey = "batchSize"
+
+    private(set) var batchSize = 2048
     var contextSize = LaunchCore.contextSize
     var kvCacheType = LaunchCore.kvCacheType
     var useMlock = false
     var useHighPrio = false
     var useFlashAttn = true
     var sampling = SamplingPreset.standard
+
+    static func load(from defaults: UserDefaults = .standard) -> GUISettings {
+        var settings = GUISettings()
+        if let size = defaults.object(forKey: batchKey) as? Int, batchSizes.contains(size) {
+            settings.batchSize = size
+        }
+        return settings
+    }
+
+    mutating func selectBatchSize(_ size: Int, defaults: UserDefaults = .standard) {
+        guard Self.batchSizes.contains(size) else { return }
+        batchSize = size
+        defaults.set(size, forKey: Self.batchKey)
+    }
+
+    mutating func reset(defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: Self.batchKey)
+        self = GUISettings()
+    }
 }
 
 enum LaunchProfile {
@@ -151,13 +174,13 @@ enum LaunchCore {
         if isLlama, let draftPath { args += draftArguments(draftPath) }
         let cache = gui?.kvCacheType ?? kvCacheType
         args += ["-ngl", "99", "--ctx-size", String(gui?.contextSize ?? contextSize)]
-        if isLlama { args += ["--batch-size", "512"] }
+        if let gui { args += ["--batch-size", String(gui.batchSize)] }
+        else if isLlama { args += ["--batch-size", "512"] }
         args += ["--threads", "8", "--cache-type-k", cache, "--cache-type-v", cache]
         if gui == nil { args += ["-fa", "auto"] }
         args += ["--tools", "all", "--jinja"]
         if !isLlama { args += ["--ui-mcp-proxy"] }
-        if gui != nil { args += ["--metrics"] }
-        args += ["--host", host, "--port", port, "--sleep-idle-seconds", "180"]
+        args += ["--metrics", "--host", host, "--port", port, "--sleep-idle-seconds", "180"]
         if let gui {
             if gui.useFlashAttn { args += ["-fa", "auto"] }
             if gui.useMlock { args += ["--mlock"] }

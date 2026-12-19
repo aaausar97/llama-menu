@@ -4,11 +4,13 @@ set -eu
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 helper=${1:-"$root/.build/llama-launch"}
 tmp=$(mktemp -d "${TMPDIR:?}/llama-shell-test.XXXXXXXX")
+tmp=$(cd "$tmp" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT
 checkout="$tmp/checkout ; [x]"
 installed="$tmp/installed bin"
 mkdir -p "$tmp/bin" "$tmp/home" "$checkout/.build" "$installed"
 export HOME="$tmp/home" LLAMA_MODELS_DIR="$tmp/models space ; [literal]"
+chmod 700 "$HOME"
 mkdir "$LLAMA_MODELS_DIR"
 model='Qwen3.5-9B space ; $[x]|.gguf'
 main=Qwen_Qwen3.5-9B-Q4_K_M.gguf
@@ -16,7 +18,7 @@ draft=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf
 touch "$LLAMA_MODELS_DIR/$model" "$LLAMA_MODELS_DIR/$main" "$LLAMA_MODELS_DIR/$draft"
 export CAPTURE="$tmp/argv" CONTROL="$tmp/control"
 export DOWNLOAD_DIR="$tmp/new models ; [x]/nested"
-export LLAMA_SERVER_BIN="$tmp/fake llama-server ; [x]"
+export LLAMA_SERVER_BIN="$tmp/custom engine ; [x]" STOPPED="$tmp/stopped"
 export PATH="$tmp/bin:$installed:/usr/bin:/bin"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -42,25 +44,36 @@ if [[ $# == 6 && "$1 $2 $3 $4" == '-L -C - -o' &&
     printf 'fake GGUF\n' > "$5"
     exit
 fi
-[[ "$*" == '-s http://127.0.0.1:11434/health' ]] || exit 2
+[[ "${!#}" == http://127.0.0.1:11434/health ]] || exit 2
 printf 'curl\n' >> "$CONTROL"
-for ((i=0;i<50;i++)); do
-    [[ ! -f "$CAPTURE" ]] || exit 0
-    /bin/sleep 0.01
-done
-exit 1
+[[ ! -e "$HOME/occupied" ]] || exit 0
+[[ ! -e "$HOME/uncertain" ]] || exit 28
+[[ -e "$CAPTURE" ]] || exit 7
 EOF
 cat > "$LLAMA_SERVER_BIN" <<'EOF'
 #!/bin/bash
+trap 'echo stopped >> "$STOPPED"; exit 0' TERM
+if [[ -e "$HOME/stubborn" ]]; then trap 'touch "$HOME/requested"' TERM; fi
+echo "$$" > "$CAPTURE.pid"
 printf 'fake server stdout\n'
 printf 'fake server stderr\n' >&2
 printf '%s\0' "$@" > "$CAPTURE.tmp"
 mv "$CAPTURE.tmp" "$CAPTURE"
+if [[ -e "$HOME/crash" ]]; then exit 1; fi
+for ((i=0;i<600;i++)); do
+    [[ -d "${CAPTURE%/*}" && ! -e "$CAPTURE.release" ]] || exit 0
+    /bin/sleep 0.05
+done
 EOF
 chmod +x "$tmp/bin/"* "$LLAMA_SERVER_BIN"
 cp "$root/llama" "$root/models" "$checkout/"
 cp "$helper" "$checkout/.build/llama-launch"
 install -m 755 "$root/llama" "$root/models" "$helper" "$installed/"
+
+: > "$CONTROL"
+if llama stop > "$tmp/out" 2>&1; then fail "unowned stop succeeded: $(cat "$CONTROL")"; fi
+[[ ! -s "$CONTROL" ]] || fail 'unowned stop attempted process discovery or control'
+echo 'PASS: unowned stop refuses without legacy control'
 
 listing=$(bash "$checkout/models" list)
 if ! grep -Fq -- "$model" <<< "$listing"; then
@@ -92,7 +105,10 @@ common=(--threads 8 --cache-type-k q8_0 --cache-type-v q8_0 -fa auto --tools all
 endpoint=(--host 127.0.0.1 --port 11434 --sleep-idle-seconds 180)
 llama_default=(-ngl 99 --ctx-size 16384 --batch-size 512 "${common[@]}" --metrics "${endpoint[@]}")
 
-bash "$checkout/llama" start > "$tmp/out" 2> "$tmp/err"
+: > "$CONTROL"
+bash "$checkout/llama" start > "$tmp/out" 2> "$tmp/err" || { cat "$tmp/err"; fail start; }
+LLAMA_SERVER_BIN=/missing llama stop || fail 'custom child not stopped across invocations'
+[[ $(<"$STOPPED") == stopped ]] || fail 'wrong child stopped'
 ready
 check_argv -m "$LLAMA_MODELS_DIR/$main" "${llama_default[@]}"
 grep -Fq 'fake server stdout' "$tmp/out" || fail 'llama lost server stdout'
@@ -101,6 +117,8 @@ echo 'PASS: checkout llama start: exact argv and inherited output'
 
 llama start spec > "$tmp/out" 2> "$tmp/err"
 ready
+status=$(LLAMA_SERVER_BIN=/missing llama status)
+[[ $status == *"PID: $(<"$CAPTURE.pid")"* && $status == *"speculative"* ]] || fail "wrong custom child status: $status"
 check_argv -m "$LLAMA_MODELS_DIR/$main" --spec-draft-model "$LLAMA_MODELS_DIR/$draft" \
     --spec-draft-type-k q8_0 --spec-draft-type-v q8_0 --spec-type draft-simple "${llama_default[@]}"
 grep -Fq "$draft" "$tmp/out" || fail 'llama spec did not report draft'
@@ -110,12 +128,165 @@ echo 'PASS: installed llama start spec: exact argv and draft output'
 for query in "$model" 'space ; $[x]|' owner/Qwen3.5-9B-space-GGUF; do
     models serve "$query" > "$tmp/out" 2> "$tmp/err"
     ready
+    if [[ $query == "$model" ]]; then
+        status=$(llama status)
+        listing=$(models list)
+        current=$(models current)
+        [[ $status == *"PID: $(<"$CAPTURE.pid")"* && $status == *standard* && $status == *"$model"* ]] || fail "wrong status: $status"
+        [[ $current == "$model" ]] || fail "wrong current model: $current"
+        grep -F -- "$model" <<< "$listing" | grep -q '● running' || fail 'missing current model marker'
+        [[ $listing == *"PID: $(<"$CAPTURE.pid")"* && $listing == *RAM:* ]] || fail 'missing owner details'
+        [[ "$status$listing$current" != *--ctx-size* ]] || fail 'argv leak'
+        echo 'PASS: custom engine PID, mode, model with spaces and running marker'
+    fi
     check_argv -m "$LLAMA_MODELS_DIR/$model" -ngl 99 --ctx-size 16384 \
         "${common[@]}" --ui-mcp-proxy --metrics "${endpoint[@]}"
     grep -Fq -- "Serving: $model" "$tmp/out" || fail "models did not report the resolved model for $query"
     if grep -Fq 'fake server' "$tmp/out" "$tmp/err"; then fail 'models serve leaked server output'; fi
 done
 echo 'PASS: installed models serve: exact/partial/HF slug resolution, exact argv and quiet background'
+llama stop
+[[ $(wc -l < "$STOPPED") -eq 5 ]] || fail 'wrappers did not replace each other'
+if grep -v '^curl$' "$CONTROL"; then fail 'blanket process control'; fi
+echo 'PASS: shared ownership, custom executable, no blanket control'
+
+refuse() {
+    if "$@" > "$tmp/out" 2> "$tmp/err"; then fail "unexpected success: $*"; fi
+}
+
+# A stale numeric identity now belongs to a different instance of the same
+# executable. Neither its basename nor a live PID is a control capability.
+state="$HOME/.llama-menu"
+cp "$LLAMA_SERVER_BIN" "$tmp/llama-server"
+CAPTURE="$tmp/external" STOPPED="$tmp/foreign-term" "$tmp/llama-server" > /dev/null 2>&1 &
+foreign=$!
+for ((i=0;i<100;i++)); do [[ ! -e "$tmp/external" ]] || break; /bin/sleep .01; done
+[[ -e "$tmp/external" ]] || fail 'external server not running'
+printf '%s\n' "$foreign" > "$state/owner"
+chmod 600 "$state/owner"
+LLAMA_SERVER_BIN="$tmp/llama-server" refuse llama stop
+refuse llama restart
+refuse models serve "$model"
+printf '\002' > "$state/owner" # valid running state without a supervisor lock
+refuse llama stop
+refuse llama start
+rm "$state/owner"
+ln -s "$tmp/external" "$state/owner"
+refuse llama start
+rm "$state/owner"
+chmod 755 "$state"
+refuse llama start
+chmod 700 "$state"
+ln -s "$HOME" "$tmp/linked-home"
+HOME="$tmp/linked-home" refuse llama start
+[[ ! -e "$tmp/foreign-term" && ! -e "$CAPTURE" ]] || fail 'stale identity affected an external instance'
+echo 'PASS: stale owner, recycled identity, unsafe and symlinked state'
+
+touch "$HOME/occupied"
+for report in 'llama status' 'models list' 'models current'; do
+    output=$($report)
+    [[ $output == *external/unverified* && $output != *PID:* && $output != *'● running'* ]] || fail "guessed external identity: $output"
+done
+refuse llama start
+refuse llama restart
+refuse llama stop
+refuse models serve "$model"
+rm "$HOME/occupied"
+touch "$HOME/uncertain"
+refuse llama start
+rm "$HOME/uncertain"
+touch "$tmp/external.release"
+wait "$foreign"
+[[ ! -e "$tmp/foreign-term" && ! -e "$CAPTURE" ]] || fail 'external endpoint adopted'
+echo 'PASS: external and inconclusive probes refuse launch'
+
+touch "$HOME/crash"
+refuse llama start
+if grep -q 'Server ready' "$tmp/out"; then fail 'readiness survived child exit'; fi
+refuse llama stop
+refuse llama restart
+rm "$HOME/crash" "$CAPTURE"
+echo 'PASS: early exit with answering endpoint is not readiness'
+
+llama start > "$tmp/out" 2> "$tmp/err" || fail 'reaped early exit poisoned next start'
+rm "$CAPTURE"
+touch "$CAPTURE.release"
+/bin/sleep .4
+rm "$CAPTURE.release"
+refuse llama stop
+refuse llama restart
+touch "$HOME/occupied"
+refuse llama start
+rm "$HOME/occupied"
+[[ ! -e "$CAPTURE" ]] || fail 'implicit replacement or missing preflight'
+echo 'PASS: reaped exits allow fresh start only after preflight'
+
+llama start > "$tmp/out" 2> "$tmp/err"
+rm "$CAPTURE"
+refuse env LLAMA_SERVER_BIN=/missing llama restart
+[[ $(wc -l < "$STOPPED") -eq 5 ]] || fail 'invalid restart stopped server'
+touch "$HOME/stubborn"
+llama restart spec > "$tmp/out" 2> "$tmp/err"
+ready
+rm "$CAPTURE"
+models serve "$model" > "$tmp/replacement" 2>&1 &
+replacing=$!
+for ((i=0;i<200;i++)); do [[ ! -e "$HOME/requested" ]] || break; /bin/sleep .01; done
+[[ -e "$HOME/requested" ]] || fail 'stop never requested'
+refuse llama start
+refuse llama stop
+if wait "$replacing"; then fail 'replacement succeeded after timeout'; fi
+grep -q 'timed out' "$tmp/replacement" || fail 'missing stop timeout'
+refuse llama restart
+[[ ! -e "$CAPTURE" ]] || fail 'duplicate launch during failed stop'
+touch "$CAPTURE.release"
+/bin/sleep .4
+[[ ! -e "$CAPTURE" ]] || fail 'timeout later launched replacement'
+rm "$CAPTURE.release" "$HOME/stubborn"
+refuse llama restart
+models serve "$model" > "$tmp/out" 2> "$tmp/err" || fail 'completed late stop poisoned fresh serve'
+rm "$CAPTURE"
+llama stop
+echo 'PASS: valid restart, invalid replacement, concurrent and timed-out stop with explicit recovery'
+
+# Interrupt just the requesting client with its own alarm. A second command
+# must not "finish" that replacement, even after the child eventually exits.
+mkdir -m 700 "$tmp/interrupted"
+(
+    export HOME="$tmp/interrupted" CAPTURE="$tmp/interrupted/argv"
+    touch "$HOME/stubborn"
+    llama start > "$tmp/out" 2> "$tmp/err"
+    rm "$CAPTURE"
+    /usr/bin/perl -e 'alarm 1; exec @ARGV' llama restart > "$tmp/out" 2> "$tmp/err" &
+    client=$!
+    result=0
+    wait "$client" 2>/dev/null || result=$?
+    [[ $result -eq 142 ]] || fail "expected interrupted restart, got $result"
+    [[ -e "$HOME/requested" ]] || fail 'restart not interrupted during stop'
+    refuse llama start
+    touch "$CAPTURE.release"
+    /bin/sleep .3
+    refuse llama restart
+    [[ ! -e "$CAPTURE" ]] || fail 'interrupted restart launched replacement'
+    rm "$CAPTURE.release" "$HOME/stubborn"
+    llama start > "$tmp/out" 2> "$tmp/err" || fail 'completed interrupted stop poisoned fresh start'
+    llama stop
+)
+echo 'PASS: interrupted stop grants no replacement authority'
+
+# A damaged mailbox must never be interpreted as a stop request, even when
+# its first byte happens to be the stop opcode.
+mkdir -m 700 "$tmp/damaged"
+(
+    export HOME="$tmp/damaged" CAPTURE="$tmp/damaged/argv" STOPPED="$tmp/damaged/term"
+    llama start > "$tmp/out" 2> "$tmp/err"
+    printf '\003garbage' > "$HOME/.llama-menu/owner"
+    refuse llama stop
+    /bin/sleep .4
+    [[ ! -e "$STOPPED" ]] || fail 'malformed request signaled child'
+    touch "$CAPTURE.release"
+)
+echo 'PASS: malformed live request cannot signal'
 
 expect_launch_failure() {
     local expected=$1

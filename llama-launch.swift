@@ -1,5 +1,238 @@
 import Foundation
 
+// One private mailbox per CLI child. Clients serialize the entire
+// replacement with a directory lock. The supervisor inherits the mailbox's
+// exclusive lock on stdin; the server gets /dev/null instead.
+private enum State: UInt8 {
+    case booting = 1, running, stop, lost = 5, check
+
+    static func valid(_ fd: Int32) -> Bool {
+        var info = stat()
+        return fstat(fd, &info) == 0 && info.st_uid == geteuid() && info.st_nlink == 1 &&
+            info.st_mode == S_IFREG | 0o600
+    }
+
+    static func read(_ fd: Int32) throws -> State {
+        var bytes: (UInt8, UInt8) = (0, 0)
+        guard valid(fd), pread(fd, &bytes, 2, 0) == 1, let state = State(rawValue: bytes.0) else {
+            throw LaunchFailure("Invalid server state")
+        }
+        return state
+    }
+
+    func write(_ fd: Int32) throws {
+        var value = rawValue
+        guard pwrite(fd, &value, 1, 0) == 1 else { throw LaunchFailure("Cannot update server state") }
+    }
+}
+
+// Only a positive waitpid result earns a terminal record. Never interpret
+// an unlocked live opcode, an old PID, or a partial write as a clean exit.
+private enum Reap: String {
+    case spontaneous = "reaped:exit"
+    case requested = "reaped:stop"
+
+    func record() throws {
+        let count = rawValue.utf8.count
+        // Keep byte zero for in-flight client requests. A late check or stop
+        // cannot clobber the supervisor's terminal record.
+        _ = try State.read(0)
+        guard rawValue.withCString({ pwrite(0, $0, count, 1) }) == count else { throw unavailable }
+    }
+
+    static func read(_ fd: Int32) throws -> Reap {
+        let length = 1 + Reap.spontaneous.rawValue.utf8.count
+        var bytes = [UInt8](repeating: 0, count: length + 1)
+        guard State.valid(fd), pread(fd, &bytes, length + 1, 0) == length,
+              let state = State(rawValue: bytes[0]), [.running, .stop, .check].contains(state),
+              let result = Reap(rawValue: String(decoding: bytes[1..<length], as: UTF8.self)),
+              result != .requested || state == .stop else {
+            throw unavailable
+        }
+        return result
+    }
+}
+
+// A display-only snapshot on the locked inode. The control protocol never
+// reads this attribute, and only the supervisor queries its own child's RSS.
+private struct Snapshot: Codable {
+    static let key = "com.llama-menu.status"
+    let pid: pid_t
+    let path: String
+    let speculative: Bool
+    var megabytes: UInt64?
+
+    mutating func publish(initial: Bool) {
+        var task = proc_taskinfo()
+        let size = Int32(MemoryLayout.size(ofValue: task))
+        let bytes = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &task, size)
+        let memory = bytes == size ? task.pti_resident_size / 1_048_576 : nil
+        guard initial || memory != megabytes else { return }
+        megabytes = memory
+        guard let data = try? JSONEncoder().encode(self) else { return }
+        _ = data.withUnsafeBytes { fsetxattr(0, Self.key, $0.baseAddress, $0.count, 0, 0) }
+    }
+
+    static func read() throws -> Snapshot {
+        let directory = try openDirectory(create: false, exclusive: false)
+        defer { close(directory) }
+        let fd = openat(directory, "owner", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { throw unavailable }
+        defer { close(fd) }
+        var data = Data(count: 8192)
+        let count = data.withUnsafeMutableBytes { fgetxattr(fd, key, $0.baseAddress, $0.count, 0, 0) }
+        guard count > 0, try live(fd) == .running else { throw unavailable }
+        data.count = count
+        return try JSONDecoder().decode(Self.self, from: data)
+    }
+}
+
+private func report(_ command: String) {
+    let endpoint = Endpoint.probe(curl: "/usr/bin/env")
+    let snapshot = try? Snapshot.read()
+    let message: String
+    if let snapshot {
+        let model = (snapshot.path as NSString).lastPathComponent
+        let ram = snapshot.megabytes.map { "\($0) MB" } ?? "unavailable"
+        let mode = snapshot.speculative ? "speculative decoding" : "standard"
+        let health = endpoint == .occupied ? "responding" : "not ready"
+        message = command == "current" ? model :
+            "CLI server (\(health))\nPID: \(snapshot.pid)  RAM: \(ram)\nMode: \(mode)\nModel: \(model)"
+    } else {
+        switch endpoint {
+        case .occupied: message = "Endpoint responding (external/unverified)"
+        case .unavailable: message = "Not running"
+        case .uncertain: message = "Endpoint status unknown"
+        }
+    }
+    if command == "list-status" {
+        FileHandle.standardOutput.write(Data(((snapshot?.path ?? "") + "\0" + message + "\0").utf8))
+    } else { print(message) }
+}
+
+private func supervise(_ plan: LaunchPlan) throws {
+    signal(SIGHUP, SIG_IGN)
+    guard try State.read(0) == .booting else { throw LaunchFailure("Invalid launch request") }
+    guard plan.arguments.count >= 2, plan.arguments[0] == "-m" else { throw unavailable }
+    let child = try OwnedChild(plan)
+    var snapshot = Snapshot(pid: child.pid, path: plan.arguments[1],
+                            speculative: plan.arguments.contains("--spec-draft-model"))
+    snapshot.publish(initial: true)
+    try State.running.write(0)
+    var nextSample = DispatchTime.now() + 1
+    while child.running {
+        if DispatchTime.now() >= nextSample {
+            snapshot.publish(initial: false)
+            nextSample = DispatchTime.now() + 1
+        }
+        if !child.stopping {
+            switch try State.read(0) {
+            case .stop:
+                do { try child.requestStop() }
+                catch where child.reaped { break }
+            case .check: if child.running { try State.running.write(0) }
+            default: break
+            }
+        }
+        usleep(100_000)
+    }
+    guard child.reaped else { try State.lost.write(0); return }
+    try (child.stopping ? Reap.requested : .spontaneous).record()
+}
+
+private let unavailable = LaunchFailure("No live CLI owner or unsafe control state")
+
+private func live(_ fd: Int32) throws -> State {
+    guard flock(fd, LOCK_EX | LOCK_NB) == -1, errno == EWOULDBLOCK else { throw unavailable }
+    return try State.read(fd)
+}
+
+private func openDirectory(create: Bool, exclusive: Bool) throws -> Int32 {
+    let home = ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()
+    guard home.hasPrefix("/") else { throw unavailable }
+    let parent = open(home, O_DIRECTORY | O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC)
+    guard parent >= 0 else { throw unavailable }
+    defer { close(parent) }
+    var info = stat()
+    guard fstat(parent, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o022 == 0 else { throw unavailable }
+    if create {
+        guard mkdirat(parent, ".llama-menu", 0o700) == 0 || errno == EEXIST else { throw unavailable }
+    }
+    let directory = openat(parent, ".llama-menu", O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+    guard directory >= 0 else { throw unavailable }
+    guard fstat(directory, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o777 == 0o700,
+          flock(directory, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0 else {
+        close(directory)
+        throw LaunchFailure("Unsafe or busy CLI directory")
+    }
+    return directory
+}
+
+private func control(_ plan: LaunchPlan?, quiet: Bool = false, restart: Bool = false) throws {
+    let directory = try openDirectory(create: plan != nil && !restart, exclusive: true)
+    defer { close(directory) }
+
+    let flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
+    let previous = openat(directory, "owner", flags)
+    if previous >= 0 {
+        defer { close(previous) }
+        if flock(previous, LOCK_EX | LOCK_NB) == 0 {
+            guard plan != nil, !restart else { throw unavailable }
+            _ = try Reap.read(previous)
+        } else {
+            guard errno == EWOULDBLOCK, try State.read(previous) == .running else { throw unavailable }
+            try State.stop.write(previous)
+            let deadline = DispatchTime.now() + 3
+            while flock(previous, LOCK_EX | LOCK_NB) != 0 {
+                guard errno == EWOULDBLOCK, DispatchTime.now() < deadline else {
+                    throw LaunchFailure("Stop timed out; not replacing server")
+                }
+                usleep(25_000)
+            }
+            guard try Reap.read(previous) == .requested else { throw unavailable }
+            print("Stopped")
+        }
+        guard unlinkat(directory, "owner", 0) == 0 else { throw unavailable }
+    } else if errno != ENOENT || restart || plan == nil { throw unavailable }
+    guard let plan else { return }
+    guard Endpoint.probe(curl: "/usr/bin/env") == .unavailable else {
+        throw LaunchFailure("Endpoint occupied or unavailable for inspection; not starting")
+    }
+
+    let fd = openat(directory, "owner", flags | O_CREAT | O_EXCL | O_EXLOCK, 0o600)
+    guard fd >= 0 else { throw unavailable }
+    let mailbox = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    try State.booting.write(fd)
+    let owner = Process()
+    owner.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+    owner.arguments = ["supervise", plan.executable] + plan.arguments
+    owner.standardInput = mailbox
+    if quiet { owner.standardOutput = FileHandle.nullDevice; owner.standardError = FileHandle.nullDevice }
+    try owner.run()
+    try mailbox.close()
+    let current = openat(directory, "owner", flags)
+    guard current >= 0 else { throw unavailable }
+    defer { close(current) }
+    let deadline = DispatchTime.now() + 3
+    while try live(current) == .booting && DispatchTime.now() < deadline { usleep(25_000) }
+    guard try live(current) == .running else { throw unavailable }
+    let attempts = quiet ? 20 : 15
+    for attempt in 1...attempts {
+        let ready = Endpoint.probe(curl: "/usr/bin/env") == .occupied
+        guard try live(current) == .running else { throw unavailable }
+        if ready || attempt == attempts {
+            // Require a fresh waitpid after the probe, not a cached live byte.
+            try State.check.write(current)
+            let limit = DispatchTime.now() + 2
+            while try live(current) == .check && DispatchTime.now() < limit { usleep(25_000) }
+            guard try live(current) == .running else { throw unavailable }
+            print(ready ? "Server ready on http://\(LaunchCore.host):\(LaunchCore.port)" : "Server still loading")
+            return
+        }
+        sleep(1)
+    }
+}
+
 @main
 struct LaunchHelper {
     static func main() {
@@ -8,28 +241,31 @@ struct LaunchHelper {
         do {
             switch args.first {
             case "model-dir" where args.count == 1:
-                writeFields([environment.modelsDirectory])
+                FileHandle.standardOutput.write(Data((environment.modelsDirectory + "\0").utf8))
             case "server-bin" where args.count == 1:
-                writeFields([try environment.serverExecutable()])
-            case "llama" where args.count == 1 || args == ["llama", "spec"]:
-                try writePlan(LaunchCore.plan(.llama, model: LaunchCore.defaultModel,
-                                              draft: args.count == 2 ? LaunchCore.defaultDraft : nil,
-                                              environment: environment))
+                FileHandle.standardOutput.write(Data((try environment.serverExecutable() + "\0").utf8))
+            case "supervise" where args.count >= 2:
+                try supervise(LaunchPlan(executable: args[1], arguments: Array(args.dropFirst(2))))
+            case "status", "current", "list-status": report(args[0])
+            case "stop": try control(nil)
+            case "start", "restart":
+                let draft = args.dropFirst().first == "spec" ? LaunchCore.defaultDraft : nil
+                let plan = try LaunchCore.plan(.llama, model: LaunchCore.defaultModel, draft: draft, environment: environment)
+                if let draft {
+                    print("Starting WITH speculative decoding...\n  Main:  \(LaunchCore.defaultModel)\n  Draft: \(draft)")
+                } else {
+                    print("Starting (no speculative decoding)...")
+                }
+                try control(plan, restart: args.first == "restart")
             case "models-serve" where args.count == 2:
-                try writePlan(LaunchCore.plan(.modelsServe, model: args[1], environment: environment))
-            default:
-                throw LaunchFailure("Usage: llama-launch {model-dir|server-bin|llama [spec]|models-serve <filename>} (NUL-delimited output)")
+                let plan = try LaunchCore.plan(.modelsServe, model: args[1], environment: environment)
+                print("Serving: \(args[1])")
+                try control(plan, quiet: true)
+            default: throw LaunchFailure("Invalid launch command")
             }
         } catch {
             FileHandle.standardError.write(Data("llama-launch: \(error.localizedDescription)\n".utf8))
             exit(1)
         }
-    }
-
-    private static func writePlan(_ plan: LaunchPlan) { writeFields([plan.executable] + plan.arguments) }
-
-    private static func writeFields(_ fields: [String]) {
-        // The wrappers can read paths and argv verbatim, including newlines and shell metacharacters.
-        FileHandle.standardOutput.write(Data((fields.joined(separator: "\0") + "\0").utf8))
     }
 }

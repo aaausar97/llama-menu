@@ -243,7 +243,7 @@ Metrics are polled every 5 seconds from llama-server's native `/metrics` endpoin
 
 ### Server Control
 - **Start Server** — loads model and starts serving
-- **Stop Server** — kills server process, frees RAM
+- **Stop Server** — asks this app’s server to exit
 - **Restart Server** — stop + start (applies new settings)
 - **Unload Model** — stops server, frees model RAM
 
@@ -339,7 +339,7 @@ models serve unsloth/Qwen3.5-9B-GGUF          # Start server with model (by HF s
 models serve Qwen3.5-9B                       # Start server with model (by partial name)
 models delete Qwen3.5-9B-Q4_K_M.gguf         # Delete model file (by exact name)
 models delete unsloth/Qwen3.5-9B-GGUF         # Delete model file (by HF slug)
-models current                                 # Show running model
+models current                                 # Show CLI-owned model or endpoint status
 ```
 
 **Name resolution** for `serve` and `delete`:
@@ -354,8 +354,18 @@ llama start              # Start Qwen_Qwen3.5-9B-Q4_K_M.gguf
 llama start spec         # Also use Qwen_Qwen3.5-0.8B-Q4_K_M.gguf as draft
 llama stop               # Stop server
 llama restart [spec]     # Stop and start the default model, optionally with draft
-llama status             # Check health and speculative mode
+llama status             # Check health and CLI child details
 ```
+
+### Who controls a server?
+
+- The menu controls only the server started by **this running copy** of the app. Stop, Unload and Quit never stop a CLI server. While the app is loading or stopping a model, it won't launch a second one.
+- `llama` and `models serve` share one CLI owner per user and home directory. Either launch command can replace that owner's server. `llama stop` and `llama restart` require a live CLI owner, even if `LLAMA_SERVER_BIN` has since changed. A small `llama-launch` supervisor runs only for the lifetime of the CLI child; it isn't an installed service.
+- `llama status`, `models list` and `models current` report the CLI supervisor's model, not a guess from process names. Status and list include the owned PID, mode and RAM when available. Without a verified CLI owner, a responding endpoint is **external/unverified**, including GUI and legacy launch-agent servers.
+- Servers started elsewhere are read-only. If the default endpoint already responds, or the preflight probe is inconclusive, start is refused. Stop the server from its original controller first. Custom Flags don't change which endpoint the app checks.
+- Replacements validate the launch plan first and wait for the owned child to exit. A busy controller, lost ownership or a three-second stop timeout blocks replacement; there's no forced kill. An interrupted stop can still finish, but won't start a replacement.
+- Once the supervisor confirms the child exited, use `llama start` or `models serve` again, even after a late stop.
+- CLI control uses a private `$HOME/.llama-menu` directory (0700) and `owner` file (0600). Use a real, non-symlinked home directory. Damaged state or a supervisor crash without a confirmed exit blocks control. Remove stale `owner` only after independently confirming both the supervisor and server have exited. Never bypass a busy or slow stop.
 
 ### Launch paths and overrides
 
@@ -373,7 +383,7 @@ bash models list                 # wrappers in the checkout use .build/llama-lau
 bash tests/check.sh              # temporary build, core tests, fake-server shell tests
 ```
 
-`bash setup.sh` builds both Swift executables for macOS 14+ and installs the newly built app to `/Applications/llama-menu.app` and `llama`, `models`, and their sibling `llama-launch` to `/usr/local/bin`. The installed CLI does not need Swift build tools. The tracked app binary is not used for the source install. Setup does not install or unload the legacy launch agent; existing installations can still reference it during lifecycle operations.
+`bash setup.sh` builds both Swift executables for macOS 14+ and installs the newly built app to `/Applications/llama-menu.app` and `llama`, `models`, and their sibling `llama-launch` to `/usr/local/bin`. The installed CLI does not need Swift build tools. The tracked app binary is not used for the source install. Setup, the rebuilt app and both wrappers leave the legacy launch agent untouched.
 
 See [MAINTENANCE.md](MAINTENANCE.md) for the handoff and check history.
 
@@ -406,7 +416,7 @@ Make sure `--ui-mcp-proxy` is enabled (it is by default).
 ### Server is slow
 - Make sure `-ngl 99` is set (GPU offload)
 - Make sure `-fa auto` is set (Flash Attention)
-- Check that you're not accidentally on CPU: `ps aux | grep llama-server` should show high GPU usage
+- Check GPU activity in Activity Monitor.
 
 ### Out of memory
 - Reduce context size (try 8K instead of 16K)

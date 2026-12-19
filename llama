@@ -14,7 +14,7 @@ cmd="${1:-status}"
 shift || true
 
 case "$cmd" in
-    start)
+    start|restart|stop|status)
         script_dir=$(dirname -- "$0")
         helper="$script_dir/llama-launch"
         if [[ ! -x "$helper" ]]; then helper="$script_dir/.build/llama-launch"; fi
@@ -23,68 +23,7 @@ case "$cmd" in
             exit 1
         fi
 
-        profile=(llama)
-        if [[ "${1:-}" == spec ]]; then profile+=(spec); fi
-        # The helper validates before emitting executable + argv as NUL-delimited fields.
-        server=()
-        while IFS= read -r -d '' field; do server+=("$field"); done < <("$helper" "${profile[@]}")
-        [[ ${#server[@]} -gt 0 ]] || exit 1
-
-        # Keep the legacy unload for existing installations; a fresh install has no agent.
-        launchctl unload ~/Library/LaunchAgents/com.llama.server.plist 2>/dev/null || true
-        kill $(pgrep -f "llama-server") 2>/dev/null || true
-        sleep 2
-
-        if [[ "${1:-}" == spec ]]; then
-            echo "Starting WITH speculative decoding..."
-            # The plan begins with executable, -m <path>, --spec-draft-model <path>.
-            echo "  Main:  ${server[2]##*/}"
-            echo "  Draft: ${server[4]##*/}"
-        else
-            echo "Starting (no speculative decoding)..."
-        fi
-        "${server[@]}" &
-
-        # Wait for server to be ready
-        for i in $(seq 1 15); do
-            if curl -s http://127.0.0.1:11434/health > /dev/null 2>&1; then
-                echo "✓ Server ready on http://127.0.0.1:11434"
-                exit 0
-            fi
-            sleep 1
-        done
-        echo "⚠ Server still loading (model may take a moment)"
-        ;;
-
-    stop)
-        echo "Stopping..."
-        launchctl unload ~/Library/LaunchAgents/com.llama.server.plist 2>/dev/null || true
-        kill $(pgrep -f "llama-server") 2>/dev/null || true
-        sleep 1
-        echo "✓ Stopped"
-        ;;
-
-    restart)
-        "$0" stop
-        sleep 2
-        "$0" start "$@"
-        ;;
-
-    status)
-        if curl -s http://127.0.0.1:11434/health > /dev/null 2>&1; then
-            PID=$(pgrep -f "llama-server" | head -1)
-            MEM=$(ps -o rss= -p "$PID" 2>/dev/null | awk '{printf "%.0f MB", $1/1024}')
-            echo "✓ Running (PID: $PID, MEM: $MEM)"
-
-            # Check if speculative is active
-            if pgrep -f "llama-server" | head -1 | xargs ps -o args= -p 2>/dev/null | grep -q "spec-draft"; then
-                echo "  Mode: speculative decoding (draft model active)"
-            else
-                echo "  Mode: standard (no draft model)"
-            fi
-        else
-            echo "✗ Not running"
-        fi
+        exec "$helper" "$cmd" "$@"
         ;;
 
     *)

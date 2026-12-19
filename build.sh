@@ -16,7 +16,7 @@ if ! xcrun --find swiftc >/dev/null; then
 fi
 
 target="$(uname -m)-apple-macosx14.0"
-xcrun swiftc -target "$target" -o "$out/llama-launch" "$root/LaunchCore.swift" "$root/llama-launch.swift"
+xcrun swiftc -target "$target" -o "$out/llama-launch" "$root/LaunchCore.swift" "$root/OwnedChild.swift" "$root/llama-launch.swift"
 ditto "$root/llama-menu.app" "$out/llama-menu.app"
 xcrun swiftc -target "$target" -o "$out/llama-menu.app/Contents/MacOS/llama-menu" \
-    "$root/LaunchCore.swift" "$root/llama-menu.swift" -framework Cocoa
+    "$root/LaunchCore.swift" "$root/OwnedChild.swift" "$root/llama-menu.swift" -framework Cocoa

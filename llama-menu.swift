@@ -5,9 +5,11 @@ import Foundation
 
 class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem!
-    var serverTask: Process?
+    private var child: OwnedChild?
+    private var changing = false
+    private var external = false
     var currentModel: String = ""
-    var isRunning: Bool = false
+    var isRunning: Bool { child != nil }
     var modelLoaded: Bool = false
     var lastActivity: Date = Date()
     var customFlags: [String] = []
@@ -91,6 +93,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
+        let generation = child
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
         task.arguments = ["-s", "--max-time", "2", "\(serverURL)/metrics"]
@@ -100,7 +103,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         do {
             try task.run()
             task.waitUntilExit()
-            guard task.terminationStatus == 0,
+            guard child === generation, modelLoaded, task.terminationStatus == 0,
                   let data = try? pipe.fileHandleForReading.readDataToEndOfFile(),
                   let output = String(data: data, encoding: .utf8) else { return }
             var newGenTps: Double = 0
@@ -139,7 +142,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.title = "🤖"
         statusItem.button?.font = NSFont.systemFont(ofSize: 14)
-        _ = shell("launchctl unload ~/Library/LaunchAgents/com.llama.server.plist 2>/dev/null")
         updateMenu()
         Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             self?.checkHealth()
@@ -149,13 +151,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     // ─── MENU ────────────────────────────────────────────────────────────────────
 
-    @objc func updateMenu() {
+    @objc func updateMenu() { statusItem.menu = makeMenu() }
+
+    private var canLaunch: Bool { !changing && !external && (!isRunning || (modelLoaded && child?.stopping == false)) }
+
+    func makeMenu() -> NSMenu {
         let menu = NSMenu()
+        menu.autoenablesItems = false
         let models = scanModels()
 
         // Status — concise, fits in menu bar
         let statusTitle: String
-        if isRunning && modelLoaded {
+        if child?.stopping == true {
+            statusTitle = "Stopping..."
+        } else if external {
+            statusTitle = "External server (read-only)"
+        } else if isRunning && modelLoaded {
             if tokensPerSecond > 0 {
                 statusTitle = String(format: "● %@ ~%.0f tok/s", currentModel, tokensPerSecond)
             } else if promptTokensPerSecond > 0 {
@@ -171,13 +182,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             statusTitle = "○ Stopped"
         }
         menu.addItem(NSMenuItem(title: statusTitle, action: nil, keyEquivalent: ""))
+        menu.items.first?.isEnabled = false
         menu.addItem(NSMenuItem.separator())
 
         // Model list with sizes
         for m in models {
             let check = (isRunning && modelLoaded && currentModel == m.file) ? " ✓" : ""
             let item = NSMenuItem(title: "\(m.file) (\(formatSize(m.size)))\(check)", action: #selector(switchModel(_:)), keyEquivalent: "")
-            item.target = self; item.representedObject = m.file; menu.addItem(item)
+            item.target = self; item.representedObject = m.file; item.isEnabled = canLaunch; menu.addItem(item)
         }
         if models.isEmpty {
             let i = NSMenuItem(title: "No .gguf files in \(modelsDir)", action: nil, keyEquivalent: "")
@@ -271,7 +283,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Server control
         menu.addItem(NSMenuItem.separator())
-        let ul = NSMenuItem(title: "Unload Model", action: #selector(unload), keyEquivalent: "u"); ul.target = self; ul.isEnabled = isRunning; menu.addItem(ul)
+        let ul = NSMenuItem(title: "Unload Model", action: #selector(unload), keyEquivalent: "u"); ul.target = self; menu.addItem(ul)
         menu.addItem(NSMenuItem.separator())
         let s = NSMenuItem(title: "Start Server", action: #selector(startServer), keyEquivalent: "s"); s.target = self; menu.addItem(s)
         let x = NSMenuItem(title: "Stop Server", action: #selector(stopServer), keyEquivalent: "x"); x.target = self; menu.addItem(x)
@@ -281,7 +293,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let ref = NSMenuItem(title: "Refresh", action: #selector(updateMenu), keyEquivalent: ""); ref.target = self; menu.addItem(ref)
         let q = NSMenuItem(title: "Quit", action: #selector(quitApp), keyEquivalent: "q"); q.target = self; menu.addItem(q)
 
-        statusItem.menu = menu
+        s.isEnabled = canLaunch && !isRunning
+        x.isEnabled = !changing && child?.stopping == false
+        ul.isEnabled = x.isEnabled
+        r.isEnabled = canLaunch && isRunning
+        return menu
     }
 
     func toggleItem(_ t: String, on: Bool, action: Selector) -> NSMenuItem {
@@ -322,8 +338,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         a.accessoryView = i; a.addButton(withTitle: "Start"); a.addButton(withTitle: "Cancel")
         if a.runModal() == .alertFirstButtonReturn {
             do {
-                customFlags = try ArgumentText.parse(i.stringValue)
-                restartServer()
+                launch(model: currentModel, flags: try ArgumentText.parse(i.stringValue))
             } catch { sa("Invalid flags", error.localizedDescription) }
         }
     }
@@ -332,8 +347,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func switchModel(_ s: NSMenuItem) {
         guard let f = s.representedObject as? String else { return }
-        currentModel = f; customFlags = []
-        if isRunning { restartServer() } else { startServer() }
+        launch(model: f, flags: [])
     }
 
     // ─── SERVER CONTROL ─────────────────────────────────────────────────────────
@@ -342,64 +356,150 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func startServer() {
         guard !isRunning else { return }
+        launch(model: currentModel, flags: customFlags)
+    }
+
+    @objc func restartServer() {
+        guard isRunning else { return }
+        launch(model: currentModel, flags: customFlags)
+    }
+
+    private func launch(model: String, flags: [String]) {
+        guard canLaunch else { return }
         do {
-            let plan = try LaunchCore.plan(.gui(settings), model: currentModel, draft: selectedDraft,
-                                           custom: customFlags, environment: launchEnvironment)
-            let t = Process(); t.executableURL = URL(fileURLWithPath: plan.executable); t.arguments = plan.arguments
-            try t.run(); serverTask = t; lastActivity = Date()
-            t.terminationHandler = { [weak self] _ in DispatchQueue.main.async { self?.isRunning = false; self?.modelLoaded = false; self?.serverTask = nil; self?.updateMenu() } }
-            DispatchQueue.global().async { [weak self] in
-                for _ in 0..<60 {
-                    if self?.healthy() == true { DispatchQueue.main.async { self?.isRunning = true; self?.modelLoaded = true; self?.updateMenu() }; return }
-                    sleep(1)
+            let plan = try LaunchCore.plan(.gui(settings), model: model, draft: selectedDraft,
+                                           custom: flags, environment: launchEnvironment)
+            if child != nil {
+                stop { [weak self] stopped in
+                    if stopped { self?.start(plan, model: model, flags: flags) }
                 }
-                DispatchQueue.main.async { self?.sa("Timeout", "Not responding after 60s") }
+            } else {
+                start(plan, model: model, flags: flags)
             }
-            updateMenu()
         } catch { sa("Failed", error.localizedDescription) }
     }
 
-    @objc func stopServer() {
-        serverTask?.terminate(); serverTask = nil; modelLoaded = false; tokensPerSecond = 0; promptTokensPerSecond = 0; totalTokensGenerated = 0; totalPromptTokens = 0; nDecodeCalls = 0
-        _ = shell("pkill -f llama-server 2>/dev/null"); sleep(1)
-        isRunning = false; updateMenu()
+    private func start(_ plan: LaunchPlan, model: String, flags: [String]) {
+        changing = true
+        defer { changing = false; updateMenu() }
+        let endpoint = probe()
+        external = endpoint == .occupied
+        guard endpoint == .unavailable else {
+            sa("Not starting", "Endpoint occupied or unavailable for inspection.")
+            return
+        }
+        do {
+            let launched = try OwnedChild(plan)
+            child = launched
+            currentModel = model
+            customFlags = flags
+            lastActivity = Date()
+            poll(launched, attempts: 60)
+        } catch { sa("Failed", error.localizedDescription) }
     }
 
-    @objc func restartServer() { stopServer(); DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.startServer() } }
+    private func poll(_ launched: OwnedChild, attempts: Int) {
+        DispatchQueue.global().async { [weak self] in
+            let ready = self?.probe() == .occupied
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.child === launched, !launched.stopping, !self.modelLoaded else { return }
+                guard launched.running else { self.clearChild(); return }
+                if ready {
+                    self.modelLoaded = true
+                    self.updateMenu()
+                } else if attempts > 1 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                        guard self?.child === launched, !launched.stopping else { return }
+                        self?.poll(launched, attempts: attempts - 1)
+                    }
+                } else {
+                    self.sa("Timeout", "Server is not responding")
+                }
+            }
+        }
+    }
+
+    private func clearChild() {
+        child = nil; modelLoaded = false
+        tokensPerSecond = 0; promptTokensPerSecond = 0; totalTokensGenerated = 0; totalPromptTokens = 0; nDecodeCalls = 0
+        updateMenu()
+    }
+
+    private func stop(completion: @escaping (Bool) -> Void) {
+        guard !changing, let owned = child, !owned.stopping else { completion(false); return }
+        do { try owned.requestStop() }
+        catch {
+            if !owned.running { clearChild() }
+            sa("Not stopped", error.localizedDescription)
+            completion(false)
+            return
+        }
+        changing = true
+        modelLoaded = false
+        updateMenu()
+        let deadline = DispatchTime.now() + 3
+        func waitForExit() {
+            guard child === owned else { return }
+            if !owned.running {
+                changing = false
+                clearChild()
+                completion(owned.reaped)
+            } else if DispatchTime.now() >= deadline {
+                changing = false
+                sa("Stop timed out", "The server is still stopping.")
+                completion(false)
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: waitForExit)
+            }
+        }
+        DispatchQueue.main.async(execute: waitForExit)
+    }
+
+    @objc func stopServer() { stop { _ in } }
     @objc func unload() { stopServer() }
     @objc func openWeb() { NSWorkspace.shared.open(URL(string: serverURL)!) }
-    @objc func quitApp() { stopServer(); NSApp.terminate(nil) }
+    @objc func quitApp() { NSApp.terminate(nil) }
 
-    // ─── HEALTH ─────────────────────────────────────────────────────────────────
-
-    @objc func checkHealth() {
-        let t = Process(); t.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-        t.arguments = ["-s","--max-time","2","\(serverURL)/health"]
-        let p = Pipe(); t.standardOutput = p; t.standardError = p
-        do { try t.run(); t.waitUntilExit()
-            let was = isRunning; isRunning = (t.terminationStatus == 0)
-            if was != isRunning { DispatchQueue.main.async { [weak self] in self?.updateMenu() } }
-        } catch { if isRunning { isRunning = false; modelLoaded = false; tokensPerSecond = 0; DispatchQueue.main.async { [weak self] in self?.updateMenu() } } }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        prepareToQuit { sender.reply(toApplicationShouldTerminate: $0) }
     }
 
-    func healthy() -> Bool {
-        let t = Process(); t.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-        t.arguments = ["-s","--max-time","2","\(serverURL)/health"]
-        let p = Pipe(); t.standardOutput = p; t.standardError = p
-        do { try t.run(); t.waitUntilExit(); return t.terminationStatus == 0 }
-        catch { return false }
+    func prepareToQuit(reply: @escaping (Bool) -> Void) -> NSApplication.TerminateReply {
+        guard !changing, child?.stopping != true else { return .terminateCancel }
+        guard isRunning else { return .terminateNow }
+        stop { stopped in
+            // A successful stop already completes asynchronously. Reply before
+            // a new menu action can launch another child.
+            if stopped { reply(true) }
+            else { DispatchQueue.main.async { reply(false) } }
+        }
+        return .terminateLater
+    }
+
+    func probe() -> Endpoint { Endpoint.probe(curl: "/usr/bin/curl") }
+
+    @objc func checkHealth() {
+        guard !changing else { return }
+        if let owned = child, !owned.running { clearChild() }
+        if child?.stopping == true { return }
+        let generation = child
+        let result = probe()
+        guard !changing, child === generation else { return }
+        if let owned = generation {
+            guard owned.running else { clearChild(); return }
+            guard modelLoaded != (result == .occupied) else { return }
+            modelLoaded = result == .occupied
+        } else {
+            guard result != .uncertain, external != (result == .occupied) else { return }
+            external = result == .occupied
+        }
+        updateMenu()
     }
 
     func sa(_ t: String, _ m: String) { DispatchQueue.main.async { let a = NSAlert(); a.messageText = t; a.informativeText = m; a.runModal() } }
-
-    @discardableResult func shell(_ c: String) -> String {
-        let t = Process(); t.executableURL = URL(fileURLWithPath: "/bin/bash"); t.arguments = ["-c",c]
-        let p = Pipe(); t.standardOutput = p; t.standardError = p
-        do { try t.run(); t.waitUntilExit(); return String(data: p.fileHandleForReading.readDataToEndOfFile(), encoding:.utf8) ?? "" }
-        catch { return "" }
-    }
 }
 
+#if !MENU_TEST
 @main
 struct MenuBarApp {
     static func main() {
@@ -407,3 +507,4 @@ struct MenuBarApp {
         let d = AppDelegate(); app.delegate = d; app.setActivationPolicy(.accessory); app.run()
     }
 }
+#endif

@@ -160,11 +160,11 @@ cmd_list() {
     printf "%-50s %10s %12s\n" "FILE" "SIZE" "STATUS"
     printf "%-50s %10s %12s\n" "----" "----" "------"
 
-    local current=""
-    if pgrep -f llama-server > /dev/null 2>&1; then
-        current=$(pgrep -f llama-server | head -1 | xargs ps -o args= -p 2>/dev/null | grep -o "\-m [^ ]*" | cut -d' ' -f2)
-        current=$(basename "$current" 2>/dev/null)
-    fi
+    local current report
+    {
+        IFS= read -r -d '' current
+        IFS= read -r -d '' report
+    } < <("$helper" list-status)
 
     local f name size hsize
     for f in "$MODELS_DIR"/*.gguf; do
@@ -180,21 +180,13 @@ cmd_list() {
             hsize=$(echo "$size" | awk '{printf "%.0f KB", $1/1000}')
         fi
         local status="—"
-        [[ "$name" == "$current" ]] && status="● running"
+        [[ "$f" == "$current" ]] && status="● running"
         printf "%-50s %10s %12s\n" "$name" "$hsize" "$status"
     done
 
     echo ""
     echo "=== Server ==="
-    if pgrep -f llama-server > /dev/null 2>&1; then
-        local pid=$(pgrep -f llama-server | head -1)
-        local mem=$(ps -o rss= -p "$pid" 2>/dev/null | awk '{printf "%.0f MB", $1/1024}')
-        echo "  PID:   $pid"
-        echo "  RAM:   $mem"
-    else
-        echo "  (not running)"
-    fi
-    echo ""
+    printf '%s\n\n' "$report"
     echo "=== Disk ==="
     echo "  Models: $(du -sh "$MODELS_DIR" 2>/dev/null | cut -f1)"
     echo "  Free:   $(df -h / | tail -1 | awk '{print $4}')"
@@ -202,28 +194,11 @@ cmd_list() {
 
 cmd_serve() {
     local model="$1"
-    [[ -z "$model" ]] && { echo "Usage: models serve <filename|HF_slug>"; cmd_list; return 1; }
+    [[ -z "$model" ]] && { echo "Usage: models serve <filename|HF_slug>" >&2; return 1; }
 
-    local resolved field server=()
+    local resolved
     IFS= read -r -d '' resolved < <(resolve_model "$model") || return 1
-    while IFS= read -r -d '' field; do server+=("$field"); done < <("$helper" models-serve "$resolved")
-    [[ ${#server[@]} -gt 0 ]] || return 1
-
-    # Stop existing
-    pkill -f llama-server 2>/dev/null || true
-    sleep 2
-
-    echo "Serving: $resolved"
-    nohup "${server[@]}" > /dev/null 2>&1 &
-
-    for i in $(seq 1 20); do
-        if curl -s http://127.0.0.1:11434/health > /dev/null 2>&1; then
-            echo "✓ Server ready on http://127.0.0.1:11434"
-            return
-        fi
-        sleep 1
-    done
-    echo "⚠ Still loading, check: tail -f ~/.llama-server-error.log"
+    exec "$helper" models-serve "$resolved"
 }
 
 cmd_delete() {
@@ -238,21 +213,17 @@ cmd_delete() {
     echo "✓ Deleted: $path ($(du -sh "$path" 2>/dev/null | cut -f1 || echo 'already gone'))"
 }
 
-cmd_current() {
-    pgrep -f llama-server | head -1 | xargs ps -o args= -p 2>/dev/null || echo "(not running)"
-}
-
 # ─── MAIN ─────────────────────────────────────────────────────────────────────
 
 case "${1:-list}" in
-    download|list|serve|delete) load_models_dir ;;
+    download|list|serve|delete|current) load_models_dir ;;
 esac
 
 case "${1:-list}" in
     download)   cmd_download "$2" ;;
     list)       cmd_list ;;
     serve)      cmd_serve "$2" ;;
-    current)    cmd_current ;;
+    current)    exec "$helper" current ;;
     delete)     cmd_delete "$2" ;;
     *)
         echo "Usage: models <download|list|serve|current|delete>"

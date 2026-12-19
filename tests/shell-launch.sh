@@ -49,6 +49,15 @@ printf 'curl\n' >> "$CONTROL"
 [[ ! -e "$HOME/occupied" ]] || exit 0
 [[ ! -e "$HOME/uncertain" ]] || exit 28
 [[ -e "$CAPTURE" ]] || exit 7
+if [[ ${GATE_READY:-} == yes ]]; then
+    touch "$HOME/waiting"
+    for ((i=0;i<500;i++)); do
+        [[ ! -e "$HOME/ready" ]] || exit 0
+        /bin/sleep .02
+    done
+    exit 28
+fi
+[[ ! -e "$HOME/waiting" ]] || exit 7
 EOF
 cat > "$LLAMA_SERVER_BIN" <<'EOF'
 #!/bin/bash
@@ -106,9 +115,32 @@ endpoint=(--host 127.0.0.1 --port 11434 --sleep-idle-seconds 180)
 llama_default=(-ngl 99 --ctx-size 16384 --batch-size 512 "${common[@]}" --metrics "${endpoint[@]}")
 
 : > "$CONTROL"
-bash "$checkout/llama" start > "$tmp/out" 2> "$tmp/err" || { cat "$tmp/err"; fail start; }
+GATE_READY=yes bash "$checkout/llama" start > "$tmp/out" 2> "$tmp/err" &
+starting=$!
+for ((i=0;i<250;i++)); do
+    [[ ! -e "$HOME/waiting" ]] || break
+    /bin/sleep .02
+done
+[[ -e "$HOME/waiting" ]] || fail 'startup did not reach gated readiness probe'
+offline=$(llama status)
+touch "$HOME/occupied"
+online=$(llama status)
+current=$(models current)
+listing=$(models list)
+rm "$HOME/occupied"
+touch "$HOME/ready"
+wait "$starting" || { cat "$tmp/err"; fail start; }
+rm "$HOME/waiting" "$HOME/ready"
+owned=$(llama status)
 LLAMA_SERVER_BIN=/missing llama stop || fail 'custom child not stopped across invocations'
 [[ $(<"$STOPPED") == stopped ]] || fail 'wrong child stopped'
+[[ $owned == *"PID: $(<"$CAPTURE.pid") "* ]] || fail "wrong PID after readiness: $owned"
+for output in "$offline" "$online" "$current" "$listing"; do
+    [[ $output == *'CLI ownership busy'* && $output != *'Not running'* &&
+       $output != *external/unverified* && $output != *PID:* && $output != *Model:* &&
+       $output != *'● running'* ]] || fail "wrong report during startup: $output"
+done
+echo 'PASS: busy CLI ownership during unavailable and responsive probes, owned PID after readiness'
 ready
 check_argv -m "$LLAMA_MODELS_DIR/$main" "${llama_default[@]}"
 grep -Fq 'fake server stdout' "$tmp/out" || fail 'llama lost server stdout'

@@ -87,18 +87,24 @@ private struct Snapshot: Codable {
     }
 }
 
+private struct SnapshotBusy: Error {}
+
 private func report(_ command: String) {
     let endpoint = Endpoint.probe(curl: "/usr/bin/env")
-    let snapshot = try? Snapshot.read()
+    var path = ""
     let message: String
-    if let snapshot {
+    do {
+        let snapshot = try Snapshot.read()
+        path = snapshot.path
         let model = (snapshot.path as NSString).lastPathComponent
         let ram = snapshot.megabytes.map { "\($0) MB" } ?? "unavailable"
         let mode = snapshot.speculative ? "speculative decoding" : "standard"
         let health = endpoint == .occupied ? "responding" : "not ready"
         message = command == "current" ? model :
             "CLI server (\(health))\nPID: \(snapshot.pid)  RAM: \(ram)\nMode: \(mode)\nModel: \(model)"
-    } else {
+    } catch is SnapshotBusy {
+        message = "CLI ownership busy (status unknown)"
+    } catch {
         switch endpoint {
         case .occupied: message = "Endpoint responding (external/unverified)"
         case .unavailable: message = "Not running"
@@ -106,7 +112,7 @@ private func report(_ command: String) {
         }
     }
     if command == "list-status" {
-        FileHandle.standardOutput.write(Data(((snapshot?.path ?? "") + "\0" + message + "\0").utf8))
+        FileHandle.standardOutput.write(Data((path + "\0" + message + "\0").utf8))
     } else { print(message) }
 }
 
@@ -160,9 +166,14 @@ private func openDirectory(create: Bool, exclusive: Bool) throws -> Int32 {
     }
     let directory = openat(parent, ".llama-menu", O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
     guard directory >= 0 else { throw unavailable }
-    guard fstat(directory, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o777 == 0o700,
-          flock(directory, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0 else {
+    guard fstat(directory, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o777 == 0o700 else {
         close(directory)
+        throw LaunchFailure("Unsafe or busy CLI directory")
+    }
+    guard flock(directory, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0 else {
+        let contended = errno == EWOULDBLOCK
+        close(directory)
+        if !exclusive && contended { throw SnapshotBusy() }
         throw LaunchFailure("Unsafe or busy CLI directory")
     }
     return directory

@@ -6,6 +6,7 @@ Keep the newest five dated entries here. See [README.md](README.md) for setup an
 
 - The app controls only its own child; `llama` and `models serve` share a separate, short-lived CLI supervisor. No name-based stops or legacy server agent unloads. See README for read-only endpoints and stale state recovery.
 - CLI reports use owner snapshots, including custom executable names. A confirmed exit permits a fresh start, never an automatic replacement. `bash tests/check.sh` covers reporting, recycled PIDs, replacement validation, late stops and GUI readiness.
+- During startup, CLI reports now show busy ownership instead of guessing from health. The gated regression first reported `Not running`; sandboxed `bash tests/check.sh` then passed with both probe outcomes and the correct child PID after readiness.
 
 ## 2026-12-19 — t_341cc31f
 

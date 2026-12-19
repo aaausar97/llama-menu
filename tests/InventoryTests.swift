@@ -53,6 +53,12 @@ struct InventoryTests {
             precondition(families.observations.count == 2)
             precondition(Inventory.unique(families.observations).count == (dual ? 0 : 2), "incorrect IPv4 overlap")
         }
+        // Model the canonical libproc result without opening the default port.
+        var canonical = Inventory.Snapshot()
+        canonical.add(a, [Listener(bind: .standard, generation: 8, vflag: UInt8(INI_IPV4))])
+        let occupied = Inventory.reconcile([:], current: canonical.observations, fallback: .ready)
+        precondition(occupied.rows.first?.observation.destination == .standard && occupied.fallbackTitle == nil,
+                     "canonical IPv4 listener should claim the default endpoint")
         var mapped = Inventory.Snapshot()
         mapped.add(a, [Listener(bind: Bind(host: "::ffff:127.0.0.1", port: local.bind.port), generation: 8)])
         mapped.add(b, [Listener(bind: any6, generation: 9, vflag: UInt8(INI_IPV6))])

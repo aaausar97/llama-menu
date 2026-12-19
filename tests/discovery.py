@@ -7,6 +7,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import unittest
 
 root = Path(sys.argv[1]).resolve()
 helper = root / 'llama-launch'
@@ -15,9 +16,13 @@ shutil.copy2(root / 'llama-server', other)
 children = []
 
 
-def bound(port=0, host='127.0.0.1'):
+def bound(port=0, host='127.0.0.1', *, v6only=None, reuseport=False):
     sock = socket.socket(socket.AF_INET6 if ':' in host else socket.AF_INET)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if v6only is not None:
+        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, v6only)
+    if reuseport:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
     sock.bind((host, port))
     assert sock.getsockname()[1] != 11434
     return sock
@@ -42,9 +47,50 @@ def report(command='status'):
     return subprocess.check_output([helper, command], text=True, timeout=6).strip()
 
 
+mapped_loopback = '::ffff:127.0.0.1'
+
+
+def mapped_listener():
+    log = root / 'mapped-request'
+    with bound(host=mapped_loopback, v6only=0) as mapped:
+        mapped.listen()
+        port = mapped.getsockname()[1]
+        with spawn(mapped, REQUEST_LOG=str(log)) as pid:
+            mapped.close()
+            status = report()
+            expected = f'External (read-only)  PID: {pid}  127.0.0.1:{port} — ready'
+            observed = log.exists()
+            assert status == expected and observed, f'{status}\nProbe observed: {observed}'
+
+
+def mixed_family_listeners():
+    v4_log, v6_log = root / 'mixed-v4-request', root / 'mixed-v6-request'
+    with bound(reuseport=True) as ipv4:
+        port = ipv4.getsockname()[1]
+        with bound(port, mapped_loopback, v6only=0, reuseport=True) as mapped:
+            ipv4.listen()
+            mapped.listen()
+            with spawn(ipv4, REQUEST_LOG=str(v4_log)) as v4, spawn(mapped, REQUEST_LOG=str(v6_log)) as v6:
+                ipv4.close()
+                mapped.close()
+                status = report()
+                expected = [f'External (read-only)  PID: {pid}  127.0.0.1:{port} — unknown'
+                            for pid in (v4, v6)]
+                v4_seen, v6_seen = v4_log.exists(), v6_log.exists()
+                assert sorted(status.splitlines()) == sorted(expected) and not (v4_seen or v6_seen), (
+                    f'{status}\nRequests observed: IPv4={v4_seen}, mapped IPv6={v6_seen}')
+                # Try stale, formerly unique metrics targets for both owners.
+                for pid in (v4, v6):
+                    subprocess.run([root / 'inventory-tests', str(pid), 'shared'], check=True)
+                assert not (v4_log.exists() or v6_log.exists()), 'metrics sent to a mixed-family listener'
+
+
 with bound() as offline:
     url = f'http://127.0.0.1:{offline.getsockname()[1]}'
 os.environ.update(PROBE_URL=url, PREFLIGHT_URL=url, HOME=str(root), LLAMA_MODELS_DIR=str(root))
+mapped_tests = unittest.TestSuite(unittest.FunctionTestCase(case)
+                                 for case in (mapped_listener, mixed_family_listeners))
+mapped_result = unittest.TextTestRunner(verbosity=2).run(mapped_tests)
 with bound() as first:
     first.listen()
     port = first.getsockname()[1]
@@ -133,3 +179,5 @@ with bound() as responder:
             subprocess.run([helper, 'stop'], check=True)
         assert 'external/unverified' in report()
         print('PASS: exact alternate child, actual startup URL, ownership independent of readiness and fallback')
+
+sys.exit(not mapped_result.wasSuccessful())

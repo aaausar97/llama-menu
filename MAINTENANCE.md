@@ -7,6 +7,7 @@ Keep the newest five dated entries here. See [README.md](README.md) for setup an
 - Menu and CLI reports now show local llama-server PIDs and actual listening addresses. External servers are read-only. A shared, missing or replaced listener cannot supply the owned child's readiness or metrics. Launch defaults and stop authority are unchanged.
 - RED: sandboxed `tests/discovery.sh` failed with `AssertionError: Not running` for an independent non-default listener. GREEN: the same fixture reported `External (read-only)` with its PID and endpoint. Sandboxed `tests/check.sh` passed, including IPv4/IPv6, multiple and shared listeners, restart, unavailable metrics, menu rows and CLI ownership.
 - Follow-up: a listener shared with an unrelated executable incorrectly showed `ready`, and `models current` appended external rows to the owned filename. Sandboxed `tests/discovery.sh` and `tests/check.sh` passed after the fixes, including no health or metrics requests to the shared socket and clearing menu samples on a same-address rebind.
+- Darwin libproc reports IPv4-mapped listeners as `AF_INET6` with only the IPv4 flag and without the `::ffff:` prefix. Render these as IPv4 at discovery so probes, default occupancy and collisions use the same address. Sandboxed `tests/discovery.sh` and `tests/check.sh` both passed (exit 0), including the mapped and mixed-family socket regressions.
 
 ## 2026-12-19 — t_e33ba77d
 

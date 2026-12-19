@@ -81,7 +81,11 @@ struct Listener: Hashable, Sendable {
         var ip = info.soi_proto.pri_tcp.tcpsi_ini
         var text = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
         let length = socklen_t(text.count)
-        switch info.soi_family {
+        // Darwin exports mapped IPv4 listeners as AF_INET6 but strips the ::ffff: prefix.
+        let families = UInt8(INI_IPV4 | INI_IPV6)
+        let family = info.soi_family == AF_INET6 && ip.insi_vflag & families == UInt8(INI_IPV4)
+            ? AF_INET : info.soi_family
+        switch family {
         case AF_INET:
             guard inet_ntop(AF_INET, &ip.insi_laddr.ina_46.i46a_addr4, &text, length) != nil else { return nil }
         case AF_INET6:

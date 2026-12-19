@@ -7,8 +7,8 @@ if [[ ${1:-} != --fixture ]]; then
     tmp=$(cd "$tmp" && pwd -P)
     trap 'rm -rf "$tmp"' EXIT
     cd "$root"
-    xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -D PROBE_TEST -o "$tmp/llama-launch" \
-        LaunchCore.swift OwnedChild.swift ProbeClient.swift llama-launch.swift
+    xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -D PROBE_TEST -D SHELL_TEST -o "$tmp/llama-launch" \
+        LaunchCore.swift OwnedChild.swift ProbeClient.swift ServerInventory.swift llama-launch.swift
     /usr/bin/python3 tests/fixture.py "$tmp" /bin/bash tests/shell-launch.sh --fixture "$tmp"
     exit
 fi

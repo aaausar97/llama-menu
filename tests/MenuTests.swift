@@ -11,8 +11,20 @@ private final class Menu: AppDelegate {
     override func health() async -> Health {
         await withCheckedContinuation { healthRequests.append($0) }
     }
-    override func fetchMetrics() async throws -> Metrics {
-        try await withCheckedThrowingContinuation { metricsRequests.append($0) }
+    var injected: Inventory?
+    var generation: UInt64 = 1
+    override func inventory(childPID: pid_t?) async -> (RuntimeID?, Inventory) {
+        if let injected { return (nil, injected) }
+        let owner = childPID.flatMap(RuntimeID.read)
+        let result = await health()
+        guard let owner else { return (nil, Inventory(fallback: result)) }
+        let listener = Listener(bind: .standard, generation: generation)
+        let observation = Observation(runtime: owner, destination: .standard, sockets: [listener])
+        return (owner, Inventory(rows: [.init(observation: observation, health: result)]))
+    }
+    override func fetchMetrics(for observation: Observation) async -> (valid: Bool, sample: Metrics?) {
+        let sample = try? await withCheckedThrowingContinuation { metricsRequests.append($0) }
+        return (true, sample)
     }
     var title: String { rendered?.items.first?.title ?? "" }
     var metricTitles: [String] {
@@ -67,6 +79,24 @@ struct MenuTests {
         require(menu.rendered?.item(withTitle: "Start Server")?.isEnabled == true, "external endpoint not cleared")
         print("PASS: GUI responsive preflight and read-only external endpoint")
 
+        let other = RuntimeID(pid: 402, seconds: 10, micros: 1)
+        let socket = Listener(bind: .standard, generation: 7)
+        let endpoint = Observation(runtime: other, destination: .standard, sockets: [socket])
+        let idle = Observation(runtime: RuntimeID(pid: 403, seconds: 10, micros: 2), destination: nil, sockets: [])
+        menu.injected = Inventory(rows: [.init(observation: endpoint, health: .ready), .init(observation: idle, health: nil)])
+        menu.checkHealth()
+        require(menu.title.contains("402") && menu.title.contains("127.0.0.1:11434"), "missing identified endpoint")
+        let rows = menu.rendered!.items.filter { $0.title.contains("read-only") }
+        precondition(rows.count == 2 && rows.allSatisfy { !$0.isEnabled && $0.action == nil })
+        precondition(rows[1].title.contains("403") && rows[1].title.contains("unknown"))
+        precondition(!menu.modelLoaded && !menu.isRunning && menu.metricsRequests.isEmpty)
+        precondition(menu.rendered?.item(withTitle: "Start Server")?.isEnabled == false)
+        menu.injected = nil
+        menu.checkHealth()
+        respond(.failed(.refused))
+        require(menu.title.contains("Stopped"), "stale external listener")
+        print("PASS: identified read-only menu rows, process-only and no adoption")
+
         menu.startServer()
         menu.startServer()
         respond(.failed(.refused))
@@ -90,8 +120,19 @@ struct MenuTests {
 
         respond(.ready)
         require(menu.metricsRequests.count == 1, "no metrics after readiness")
-        menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 33))
-        require(menu.title.contains("33 tok/s"), "missing live metrics")
+        menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 33, generated: 77))
+        require(menu.title.contains("33 tok/s") && menu.metricTitles.contains("Generated: 77 tokens"), "missing live metrics")
+        let endpointTitle = menu.rendered!.items.first { $0.title.hasPrefix("This app  ") }!.title
+        menu.generation += 1
+        menu.checkHealth()
+        respond(.ready)
+        require(menu.metricsRequests.count == 1, "missing gated metrics for rebound listener")
+        precondition(menu.rendered?.item(withTitle: endpointTitle) != nil && menu.modelLoaded)
+        precondition(!menu.title.contains("tok/s") && menu.metricTitles.contains("Generated: unavailable"),
+                     "same-address rebind inherited metrics while new sample was pending")
+        print("PASS: unchanged endpoint text, new socket generation clears rate and counts before metrics return")
+        menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 41))
+        require(menu.title.contains("41 tok/s"), "new listener missing metrics")
         menu.checkHealth()
         respond(.ready)
         require(menu.metricsRequests.count == 1, "no metrics refresh")

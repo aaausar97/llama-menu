@@ -9,6 +9,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var child: OwnedChild?
     private var changing = false
     private var external = false
+    private var endpointRows: [String] = []
     var currentModel: String = ""
     var isRunning: Bool { child != nil }
     private var lastHealth: Health?
@@ -21,6 +22,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var draftModel: String = ""
 
     private var metrics: Metrics?
+    private var sampledListener: Observation?
     private var polling: Task<Void, Never>?
     private lazy var client = ProbeClient(baseURL: URL(string: serverURL)!)
 
@@ -79,6 +81,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.title = "🤖"
         statusItem.button?.font = NSFont.systemFont(ofSize: 14)
+        checkHealth()
         updateMenu()
         Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.checkHealth() }
@@ -102,6 +105,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             statusTitle = "Stopping..."
         } else if changing {
             statusTitle = "Checking endpoint..."
+        } else if !isRunning && !endpointRows.isEmpty {
+            statusTitle = endpointRows[0]
         } else if external {
             statusTitle = "External server (read-only): \(lastHealth?.message ?? "unknown")"
         } else if modelLoaded {
@@ -115,14 +120,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 statusTitle = "● \(currentModel)\(idleStr)"
             }
         } else if isRunning {
-            statusTitle = "● \(currentModel) \(lastHealth?.message ?? "loading")..."
+            statusTitle = "● \(currentModel) \(lastHealth?.message ?? "status unknown")..."
         } else if let lastHealth, lastHealth.endpoint == .uncertain {
             statusTitle = "Endpoint status unknown: \(lastHealth.message)"
+        } else if lastHealth == nil && polling != nil {
+            statusTitle = "Checking endpoint..."
         } else {
             statusTitle = "○ Stopped"
         }
         menu.addItem(NSMenuItem(title: statusTitle, action: nil, keyEquivalent: ""))
         menu.items.first?.isEnabled = false
+        for title in endpointRows where title != statusTitle {
+            menu.addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
+        }
         menu.addItem(NSMenuItem.separator())
 
         // Model list with sizes
@@ -354,6 +364,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         polling?.cancel()
         polling = nil
         lastHealth = nil
+        endpointRows = []
+        sampledListener = nil
         metrics = nil
     }
 
@@ -419,7 +431,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func health() async -> Health { await client.health() }
-    func fetchMetrics() async throws -> Metrics { try await client.metrics() }
+    func inventory(childPID: pid_t?) async -> (RuntimeID?, Inventory) {
+        await Inventory.poll(childPID: childPID, fallback: client)
+    }
+
+    func fetchMetrics(for observation: Observation) async -> (valid: Bool, sample: Metrics?) {
+        await Inventory.metrics(for: observation)
+    }
 
     private func showEndpoint(_ result: Health) {
         if result.endpoint != .uncertain { external = result.endpoint == .occupied }
@@ -439,29 +457,51 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // A cancelled generation must never release its successor's reservation.
             defer { if !Task.isCancelled { polling = nil } }
             for attempt in 1...attempts {
-                let result = await health()
+                let (owner, report) = await inventory(childPID: child?.pid)
                 guard !Task.isCancelled, self.child === child else { return }
+                var titles = report.externalTitles(excluding: owner)
+                if let fallback = report.fallbackTitle { titles.append(fallback) }
                 guard let child else {
-                    if lastHealth != result { showEndpoint(result) }
+                    let occupied = report.rows.contains(where: \.observation.claimsDefault)
+                    if occupied || report.fallback?.endpoint != .uncertain {
+                        external = occupied || report.fallback?.endpoint == .occupied
+                    }
+                    if lastHealth != report.fallback || endpointRows != titles {
+                        endpointRows = titles
+                        lastHealth = report.fallback
+                        updateMenu()
+                    }
                     return
                 }
                 guard child.running else { clearChild(); return }
-                if lastHealth != result {
+                let row = report.preferred(owner)
+                let result = row?.health
+                titles += report.rows.filter { $0.observation.runtime == owner }.map { "This app  \($0.title)" }
+                if lastHealth != result || endpointRows != titles || sampledListener != row?.observation {
+                    if result != .ready || sampledListener != row?.observation { metrics = nil }
+                    sampledListener = row?.observation
+                    endpointRows = titles
                     lastHealth = result
-                    metrics = nil
                     updateMenu()
                 }
-                if result == .ready {
-                    let sample = try? await fetchMetrics()
+                if let row, result == .ready {
+                    let (valid, sample) = await fetchMetrics(for: row.observation)
                     guard !Task.isCancelled, self.child === child else { return }
                     guard child.running else { clearChild(); return }
-                    if metrics != sample { metrics = sample; updateMenu() }
+                    if !valid {
+                        lastHealth = nil
+                        sampledListener = nil
+                        endpointRows = report.externalTitles(excluding: owner)
+                        if let fallback = report.fallbackTitle { endpointRows.append(fallback) }
+                        metrics = nil
+                        updateMenu()
+                    } else if metrics != sample { metrics = sample; updateMenu() }
                     return
                 }
                 if attempt < attempts {
                     do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 } else if attempts > 1 {
-                    sa("Timeout", "Server not ready: \(result.message).")
+                    sa("Timeout", "Server not ready: \(result?.message ?? "unknown").")
                 }
             }
         }

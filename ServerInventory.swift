@@ -1,0 +1,262 @@
+import Foundation
+
+// Display identity only. Neither a PID nor a successful probe confers control.
+struct RuntimeID: Hashable, Codable, Sendable {
+    let pid: pid_t
+    let seconds: UInt64
+    let micros: UInt64
+
+    static func read(_ pid: pid_t) -> Self? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout.size(ofValue: info))
+        guard pid > 0, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+              info.pbi_uid == geteuid() else { return nil }
+        return Self(pid: pid, seconds: info.pbi_start_tvsec, micros: info.pbi_start_tvusec)
+    }
+}
+
+struct Bind: Hashable, Sendable, CustomStringConvertible {
+    let host: String
+    let port: UInt16
+    static let standard = Bind(host: LaunchCore.host, port: UInt16(LaunchCore.port)!)
+    var description: String { host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)" }
+    var destination: Bind {
+        switch host {
+        case "0.0.0.0": return Bind(host: "127.0.0.1", port: port)
+        case "::": return Bind(host: "::1", port: port)
+        default: return self
+        }
+    }
+    func overlaps(_ other: Bind) -> Bool {
+        guard port == other.port else { return false }
+        if host == other.host { return true }
+        guard host.contains(":") == other.host.contains(":") else { return false }
+        return host == "0.0.0.0" || host == "::" || other.host == "0.0.0.0" || other.host == "::"
+    }
+
+    var url: URL? {
+        let target = destination
+        guard target.host == "::1" || target.host.hasPrefix("127.") else { return nil }
+        return URL(string: "http://\(target)")
+    }
+}
+
+struct Listener: Hashable, Sendable {
+    let bind: Bind
+    let generation: UInt64
+    var vflag: UInt8 = 0
+
+    // Coverage is collision evidence, not another probe destination.
+    private var ipv4: Bind? {
+        if !bind.host.contains(":") { return bind }
+        let both = UInt8(INI_IPV4 | INI_IPV6)
+        if bind.host == "::", vflag & both == both {
+            return Bind(host: "0.0.0.0", port: bind.port)
+        }
+        // inet_ntop renders mapped addresses with a dotted IPv4 suffix.
+        if bind.host.hasPrefix("::ffff:"), bind.host.contains(".") {
+            return Bind(host: String(bind.host.dropFirst("::ffff:".count)), port: bind.port)
+        }
+        return nil
+    }
+
+    func overlaps(_ other: Listener) -> Bool {
+        guard bind.port == other.bind.port else { return false }
+        let lhs = ipv4, rhs = other.ipv4
+        if let lhs, let rhs { return lhs.overlaps(rhs) }
+        // Mapped addresses cover IPv4 only, unlike a dual-stack wildcard.
+        guard lhs == nil || bind.host == "::", rhs == nil || other.bind.host == "::" else { return false }
+        return bind.overlaps(other.bind)
+    }
+
+    var claimsDefault: Bool { ipv4?.overlaps(.standard) == true }
+
+    static func read(_ pid: pid_t, _ fd: Int32) -> Self? {
+        var socket = socket_fdinfo()
+        let size = Int32(MemoryLayout.size(ofValue: socket))
+        guard proc_pidfdinfo(pid, fd, PROC_PIDFDSOCKETINFO, &socket, size) == size else { return nil }
+        let info = socket.psi
+        guard info.soi_kind == SOCKINFO_TCP, info.soi_protocol == IPPROTO_TCP,
+              info.soi_proto.pri_tcp.tcpsi_state == TSI_S_LISTEN else { return nil }
+        var ip = info.soi_proto.pri_tcp.tcpsi_ini
+        var text = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        let length = socklen_t(text.count)
+        switch info.soi_family {
+        case AF_INET:
+            guard inet_ntop(AF_INET, &ip.insi_laddr.ina_46.i46a_addr4, &text, length) != nil else { return nil }
+        case AF_INET6:
+            guard inet_ntop(AF_INET6, &ip.insi_laddr.ina_6, &text, length) != nil else { return nil }
+        default: return nil
+        }
+        let port = UInt16(bigEndian: UInt16(truncatingIfNeeded: ip.insi_lport))
+        return Self(bind: Bind(host: String(cString: text), port: port), generation: ip.insi_gencnt, vflag: ip.insi_vflag)
+    }
+
+    static func all(_ pid: pid_t) -> [Self] {
+        let bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard bytes > 0 else { return [] }
+        let stride = MemoryLayout<proc_fdinfo>.stride
+        var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(bytes) / stride + 16)
+        let used = fds.withUnsafeMutableBytes { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count)) }
+        return fds.prefix(max(0, Int(used) / stride)).compactMap {
+            $0.proc_fdtype == PROX_FDTYPE_SOCKET ? read(pid, $0.proc_fd) : nil
+        }
+    }
+}
+
+struct Observation: Hashable, Sendable {
+    let runtime: RuntimeID
+    let destination: Bind?
+    let sockets: Set<Listener>
+    var contested = false
+    var claimsDefault: Bool { sockets.contains(where: \.claimsDefault) }
+    var address: String {
+        guard let destination else { return "no observed listener" }
+        return sockets.first(where: { $0.bind != destination })?.bind.description ?? destination.description
+    }
+}
+
+struct Inventory: Sendable {
+    struct Row: Equatable, Sendable {
+        let observation: Observation
+        let health: Health?
+        var title: String {
+            "PID: \(observation.runtime.pid)  \(observation.address) — \(health?.message ?? "unknown")"
+        }
+    }
+    var rows: [Row] = []
+    var fallback: Health?
+
+    func preferred(_ owner: RuntimeID?) -> Row? {
+        let owned = rows.lazy.filter { $0.observation.runtime == owner }
+        return owned.first { $0.health == .ready } ?? owned.first { $0.health != nil } ?? owned.first
+    }
+
+    func externalTitles(excluding owner: RuntimeID?) -> [String] {
+        rows.compactMap { $0.observation.runtime == owner ? nil : "External (read-only)  \($0.title)" }
+    }
+
+    var fallbackTitle: String? {
+        guard let fallback, fallback.endpoint != .unavailable else { return nil }
+        let status = fallback.endpoint == .uncertain ? "status unknown" : "responding"
+        let detail = fallback == .ready ? "" : ": \(fallback.message)"
+        return "Endpoint \(Bind.standard) \(status) (external/unverified, read-only)\(detail)"
+    }
+
+    struct Snapshot {
+        private(set) var processes: [RuntimeID: Set<Listener>] = [:]
+        private var collisions: Set<Bind> = []
+        mutating func add(_ runtime: RuntimeID, _ listeners: [Listener]) {
+            processes[runtime, default: []].formUnion(listeners)
+        }
+        var observations: [Observation] {
+            processes.flatMap { runtime, listeners -> [Observation] in
+                if listeners.isEmpty { return [Observation(runtime: runtime, destination: nil, sockets: [])] }
+                return Dictionary(grouping: listeners, by: { $0.bind.destination }).map {
+                    Observation(runtime: runtime, destination: $0.key, sockets: Set($0.value),
+                                contested: collisions.contains($0.key))
+                }
+            }.sorted {
+                if $0.runtime.pid != $1.runtime.pid { return $0.runtime.pid < $1.runtime.pid }
+                return $0.address < $1.address
+            }
+        }
+
+        static func capture(owner: RuntimeID?) -> Self {
+            var result = Self()
+            let bytes = proc_listpids(UInt32(PROC_UID_ONLY), geteuid(), nil, 0)
+            let stride = MemoryLayout<pid_t>.stride
+            var pids = [pid_t](repeating: 0, count: max(0, Int(bytes) / stride) + 64)
+            let used = pids.withUnsafeMutableBytes {
+                proc_listpids(UInt32(PROC_UID_ONLY), geteuid(), $0.baseAddress, Int32($0.count))
+            }
+            // PROC_PIDPATHINFO_MAXSIZE is a compound macro unavailable to Swift.
+            var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+            #if PROBE_TEST
+            let allowed = ProcessInfo.processInfo.environment["FIXTURE_PIDS"]?.split(separator: ",").compactMap { pid_t($0) }
+            #endif
+            var others: [RuntimeID] = []
+            for pid in pids.prefix(max(0, Int(used) / stride)) where pid > 0 {
+                #if PROBE_TEST
+                guard allowed?.contains(pid) == true || pid == owner?.pid else { continue }
+                #endif
+                guard let id = RuntimeID.read(pid) else { continue }
+                guard id == owner || (proc_pidpath(pid, &path, UInt32(path.count)) > 0 &&
+                                      String(cString: path).hasSuffix("/llama-server")) else {
+                    others.append(id)
+                    continue
+                }
+                let listeners = Listener.all(pid)
+                if RuntimeID.read(pid) == id { result.add(id, listeners) }
+            }
+
+            // Other executables can answer a shared socket, but never become rows.
+            let candidates = result.processes.values.joined().filter { $0.bind.url != nil }
+            guard !candidates.isEmpty else { return result }
+            for id in others {
+                let listeners = Listener.all(id.pid)
+                guard !listeners.isEmpty, RuntimeID.read(id.pid) == id else { continue }
+                for candidate in candidates where listeners.contains(where: candidate.overlaps) {
+                    result.collisions.insert(candidate.bind.destination)
+                }
+            }
+            return result
+        }
+    }
+
+    // Only a unique, unchanged socket set may carry a sample across an await.
+    static func unique(_ rows: [Observation]) -> Set<Observation> {
+        let groups = Dictionary(grouping: rows, by: { $0.destination?.port })
+        return Set(rows.filter { row in
+            guard !row.contested, let target = row.destination, target.url != nil else { return false }
+            return !groups[target.port, default: []].contains { other in
+                other.runtime != row.runtime && other.sockets.contains { socket in
+                    row.sockets.contains(where: socket.overlaps)
+                }
+            }
+        })
+    }
+
+    static func reconcile(_ samples: [Observation: Health], current: [Observation], fallback: Health? = nil) -> Inventory {
+        let eligible = unique(current)
+        let rows = current.map { Row(observation: $0, health: eligible.contains($0) ? samples[$0] : nil) }
+        return Inventory(rows: rows, fallback: current.contains(where: \.claimsDefault) ? nil : fallback)
+    }
+
+    // The GUI retains exclusive waitpid authority throughout the poll. Resolve
+    // its child on the cooperative executor, not during AppKit event handling.
+    static func poll(childPID: pid_t?, fallback: ProbeClient) async -> (RuntimeID?, Inventory) {
+        let owner = childPID.flatMap(RuntimeID.read)
+        return (owner, await poll(owner: owner, fallback: fallback))
+    }
+
+    static func poll(owner: RuntimeID?, fallback client: ProbeClient?) async -> Inventory {
+        let before = Snapshot.capture(owner: owner).observations
+        let checkDefault = !before.contains(where: \.claimsDefault)
+        async let fallback = checkDefault ? client?.health() : nil
+        let samples = await withTaskGroup(of: (Observation, Health).self) { group in
+            for observation in unique(before) {
+                // Startup needs the other owners for ambiguity checks only.
+                guard client != nil || observation.runtime == owner,
+                      let url = observation.destination?.url else { continue }
+                group.addTask { (observation, await ProbeClient(baseURL: url).health()) }
+            }
+            var results: [Observation: Health] = [:]
+            for await (key, value) in group { results[key] = value }
+            return results
+        }
+        let occupancy = await fallback
+        guard !Task.isCancelled else { return Inventory() }
+        let after = Snapshot.capture(owner: owner).observations
+        return reconcile(samples, current: after, fallback: occupancy)
+    }
+
+    static func metrics(for observation: Observation) async -> (valid: Bool, sample: Metrics?) {
+        func stillUnique() -> Bool {
+            !Task.isCancelled && unique(Snapshot.capture(owner: observation.runtime).observations).contains(observation)
+        }
+        guard let url = observation.destination?.url, stillUnique() else { return (false, nil) }
+        let sample = try? await ProbeClient(baseURL: url).metrics()
+        return stillUnique() ? (true, sample) : (false, nil)
+    }
+}

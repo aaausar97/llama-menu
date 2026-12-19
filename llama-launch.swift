@@ -58,6 +58,7 @@ private enum Reap: String {
 private struct Snapshot: Codable {
     static let key = "com.llama-menu.status"
     let pid: pid_t
+    let runtime: RuntimeID?
     let path: String
     let speculative: Bool
     var megabytes: UInt64?
@@ -79,6 +80,10 @@ private struct Snapshot: Codable {
         let fd = openat(directory, "owner", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else { throw unavailable }
         defer { close(fd) }
+        return try read(fd)
+    }
+
+    static func read(_ fd: Int32) throws -> Snapshot {
         var data = Data(count: 8192)
         let count = data.withUnsafeMutableBytes { fgetxattr(fd, key, $0.baseAddress, $0.count, 0, 0) }
         guard count > 0, try live(fd) == .running else { throw unavailable }
@@ -98,26 +103,39 @@ private let preflight = probe
 #endif
 
 private func report(_ command: String) async {
-    let health = await probe.health()
+    let initial = try? Snapshot.read()
+    if command == "current", let initial {
+        print((initial.path as NSString).lastPathComponent)
+        return
+    }
+    let inventory = await Inventory.poll(owner: initial?.runtime, fallback: probe)
     var path = ""
-    let message: String
+    var lines: [String] = []
     do {
         let snapshot = try Snapshot.read()
         path = snapshot.path
         let model = (snapshot.path as NSString).lastPathComponent
         let ram = snapshot.megabytes.map { "\($0) MB" } ?? "unavailable"
         let mode = snapshot.speculative ? "speculative decoding" : "standard"
-        message = command == "current" ? model :
-            "CLI server (\(health.message))\nPID: \(snapshot.pid)  RAM: \(ram)\nMode: \(mode)\nModel: \(model)"
-    } catch is SnapshotBusy {
-        message = "CLI ownership busy (status unknown)"
-    } catch {
-        switch health.endpoint {
-        case .occupied: message = "Endpoint responding (external/unverified): \(health.message)"
-        case .unavailable: message = "Not running"
-        case .uncertain: message = "Endpoint status unknown: \(health.message)"
+        let owner = snapshot.runtime
+        let health = inventory.preferred(owner)?.health?.message ?? "unknown"
+        if command == "current" {
+            lines.append(model)
+        } else {
+            lines.append("CLI server (\(health))\nPID: \(snapshot.pid)  RAM: \(ram)\nMode: \(mode)\nModel: \(model)")
+            for row in inventory.rows where row.observation.runtime == owner {
+                lines.append("\(row.observation.address) — \(row.health?.message ?? "unknown")")
+            }
+            lines += inventory.externalTitles(excluding: owner)
+            if let fallback = inventory.fallbackTitle { lines.append(fallback) }
         }
+    } catch is SnapshotBusy {
+        lines.append("CLI ownership busy (status unknown)")
+    } catch {
+        lines = inventory.externalTitles(excluding: nil)
+        if let fallback = inventory.fallbackTitle { lines.append(fallback) }
     }
+    let message = lines.isEmpty ? (inventory.fallback?.endpoint == .unavailable ? "Not running" : "Endpoint status unknown") : lines.joined(separator: "\n")
     if command == "list-status" {
         FileHandle.standardOutput.write(Data((path + "\0" + message + "\0").utf8))
     } else { print(message) }
@@ -128,7 +146,7 @@ private func supervise(_ plan: LaunchPlan) throws {
     guard try State.read(0) == .booting else { throw LaunchFailure("Invalid launch request") }
     guard plan.arguments.count >= 2, plan.arguments[0] == "-m" else { throw unavailable }
     let child = try OwnedChild(plan)
-    var snapshot = Snapshot(pid: child.pid, path: plan.arguments[1],
+    var snapshot = Snapshot(pid: child.pid, runtime: RuntimeID.read(child.pid), path: plan.arguments[1],
                             speculative: plan.arguments.contains("--spec-draft-model"))
     snapshot.publish(initial: true)
     try State.running.write(0)
@@ -235,9 +253,21 @@ private func control(_ plan: LaunchPlan?, quiet: Bool = false, restart: Bool = f
     let deadline = DispatchTime.now() + 3
     while try live(current) == .booting && DispatchTime.now() < deadline { usleep(25_000) }
     guard try live(current) == .running else { throw unavailable }
+    #if !SHELL_TEST
+    let ownerID = (try? Snapshot.read(current))?.runtime
+    #endif
     let attempts = quiet ? 20 : 15
     for attempt in 1...attempts {
-        let health = await probe.health()
+        #if SHELL_TEST
+        // Script children have no sockets; the shell harness supplies their HTTP transport.
+        let health: Health? = await probe.health()
+        let address: String? = Bind.standard.description
+        #else
+        let inventory = await Inventory.poll(owner: ownerID, fallback: nil)
+        let row = inventory.preferred(ownerID)
+        let health = row?.health
+        let address = row?.observation.destination?.description
+        #endif
         let ready = health == .ready
         guard try live(current) == .running else { throw unavailable }
         if ready || attempt == attempts {
@@ -246,7 +276,11 @@ private func control(_ plan: LaunchPlan?, quiet: Bool = false, restart: Bool = f
             let limit = DispatchTime.now() + 2
             while try live(current) == .check && DispatchTime.now() < limit { usleep(25_000) }
             guard try live(current) == .running else { throw unavailable }
-            print(ready ? "Server ready on http://\(LaunchCore.host):\(LaunchCore.port)" : "Server still loading (\(health.message))")
+            if ready, let endpoint = address {
+                print("Server ready on http://\(endpoint)")
+            } else {
+                print("Server still loading (\(health?.message ?? "unknown"))")
+            }
             return
         }
         try await Task.sleep(for: .seconds(1))

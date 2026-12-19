@@ -1,0 +1,135 @@
+"""Private executable fixtures. Only these PIDs can be inspected by the test builds."""
+import contextlib
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import sys
+
+root = Path(sys.argv[1]).resolve()
+helper = root / 'llama-launch'
+other = root / 'not-llama-server'
+shutil.copy2(root / 'llama-server', other)
+children = []
+
+
+def bound(port=0, host='127.0.0.1'):
+    sock = socket.socket(socket.AF_INET6 if ':' in host else socket.AF_INET)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind((host, port))
+    assert sock.getsockname()[1] != 11434
+    return sock
+
+
+@contextlib.contextmanager
+def spawn(*sockets, binary='llama-server', **env):
+    fds = [sock.fileno() for sock in sockets]
+    proc = subprocess.Popen([root / binary, *map(str, fds)], pass_fds=fds, env=dict(os.environ, **env))
+    children.append(proc.pid)
+    os.environ['FIXTURE_PIDS'] = ','.join(map(str, children))
+    try:
+        yield proc.pid
+    finally:
+        proc.terminate()
+        proc.wait(timeout=3)
+        children.remove(proc.pid)
+        os.environ['FIXTURE_PIDS'] = ','.join(map(str, children))
+
+
+def report(command='status'):
+    return subprocess.check_output([helper, command], text=True, timeout=6).strip()
+
+
+with bound() as offline:
+    url = f'http://127.0.0.1:{offline.getsockname()[1]}'
+os.environ.update(PROBE_URL=url, PREFLIGHT_URL=url, HOME=str(root), LLAMA_MODELS_DIR=str(root))
+with bound() as first:
+    first.listen()
+    port = first.getsockname()[1]
+    with spawn(first) as pid:
+        first.close()
+        status = report()
+        assert f'127.0.0.1:{port}' in status and str(pid) in status and 'read-only' in status, status
+        assert 'ready' in status and status.count(f':{port}') == 1, status
+        print('PASS: independent non-default listener:', status)
+        subprocess.run([root / 'inventory-tests', str(pid)], check=True)
+        with bound() as second, bound(host='::1') as sixth, bound() as unrelated, bound() as raw:
+            for sock in (second, sixth, unrelated, raw):
+                sock.listen()
+            marker = root / 'unexpected'
+            with spawn(second, sixth) as multi, spawn(unrelated, binary=other.name, REQUEST_LOG=str(marker)) as foreign, \
+                    spawn(raw, RAW='1') as invalid, spawn() as idle:
+                status = report()
+                assert status == report('current') and report('list-status') == '\0' + status + '\0', status
+                assert status.count(f'PID: {multi} ') == 2 and status.count('ready') == 3, status
+                assert f'[::1]:{sixth.getsockname()[1]}' in status and f':{second.getsockname()[1]}' in status
+                assert f'PID: {foreign} ' not in status and not marker.exists(), status
+                assert f'PID: {idle}  no observed listener — unknown' in status, status
+                line = next(s for s in status.splitlines() if f'PID: {invalid} ' in s)
+                assert 'ready' not in line and 'tokens' not in status and 'Model:' not in status, status
+                assert subprocess.run([helper, 'stop'], stderr=subprocess.PIPE).returncode != 0
+                assert report() == status
+                print('PASS: multiple processes/listeners, IPv6, unrelated HTTP, raw TCP, no listener, NUL reports and refused stop')
+        with bound() as shared:
+            shared.listen()
+            with spawn(shared) as one, spawn(shared) as two:
+                status = report()
+                for owner in (one, two):
+                    assert f'PID: {owner}  127.0.0.1:{shared.getsockname()[1]} — unknown' in status, status
+                print('PASS: coincident listener owners never inherit readiness')
+            log = root / 'mixed-request'
+            with spawn(shared, REQUEST_LOG=str(log)) as named, \
+                    spawn(shared, binary=other.name, REQUEST_LOG=str(log)) as hidden:
+                mixed = report()
+                expected = f'PID: {named}  127.0.0.1:{shared.getsockname()[1]} — unknown'
+                assert f'PID: {hidden} ' not in mixed, mixed
+                assert expected in mixed and not log.exists(), mixed
+                subprocess.run([root / 'inventory-tests', str(named), 'shared'], check=True)
+                assert not log.exists(), 'metrics sent to a shared listener'
+            with spawn(shared, REQUEST_LOG=str(log)) as sole:
+                assert f'PID: {sole}  127.0.0.1:{shared.getsockname()[1]} — ready' in report()
+                assert log.exists(), 'request marker did not record the unique probe'
+                print('PASS: mixed owners hidden and unprobed, unique listener probed')
+    assert 'Not running' in report()
+    with bound(port) as restarted:
+        restarted.listen()
+        with spawn(restarted) as new:
+            status = report()
+            assert f'PID: {new} ' in status and f'PID: {pid} ' not in status and f':{port} — ready' in status, status
+            print('PASS: exit and restart at the same endpoint')
+
+model = 'fixture.gguf'
+(root / model).touch()
+marker = root / 'close'
+os.environ.update(LLAMA_SERVER_BIN=str(other), CLOSE_AFTER=str(marker))
+with bound() as responder:
+    responder.listen()
+    with spawn(responder, binary=other.name, CLOSE_AFTER=''):
+        os.environ['PROBE_URL'] = f'http://127.0.0.1:{responder.getsockname()[1]}'
+        try:
+            launch = subprocess.check_output([helper, 'models-serve', model], text=True, timeout=25)
+            endpoint = re.search(r'Server ready on http://(127.0.0.1:\d+)', launch)
+            assert endpoint and endpoint[1] != '127.0.0.1:11434', launch
+            status = report()
+            assert 'CLI server (ready)' in status and endpoint[1] in status and 'external/unverified' in status, status
+            assert report('current') == model and report('list-status').startswith(str(root / model) + '\0')
+            with bound() as independent:
+                independent.listen()
+                with spawn(independent, CLOSE_AFTER='') as external:
+                    label = f'External (read-only)  PID: {external} '
+                    assert label in report()
+                    path, listing, end = report('list-status').split('\0')
+                    assert path == str(root / model) and label in listing and end == ''
+                    current = report('current')
+                    assert current == model, current
+                    print('PASS: owned current single-line with multi-row status/list-status')
+            marker.touch()
+            status = report()
+            assert 'CLI server (' in status and 'ready' not in status and model in status, status
+            assert report('current') == model
+        finally:
+            subprocess.run([helper, 'stop'], check=True)
+        assert 'external/unverified' in report()
+        print('PASS: exact alternate child, actual startup URL, ownership independent of readiness and fallback')

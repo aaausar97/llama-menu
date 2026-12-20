@@ -6,6 +6,30 @@ struct LaunchFailure: LocalizedError {
     var errorDescription: String? { message }
 }
 
+struct Bind: Hashable, Codable, Sendable, CustomStringConvertible {
+    let host: String
+    let port: UInt16
+
+    static let standard = Bind(host: "127.0.0.1", port: 11434)
+    var description: String { host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)" }
+    var arguments: [String] { ["--host", host, "--port", String(port)] }
+
+    static func loopbackHost(_ value: String, setting: String) throws -> String {
+        if value == "localhost" { return standard.host }
+        if value == "::1" { return value }
+        var ipv4 = in_addr()
+        if !value.utf8.contains(0), value.hasPrefix("127."), inet_pton(AF_INET, value, &ipv4) == 1 { return value }
+        throw LaunchFailure("\(setting) must be a loopback address (127.x.x.x, ::1, or localhost). Remote binds are not supported.")
+    }
+
+    static func tcpPort(_ value: String, setting: String) throws -> UInt16 {
+        guard value.utf8.allSatisfy({ (48...57).contains($0) }), let port = UInt16(value), port != 0 else {
+            throw LaunchFailure("\(setting) must be an ASCII decimal port from 1 to 65535.")
+        }
+        return port
+    }
+}
+
 struct LaunchEnvironment {
     var env: [String: String] = ProcessInfo.processInfo.environment
     var home: String = NSHomeDirectory()
@@ -19,6 +43,12 @@ struct LaunchEnvironment {
     }
 
     func modelPath(_ filename: String) -> String { child(modelsDirectory, filename) }
+
+    func endpoint() throws -> Bind {
+        let host = try env["LLAMA_SERVER_HOST"].map { try Bind.loopbackHost($0, setting: "LLAMA_SERVER_HOST") }
+        let port = try env["LLAMA_SERVER_PORT"].map { try Bind.tcpPort($0, setting: "LLAMA_SERVER_PORT") }
+        return Bind(host: host ?? Bind.standard.host, port: port ?? Bind.standard.port)
+    }
 
     func serverExecutable() throws -> String {
         if let override = env["LLAMA_SERVER_BIN"], !override.isEmpty {
@@ -123,11 +153,10 @@ enum LaunchProfile {
 struct LaunchPlan {
     let executable: String
     let arguments: [String]
+    let endpoint: Bind
 }
 
 enum LaunchCore {
-    static let host = "127.0.0.1"
-    static let port = "11434"
     static let contextSize = 16384
     static let kvCacheType = "q8_0"
     static let defaultModel = "Qwen_Qwen3.5-9B-Q4_K_M.gguf"
@@ -135,31 +164,92 @@ enum LaunchCore {
 
     static func plan(_ profile: LaunchProfile, model: String, draft: String? = nil, custom: [String] = [],
                      environment: LaunchEnvironment = LaunchEnvironment()) throws -> LaunchPlan {
+        let configured = try environment.endpoint()
         if case .gui = profile, !custom.isEmpty {
             // The override supplies its own -m and does not depend on the selected model.
-            return LaunchPlan(executable: try environment.serverExecutable(), arguments: custom)
+            let (endpoint, host, port) = try endpointOptions(custom, defaultingTo: configured)
+            // Put the validated pairs first so a preceding custom option cannot consume them as values.
+            let arguments = endpoint.arguments + custom.indices.compactMap { i in
+                if i == host || i - 1 == host || i == port || i - 1 == port { return nil }
+                return custom[i]
+            }
+            return LaunchPlan(executable: try environment.serverExecutable(), arguments: arguments, endpoint: endpoint)
         }
         let modelPath = environment.modelPath(model)
         guard isRegularFile(modelPath) else { throw LaunchFailure("Model not found: \(modelPath)") }
         let draftPath = draft.map(environment.modelPath)
         if case .gui(let settings) = profile {
             return LaunchPlan(executable: try environment.serverExecutable(),
-                              arguments: guiArguments(settings, modelPath: modelPath, draftPath: draftPath))
+                              arguments: guiArguments(settings, modelPath: modelPath, draftPath: draftPath, endpoint: configured),
+                              endpoint: configured)
         }
         if case .llama = profile, let draftPath, !isRegularFile(draftPath) {
             throw LaunchFailure("Draft model not found: \(draftPath). Download the draft GGUF into \(environment.modelsDirectory) first.")
         }
         return LaunchPlan(executable: try environment.serverExecutable(),
-                          arguments: arguments(profile, modelPath: modelPath, draftPath: draftPath))
+                          arguments: arguments(profile, modelPath: modelPath, draftPath: draftPath, endpoint: configured),
+                          endpoint: configured)
+    }
+
+    // The supervisor recovers the exact effective endpoint from the forwarded argv.
+    static func supervisedPlan(executable: String, arguments: [String]) throws -> LaunchPlan {
+        let (endpoint, host, port) = try endpointOptions(arguments, defaultingTo: .standard)
+        guard arguments.first == "-m", host == 2, port == 4,
+              arguments[3] == endpoint.host, arguments[5] == String(endpoint.port) else {
+            throw LaunchFailure("Invalid supervisor endpoint")
+        }
+        return LaunchPlan(executable: executable, arguments: arguments, endpoint: endpoint)
+    }
+
+    static func customEndpoint(_ arguments: [String], environment: LaunchEnvironment) throws -> Bind {
+        try endpointOptions(arguments, defaultingTo: environment.endpoint()).0
+    }
+
+    private static func endpointOptions(_ args: [String], defaultingTo fallback: Bind) throws -> (Bind, Int?, Int?) {
+        guard !args.contains(where: { $0.utf8.contains(0) }) else {
+            throw LaunchFailure("Custom Flags cannot contain NUL bytes.")
+        }
+        var host: Int?, port: Int?
+        var address = fallback.host, number = fallback.port
+        var i = 0
+        while i < args.count {
+            let token = args[i]
+            if token == "--host" || token == "--port" {
+                let setting = "Custom Flags \(token)"
+                guard !(token == "--host" ? host != nil : port != nil), i + 1 < args.count else {
+                    throw LaunchFailure("\(setting) requires exactly one value and cannot be repeated.")
+                }
+                if token == "--host" {
+                    address = try Bind.loopbackHost(args[i + 1], setting: setting)
+                    host = i
+                } else {
+                    number = try Bind.tcpPort(args[i + 1], setting: setting)
+                    port = i
+                }
+                i += 2
+                continue
+            }
+            if token.hasPrefix("-") {
+                let name = token.prefix(while: { $0 != "=" }).replacingOccurrences(of: "_", with: "-")
+                switch name {
+                case "--host", "-host", "--port", "-port", "--unix-socket", "--socket", "--service-sock":
+                    throw LaunchFailure("Custom Flags: use only --host ADDRESS and --port PORT for a loopback TCP endpoint (not \(name)).")
+                default: break
+                }
+            }
+            i += 1
+        }
+        return (Bind(host: address, port: number), host, port)
     }
 
     // Also used to seed the editor, which need not have a main model or server yet.
-    static func guiArguments(_ settings: GUISettings, modelPath: String, draftPath: String? = nil) -> [String] {
+    static func guiArguments(_ settings: GUISettings, modelPath: String, draftPath: String? = nil,
+                             endpoint: Bind = .standard) -> [String] {
         let existingDraft = draftPath.flatMap { isRegularFile($0) ? $0 : nil }
-        return arguments(.gui(settings), modelPath: modelPath, draftPath: existingDraft)
+        return arguments(.gui(settings), modelPath: modelPath, draftPath: existingDraft, endpoint: endpoint)
     }
 
-    private static func arguments(_ profile: LaunchProfile, modelPath: String, draftPath: String?) -> [String] {
+    private static func arguments(_ profile: LaunchProfile, modelPath: String, draftPath: String?, endpoint: Bind) -> [String] {
         let gui: GUISettings?
         let isLlama: Bool
         switch profile {
@@ -170,7 +260,7 @@ enum LaunchCore {
         case .modelsServe:
             gui = nil; isLlama = false
         }
-        var args = ["-m", modelPath]
+        var args = ["-m", modelPath] + endpoint.arguments
         if isLlama, let draftPath { args += draftArguments(draftPath) }
         let cache = gui?.kvCacheType ?? kvCacheType
         args += ["-ngl", "99", "--ctx-size", String(gui?.contextSize ?? contextSize)]
@@ -180,7 +270,7 @@ enum LaunchCore {
         if gui == nil { args += ["-fa", "auto"] }
         args += ["--tools", "all", "--jinja"]
         if !isLlama { args += ["--ui-mcp-proxy"] }
-        args += ["--metrics", "--host", host, "--port", port, "--sleep-idle-seconds", "180"]
+        args += ["--metrics", "--sleep-idle-seconds", "180"]
         if let gui {
             if gui.useFlashAttn { args += ["-fa", "auto"] }
             if gui.useMlock { args += ["--mlock"] }

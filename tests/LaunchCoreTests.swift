@@ -79,9 +79,9 @@ struct LaunchCoreTests {
         let shared = ["-ngl", "99", "--ctx-size", "16384"]
         let cache = ["--threads", "8", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0"]
         let tools = ["--tools", "all", "--jinja"]
-        let endpoint = ["--host", "127.0.0.1", "--port", "11434", "--sleep-idle-seconds", "180"]
-        let base = ["-m", mainPath]
-        let guiTail = cache + tools + ["--ui-mcp-proxy", "--metrics"] + endpoint + ["-fa", "auto"]
+        let idle = ["--sleep-idle-seconds", "180"]
+        let base = ["-m", mainPath, "--host", "127.0.0.1", "--port", "11434"]
+        let guiTail = cache + tools + ["--ui-mcp-proxy", "--metrics"] + idle + ["-fa", "auto"]
         let guiArgs = base + shared + ["--batch-size", "2048"] + guiTail
         equal(try LaunchCore.plan(gui, model: name, environment: environment).arguments, guiArgs, "GUI default argv")
         equal(try LaunchCore.plan(gui, model: name, draft: draft, environment: environment).arguments, guiArgs, "GUI missing optional draft")
@@ -121,19 +121,19 @@ struct LaunchCoreTests {
               editorArgs + spec, "GUI editor seed includes existing draft without requiring a main model")
         equal(try LaunchCore.plan(gui, model: name, draft: draft, environment: environment).arguments,
               guiArgs + spec, "GUI launch includes existing draft")
-        let llamaArgs = shared + ["--batch-size", "512"] + cache + ["-fa", "auto"] + tools + ["--metrics"] + endpoint
+        let llamaArgs = shared + ["--batch-size", "512"] + cache + ["-fa", "auto"] + tools + ["--metrics"] + idle
         equal(try LaunchCore.plan(.llama, model: name, environment: environment).arguments, base + llamaArgs, "llama default argv")
         equal(try LaunchCore.plan(.llama, model: name, draft: draft, environment: environment).arguments, base + spec + llamaArgs, "llama spec argv")
         let serve = try LaunchCore.plan(.modelsServe, model: name, environment: environment)
         equal(serve.executable, second, "plan resolves the executable")
-        equal(serve.arguments, base + shared + cache + ["-fa", "auto"] + tools + ["--ui-mcp-proxy", "--metrics"] + endpoint, "models serve argv")
+        equal(serve.arguments, base + shared + cache + ["-fa", "auto"] + tools + ["--ui-mcp-proxy", "--metrics"] + idle, "models serve argv")
 
         var settings = GUISettings(contextSize: 4096, kvCacheType: "f16", useMlock: true,
                                    useHighPrio: true, useFlashAttn: false, sampling: .creative)
         let tuned = base + ["-ngl", "99", "--ctx-size", "4096", "--batch-size", "2048", "--threads", "8", "--cache-type-k", "f16", "--cache-type-v", "f16"]
         let creative = ["--temp", "0.80", "--top-p", "0.95", "--top-k", "40", "--min-p", "0.02", "--repeat-penalty", "1.15",
                         "--dry-multiplier", "0.80", "--dry-base", "1.75", "--dry-allowed-length", "2", "--xtc-probability", "0.50", "--xtc-threshold", "0.10"]
-        let tunedBase = tuned + tools + ["--ui-mcp-proxy", "--metrics"] + endpoint + ["--mlock", "--prio", "2"]
+        let tunedBase = tuned + tools + ["--ui-mcp-proxy", "--metrics"] + idle + ["--mlock", "--prio", "2"]
         equal(try LaunchCore.plan(.gui(settings), model: name, draft: draft, environment: environment).arguments,
               tunedBase + spec + creative, "GUI toggles, draft and creative preset")
         settings.sampling = .reasoning
@@ -149,9 +149,48 @@ struct LaunchCoreTests {
               ["--prompt", "a b", "literal space", "$HOME", ";", "*"], "quotes without shell expansion")
         rejects("Unclosed quote or trailing backslash") { _ = try ArgumentText.parse("'unfinished") }
         rejects("Unclosed quote or trailing backslash") { _ = try ArgumentText.parse("trailing\\") }
-        equal(try LaunchCore.plan(gui, model: "", draft: draft, custom: tokens, environment: environment).arguments,
-              tokens, "custom replaces entire argv even without a menu selection")
+        func endpointArgs(_ args: [String]) -> [String] {
+            args.indices.filter { ["--host", "--port"].contains(args[$0]) }
+                .flatMap { Array(args[$0...$0+1]) }
+        }
         equal(try LaunchCore.plan(gui, model: name, custom: [], environment: environment).arguments,
               guiArgs, "empty custom uses generated argv")
+        equal(endpointArgs(try LaunchCore.plan(gui, model: "", draft: draft, custom: tokens, environment: environment).arguments),
+              ["--host", "127.0.0.1", "--port", "11434"], "custom argv without bind flags must explicitly stay on loopback")
+        environment.env["LLAMA_SERVER_HOST"] = "::1"
+        environment.env["LLAMA_SERVER_PORT"] = "065535"
+        for profile in [gui, .llama, .modelsServe] {
+            equal(endpointArgs(try LaunchCore.plan(profile, model: name, environment: environment).arguments),
+                  ["--host", "::1", "--port", "65535"], "configured endpoint in all generated profiles")
+        }
+        let custom = ["-m", "--host.gguf", "--ctx-size", "4096"]
+        let edited = try LaunchCore.plan(gui, model: "", custom: custom + ["--host", "127.4.3.2"], environment: environment)
+        equal(endpointArgs(edited.arguments), ["--host", "127.4.3.2", "--port", "65535"], "custom host overrides only its own field")
+        equal(edited.arguments.filter { !["--host", "127.4.3.2", "--port", "65535"].contains($0) },
+              custom, "custom keeps other tokens, including a flag-like model filename")
+        let seeded = try LaunchCore.plan(gui, model: "", custom: guiArgs, environment: environment)
+        equal(seeded.arguments, ["--host", "127.0.0.1", "--port", "11434"] + guiArgs.filter {
+            !["--host", "127.0.0.1", "--port", "11434"].contains($0)
+        }, "unchanged canonical editor argv is accepted with no duplicates")
+        for host in ["", "0.0.0.0", "::", "192.0.2.1", "127.1", "127.0.0.256", "[::1]", "::ffff:127.0.0.1", "example.org", "/tmp/server.sock"] {
+            environment.env["LLAMA_SERVER_HOST"] = host
+            rejects("LLAMA_SERVER_HOST") { _ = try LaunchCore.plan(gui, model: name, environment: environment) }
+            environment.env["LLAMA_SERVER_HOST"] = "localhost"
+            rejects("--host") { _ = try LaunchCore.plan(gui, model: "", custom: tokens + ["--host", host], environment: environment) }
+        }
+        for port in ["", "0", "65536", " 123", "123 ", "+123", "1.0", "１２３", "99999999999999999999999999"] {
+            environment.env["LLAMA_SERVER_PORT"] = port
+            rejects("LLAMA_SERVER_PORT") { _ = try LaunchCore.plan(.llama, model: name, environment: environment) }
+            environment.env["LLAMA_SERVER_PORT"] = "1"
+            rejects("--port") { _ = try LaunchCore.plan(gui, model: "", custom: tokens + ["--port", port], environment: environment) }
+        }
+        equal(endpointArgs(try LaunchCore.plan(.modelsServe, model: name, environment: environment).arguments),
+              ["--host", "127.0.0.1", "--port", "1"], "localhost is numeric and port 1 is valid")
+        for flags in [["--host"], ["--port"], ["--host", "::1", "--host", "::1"], ["--port", "1", "--port", "1"],
+                      ["--host=::1"], ["--port=123"], ["--unix-socket", "fixture.sock"], ["--unix_socket", "fixture.sock"],
+                      ["--service-sock", "fixture.sock"], ["--service_sock", "fixture.sock"],
+                      ["--service-sock=fixture.sock"], ["--service_sock=fixture.sock"], ["--host\0suffix", "0.0.0.0"]] {
+            rejects("Custom Flags") { _ = try LaunchCore.plan(gui, model: "", custom: tokens + flags, environment: environment) }
+        }
     }
 }

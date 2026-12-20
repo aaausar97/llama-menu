@@ -26,7 +26,7 @@ struct OwnedChildTests {
         for lost in [false, true] {
             lostWait = lost
             recycled = nil
-            let child = try OwnedChild(LaunchPlan(executable: "/usr/bin/true", arguments: []))
+            let child = try OwnedChild(LaunchPlan(executable: "/usr/bin/true", arguments: [], endpoint: .standard))
             for _ in 0..<2 {
                 do { try child.requestStop(); exit(1) } catch is LaunchFailure {}
             }

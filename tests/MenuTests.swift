@@ -4,22 +4,29 @@ import Cocoa
 private final class Menu: AppDelegate {
     var rendered: NSMenu?
     override func updateMenu() { rendered = makeMenu() }
-    override func sa(_ t: String, _ m: String) { print(t, m) }
+    var alert = ""
+    override func sa(_ t: String, _ m: String) { alert = "\(t) \(m)"; print(alert) }
     // Deliberately ignore cancellation to deliver old generations out of order.
     var healthRequests: [CheckedContinuation<Health, Never>] = []
     var metricsRequests: [CheckedContinuation<Metrics, Error>] = []
-    override func health() async -> Health {
+    var checkedEndpoint: Bind?
+    override func health(at endpoint: Bind) async -> Health {
+        checkedEndpoint = endpoint
+        return await gatedHealth()
+    }
+    private func gatedHealth() async -> Health {
         await withCheckedContinuation { healthRequests.append($0) }
     }
     var injected: Inventory?
     var generation: UInt64 = 1
+    var observed: Bind = .standard
     override func inventory(childPID: pid_t?) async -> (RuntimeID?, Inventory) {
         if let injected { return (nil, injected) }
         let owner = childPID.flatMap(RuntimeID.read)
-        let result = await health()
+        let result = await gatedHealth()
         guard let owner else { return (nil, Inventory(fallback: result)) }
-        let listener = Listener(bind: .standard, generation: generation)
-        let observation = Observation(runtime: owner, destination: .standard, sockets: [listener])
+        let listener = Listener(bind: observed, generation: generation)
+        let observation = Observation(runtime: owner, destination: observed, sockets: [listener])
         return (owner, Inventory(rows: [.init(observation: observation, health: result)]))
     }
     override func fetchMetrics(for observation: Observation) async -> (valid: Bool, sample: Metrics?) {
@@ -37,6 +44,9 @@ private final class Menu: AppDelegate {
 struct MenuTests {
     @MainActor static func main() throws {
         let events = CommandLine.arguments[1] + "/events"
+        let server = CommandLine.arguments[1] + "/fake-server"
+        setenv("LLAMA_SERVER_BIN", server, 1)
+        setenv("EVENTS", events, 1)
         let menu = Menu()
         func require(_ condition: @autoclosure () -> Bool, _ message: String) {
             let deadline = Date().addingTimeInterval(2)
@@ -51,11 +61,14 @@ struct MenuTests {
         }
         func tick() { RunLoop.current.run(until: Date().addingTimeInterval(0.1)) }
         func history() -> String { (try? String(contentsOfFile: events, encoding: .utf8)) ?? "" }
-        menu.customFlags = ["-c", """
-            trap 'echo stop >> "$0"; exit' TERM
-            echo start >> "$0"
+        try Data("""
+            #!/bin/bash
+            trap 'echo stop >> "$EVENTS"; exit' TERM
+            echo start >> "$EVENTS"
             for ((i=0;i<300;i++)); do /bin/sleep .05; done
-            """, events]
+            """.utf8).write(to: URL(fileURLWithPath: server))
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: server)
+        menu.customFlags = ["-m", events]
         let before = Date()
         menu.startServer()
         guard Date().timeIntervalSince(before) < 0.25 else { print("FAIL: stalled preflight blocked main"); exit(1) }
@@ -150,11 +163,29 @@ struct MenuTests {
         missing.representedObject = "missing.gguf"
         menu.switchModel(missing)
         require(menu.modelLoaded && !menu.customFlags.isEmpty && history() == "start\nstop\nstart\n", "invalid switch stopped server")
+        menu.customFlags += ["--host", "::"]
+        menu.restartServer()
+        tick()
+        require(menu.modelLoaded && menu.healthRequests.isEmpty && history() == "start\nstop\nstart\n", "invalid endpoint stopped the child")
+        menu.customFlags.removeLast(2)
+        menu.customFlags += ["--host", "::1", "--port", "12345"]
+        menu.restartServer()
+        respond(.failed(.authentication))
+        require(menu.alert.contains("[::1]:12345"), "preflight did not report the changed endpoint")
+        require(menu.modelLoaded && history() == "start\nstop\nstart\n", "conflicting changed endpoint stopped the child")
+        require(menu.serverURL == "http://127.0.0.1:11434", "rejected settings changed the owned chat target")
         menu.restartServer()
         respond(.failed(.refused))
+        respond(.failed(.refused))
         require(history() == "start\nstop\nstart\nstop\nstart\n", "restart did not replace owned child")
+        require(menu.checkedEndpoint == Bind(host: "::1", port: 12345), "replacement preflight checked the wrong address")
+        require(menu.serverURL == "http://[::1]:12345", "chat did not follow the launched IPv6 endpoint")
+        menu.observed = Bind(host: "::1", port: 12345)
+        menu.launchEnvironment.env["LLAMA_SERVER_PORT"] = "23456"
+        menu.customFlags = ["-m", events]
         respond(.ready)
         require(menu.metricsRequests.count == 1, "replacement metrics missing")
+        require(menu.serverURL == "http://[::1]:12345", "new environment changed the running owner's chat target")
         oldMetrics.resume(returning: Metrics(generationRate: 999))
         tick()
         menu.checkHealth()
@@ -174,5 +205,23 @@ struct MenuTests {
         tick()
         precondition(!menu.isRunning && history().hasSuffix("start\nstop\n"), "quit allowed a late launch")
         print("PASS: GUI unavailable/stale metrics, validation before switch, restart and quit")
+
+        setenv("LLAMA_SERVER_HOST", "::1", 1)
+        setenv("LLAMA_SERVER_PORT", "23456", 1)
+        let configured = Menu()
+        require(configured.serverURL == "http://[::1]:23456", "idle web chat ignored configured IPv6 address")
+        let seed = try configured.editorArguments()
+        let seeded = try LaunchCore.plan(.gui(configured.settings), model: "", custom: seed, environment: configured.launchEnvironment)
+        require(seeded.endpoint == Bind(host: "::1", port: 23456) && seeded.arguments.prefix(4) == ["--host", "::1", "--port", "23456"],
+                "configured editor seed did not round-trip to the launch endpoint")
+        configured.injected = Inventory(fallback: .ready)
+        configured.checkHealth()
+        require(configured.title.contains("[::1]:23456"), "fallback status ignored configured IPv6 address")
+        require(configured.rendered?.item(withTitle: "Start Server")?.isEnabled == false, "occupied configured endpoint allowed start")
+        configured.injected = Inventory(rows: [.init(observation: endpoint, health: .ready)], fallback: .failed(.refused))
+        configured.checkHealth()
+        require(configured.rendered?.item(withTitle: "Start Server")?.isEnabled == true, "different external endpoint blocked start")
+        require(configured.title.contains("127.0.0.1:11434"), "external inventory lost its actual endpoint")
+        print("PASS: GUI chat target, configured fallback status and independent external inventory")
     }
 }

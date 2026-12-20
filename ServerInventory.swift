@@ -15,11 +15,7 @@ struct RuntimeID: Hashable, Codable, Sendable {
     }
 }
 
-struct Bind: Hashable, Sendable, CustomStringConvertible {
-    let host: String
-    let port: UInt16
-    static let standard = Bind(host: LaunchCore.host, port: UInt16(LaunchCore.port)!)
-    var description: String { host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)" }
+extension Bind {
     var destination: Bind {
         switch host {
         case "0.0.0.0": return Bind(host: "127.0.0.1", port: port)
@@ -69,7 +65,9 @@ struct Listener: Hashable, Sendable {
         return bind.overlaps(other.bind)
     }
 
-    var claimsDefault: Bool { ipv4?.overlaps(.standard) == true }
+    func claims(_ target: Bind) -> Bool {
+        overlaps(Listener(bind: target, generation: 0))
+    }
 
     static func read(_ pid: pid_t, _ fd: Int32) -> Self? {
         var socket = socket_fdinfo()
@@ -113,7 +111,7 @@ struct Observation: Hashable, Sendable {
     let destination: Bind?
     let sockets: Set<Listener>
     var contested = false
-    var claimsDefault: Bool { sockets.contains(where: \.claimsDefault) }
+    func claims(_ target: Bind) -> Bool { sockets.contains { $0.claims(target) } }
     var address: String {
         guard let destination else { return "no observed listener" }
         return sockets.first(where: { $0.bind != destination })?.bind.description ?? destination.description
@@ -140,11 +138,11 @@ struct Inventory: Sendable {
         rows.compactMap { $0.observation.runtime == owner ? nil : "External (read-only)  \($0.title)" }
     }
 
-    var fallbackTitle: String? {
+    func fallbackTitle(at target: Bind) -> String? {
         guard let fallback, fallback.endpoint != .unavailable else { return nil }
-        let status = fallback.endpoint == .uncertain ? "status unknown" : "responding"
+        let status = fallback.endpoint == .uncertain ? "status unknown" : "occupied"
         let detail = fallback == .ready ? "" : ": \(fallback.message)"
-        return "Endpoint \(Bind.standard) \(status) (external/unverified, read-only)\(detail)"
+        return "Endpoint \(target) \(status) (external/unverified, read-only)\(detail)"
     }
 
     struct Snapshot {
@@ -221,27 +219,32 @@ struct Inventory: Sendable {
         })
     }
 
-    static func reconcile(_ samples: [Observation: Health], current: [Observation], fallback: Health? = nil) -> Inventory {
+    static func reconcile(_ samples: [Observation: Health], current: [Observation],
+                          fallback: Health? = nil, target: Bind? = .standard) -> Inventory {
         let eligible = unique(current)
         let rows = current.map { Row(observation: $0, health: eligible.contains($0) ? samples[$0] : nil) }
-        return Inventory(rows: rows, fallback: current.contains(where: \.claimsDefault) ? nil : fallback)
+        let claimed = target.map { endpoint in current.contains { $0.claims(endpoint) } } ?? false
+        return Inventory(rows: rows, fallback: claimed ? nil : fallback)
     }
 
     // The GUI retains exclusive waitpid authority throughout the poll. Resolve
     // its child on the cooperative executor, not during AppKit event handling.
-    static func poll(childPID: pid_t?, fallback: ProbeClient) async -> (RuntimeID?, Inventory) {
+    static func poll(childPID: pid_t?, target: Bind?) async -> (RuntimeID?, Inventory) {
         let owner = childPID.flatMap(RuntimeID.read)
-        return (owner, await poll(owner: owner, fallback: fallback))
+        return (owner, await poll(owner: owner, target: target))
     }
 
-    static func poll(owner: RuntimeID?, fallback client: ProbeClient?) async -> Inventory {
+    static func poll(owner: RuntimeID?, target: Bind? = nil, transport: ProbeClient? = nil,
+                     ownerOnly: Bool = false) async -> Inventory {
         let before = Snapshot.capture(owner: owner).observations
-        let checkDefault = !before.contains(where: \.claimsDefault)
-        async let fallback = checkDefault ? client?.health() : nil
+        let fallbackURL = target.flatMap { endpoint in
+            before.contains { $0.claims(endpoint) } ? nil : endpoint.url
+        }
+        async let fallback = fallbackURL.map { transport ?? ProbeClient(baseURL: $0) }?.health()
         let samples = await withTaskGroup(of: (Observation, Health).self) { group in
             for observation in unique(before) {
                 // Startup needs the other owners for ambiguity checks only.
-                guard client != nil || observation.runtime == owner,
+                guard !ownerOnly || observation.runtime == owner,
                       let url = observation.destination?.url else { continue }
                 group.addTask { (observation, await ProbeClient(baseURL: url).health()) }
             }
@@ -252,7 +255,7 @@ struct Inventory: Sendable {
         let occupancy = await fallback
         guard !Task.isCancelled else { return Inventory() }
         let after = Snapshot.capture(owner: owner).observations
-        return reconcile(samples, current: after, fallback: occupancy)
+        return reconcile(samples, current: after, fallback: occupancy, target: target)
     }
 
     static func metrics(for observation: Observation) async -> (valid: Bool, sample: Metrics?) {

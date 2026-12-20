@@ -23,9 +23,9 @@ struct InventoryTests {
         let shared = snapshot.observations
         precondition(shared.count == 3 && Inventory.unique(shared).isEmpty)
         let ambiguous = Inventory.reconcile(samples, current: shared, fallback: .ready)
-        precondition(ambiguous.rows.allSatisfy { $0.health == nil } && ambiguous.fallbackTitle == nil)
+        precondition(ambiguous.rows.allSatisfy { $0.health == nil } && ambiguous.fallbackTitle(at: .standard) == nil)
         let unverified = Inventory.reconcile([:], current: [], fallback: .ready)
-        precondition(unverified.fallbackTitle?.contains("external/unverified") == true && unverified.preferred(a) == nil)
+        precondition(unverified.fallbackTitle(at: .standard)?.contains("external/unverified") == true && unverified.preferred(a) == nil)
         for (id, sockets) in [(recycled, [local, wildcard]), (a, [Listener(bind: .standard, generation: 4)]), (a, [])] {
             var changed = Inventory.Snapshot()
             changed.add(id, sockets)
@@ -48,7 +48,10 @@ struct InventoryTests {
             families.add(a, [Listener(bind: any6, generation: 7, vflag: flags)])
             let single = Inventory.reconcile([:], current: families.observations, fallback: .ready)
             precondition(single.rows.count == 1 && single.rows[0].observation.destination?.host == "::1")
-            precondition((single.fallbackTitle == nil) == dual, "incorrect IPv4 fallback for IPv6 wildcard")
+            precondition((single.fallbackTitle(at: .standard) == nil) == dual, "incorrect IPv4 fallback for IPv6 wildcard")
+            let v6 = Bind(host: "::1", port: local.bind.port)
+            let configured = Inventory.reconcile([:], current: families.observations, fallback: .ready, target: v6)
+            precondition(configured.fallbackTitle(at: v6) == nil, "IPv6 wildcard did not claim the configured address")
             families.add(b, [local])
             precondition(families.observations.count == 2)
             precondition(Inventory.unique(families.observations).count == (dual ? 0 : 2), "incorrect IPv4 overlap")
@@ -57,7 +60,7 @@ struct InventoryTests {
         var canonical = Inventory.Snapshot()
         canonical.add(a, [Listener(bind: .standard, generation: 8, vflag: UInt8(INI_IPV4))])
         let occupied = Inventory.reconcile([:], current: canonical.observations, fallback: .ready)
-        precondition(occupied.rows.first?.observation.destination == .standard && occupied.fallbackTitle == nil,
+        precondition(occupied.rows.first?.observation.destination == .standard && occupied.fallbackTitle(at: .standard) == nil,
                      "canonical IPv4 listener should claim the default endpoint")
         var mapped = Inventory.Snapshot()
         mapped.add(a, [Listener(bind: Bind(host: "::ffff:127.0.0.1", port: local.bind.port), generation: 8)])
@@ -79,7 +82,7 @@ struct InventoryTests {
             print("PASS: hidden co-owner invalidates previously unique metrics target")
             return
         }
-        let inventory = await Inventory.poll(owner: owner, fallback: nil)
+        let inventory = await Inventory.poll(owner: owner, ownerOnly: true)
         guard let row = inventory.preferred(owner), row.health == .ready else { fatalError("missing live listener") }
         let result = await Inventory.metrics(for: row.observation)
         precondition(result.valid && result.sample == nil)

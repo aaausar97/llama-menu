@@ -61,6 +61,8 @@ private struct Snapshot: Codable {
     let runtime: RuntimeID?
     let path: String
     let speculative: Bool
+    // Older supervisors always planned the default bind.
+    let endpoint: Bind?
     var megabytes: UInt64?
 
     mutating func publish(initial: Bool) {
@@ -95,20 +97,39 @@ private struct Snapshot: Codable {
 private struct SnapshotBusy: Error {}
 
 #if PROBE_TEST
-private let probe = ProbeClient(baseURL: URL(string: ProcessInfo.processInfo.environment["PROBE_URL"]!)!)
-private let preflight = ProbeClient(baseURL: URL(string: ProcessInfo.processInfo.environment["PREFLIGHT_URL"]!)!)
-#else
-private let probe = ProbeClient(baseURL: URL(string: "http://\(LaunchCore.host):\(LaunchCore.port)")!)
-private let preflight = probe
+private let fixtureProbe = ProbeClient(baseURL: URL(string: ProcessInfo.processInfo.environment["PROBE_URL"]!)!)
 #endif
 
-private func report(_ command: String) async {
+private func requireAvailable(_ endpoint: Bind) async throws {
+    let initial: Health
+    #if PROBE_TEST
+    if endpoint == .standard, let url = ProcessInfo.processInfo.environment["PREFLIGHT_URL"].flatMap(URL.init(string:)) {
+        initial = await ProbeClient(baseURL: url).health()
+    } else {
+        initial = await endpoint.launchAvailability()
+    }
+    #else
+    initial = await endpoint.launchAvailability()
+    #endif
+    guard initial.endpoint == .unavailable else {
+        throw LaunchFailure("Endpoint \(endpoint) occupied or unavailable for inspection (\(initial.message)); not starting")
+    }
+}
+
+private func report(_ command: String, environment: LaunchEnvironment) async {
     let initial = try? Snapshot.read()
     if command == "current", let initial {
         print((initial.path as NSString).lastPathComponent)
         return
     }
-    let inventory = await Inventory.poll(owner: initial?.runtime, fallback: probe)
+    let configured = Result { try environment.endpoint() }
+    let target = try? configured.get()
+    #if PROBE_TEST
+    let inventory = await Inventory.poll(owner: initial?.runtime, target: target,
+                                         transport: target == .standard ? fixtureProbe : nil)
+    #else
+    let inventory = await Inventory.poll(owner: initial?.runtime, target: target)
+    #endif
     var path = ""
     var lines: [String] = []
     do {
@@ -127,13 +148,16 @@ private func report(_ command: String) async {
                 lines.append("\(row.observation.address) — \(row.health?.message ?? "unknown")")
             }
             lines += inventory.externalTitles(excluding: owner)
-            if let fallback = inventory.fallbackTitle { lines.append(fallback) }
+            if let target, let fallback = inventory.fallbackTitle(at: target) { lines.append(fallback) }
         }
     } catch is SnapshotBusy {
         lines.append("CLI ownership busy (status unknown)")
     } catch {
         lines = inventory.externalTitles(excluding: nil)
-        if let fallback = inventory.fallbackTitle { lines.append(fallback) }
+        if let target, let fallback = inventory.fallbackTitle(at: target) { lines.append(fallback) }
+    }
+    if command != "current" || path.isEmpty, case .failure(let error) = configured {
+        lines.append("Launch endpoint: \(error.localizedDescription)")
     }
     let message = lines.isEmpty ? (inventory.fallback?.endpoint == .unavailable ? "Not running" : "Endpoint status unknown") : lines.joined(separator: "\n")
     if command == "list-status" {
@@ -144,10 +168,9 @@ private func report(_ command: String) async {
 private func supervise(_ plan: LaunchPlan) throws {
     signal(SIGHUP, SIG_IGN)
     guard try State.read(0) == .booting else { throw LaunchFailure("Invalid launch request") }
-    guard plan.arguments.count >= 2, plan.arguments[0] == "-m" else { throw unavailable }
     let child = try OwnedChild(plan)
     var snapshot = Snapshot(pid: child.pid, runtime: RuntimeID.read(child.pid), path: plan.arguments[1],
-                            speculative: plan.arguments.contains("--spec-draft-model"))
+                            speculative: plan.arguments.contains("--spec-draft-model"), endpoint: plan.endpoint)
     snapshot.publish(initial: true)
     try State.running.write(0)
     var nextSample = DispatchTime.now() + 1
@@ -217,6 +240,10 @@ private func control(_ plan: LaunchPlan?, quiet: Bool = false, restart: Bool = f
             _ = try Reap.read(previous)
         } else {
             guard errno == EWOULDBLOCK, try State.read(previous) == .running else { throw unavailable }
+            if let plan, plan.endpoint != (try Snapshot.read(previous).endpoint ?? .standard) {
+                try await requireAvailable(plan.endpoint)
+                guard try live(previous) == .running else { throw unavailable }
+            }
             try State.stop.write(previous)
             let deadline = DispatchTime.now() + 3
             while flock(previous, LOCK_EX | LOCK_NB) != 0 {
@@ -231,10 +258,7 @@ private func control(_ plan: LaunchPlan?, quiet: Bool = false, restart: Bool = f
         guard unlinkat(directory, "owner", 0) == 0 else { throw unavailable }
     } else if errno != ENOENT || restart || plan == nil { throw unavailable }
     guard let plan else { return }
-    let initial = await preflight.health()
-    guard initial.endpoint == .unavailable else {
-        throw LaunchFailure("Endpoint occupied or unavailable for inspection (\(initial.message)); not starting")
-    }
+    try await requireAvailable(plan.endpoint)
 
     let fd = openat(directory, "owner", flags | O_CREAT | O_EXCL | O_EXLOCK, 0o600)
     guard fd >= 0 else { throw unavailable }
@@ -260,10 +284,10 @@ private func control(_ plan: LaunchPlan?, quiet: Bool = false, restart: Bool = f
     for attempt in 1...attempts {
         #if SHELL_TEST
         // Script children have no sockets; the shell harness supplies their HTTP transport.
-        let health: Health? = await probe.health()
-        let address: String? = Bind.standard.description
+        let health: Health? = await fixtureProbe.health()
+        let address: String? = plan.endpoint.description
         #else
-        let inventory = await Inventory.poll(owner: ownerID, fallback: nil)
+        let inventory = await Inventory.poll(owner: ownerID, ownerOnly: true)
         let row = inventory.preferred(ownerID)
         let health = row?.health
         let address = row?.observation.destination?.description
@@ -299,8 +323,8 @@ struct LaunchHelper {
             case "server-bin" where args.count == 1:
                 FileHandle.standardOutput.write(Data((try environment.serverExecutable() + "\0").utf8))
             case "supervise" where args.count >= 2:
-                try supervise(LaunchPlan(executable: args[1], arguments: Array(args.dropFirst(2))))
-            case "status", "current", "list-status": await report(args[0])
+                try supervise(LaunchCore.supervisedPlan(executable: args[1], arguments: Array(args.dropFirst(2))))
+            case "status", "current", "list-status": await report(args[0], environment: environment)
             case "stop": try await control(nil)
             case "start", "restart":
                 let draft = args.dropFirst().first == "spec" ? LaunchCore.defaultDraft : nil

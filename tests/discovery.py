@@ -146,6 +146,22 @@ with bound() as first:
             assert f'PID: {new} ' in status and f'PID: {pid} ' not in status and f':{port} — ready' in status, status
             print('PASS: exit and restart at the same endpoint')
 
+with bound(host='::1') as unverified:
+    unverified.listen()
+    marker = root / 'unverified-request'
+    port = unverified.getsockname()[1]
+    with spawn(unverified, binary=other.name, REQUEST_LOG=str(marker)):
+        os.environ.update(LLAMA_SERVER_HOST='::1', LLAMA_SERVER_PORT=str(port))
+        try:
+            status = report()
+            assert f'Endpoint [::1]:{port}' in status and 'external/unverified' in status and marker.exists(), status
+            os.environ['LLAMA_SERVER_PORT'] = ''
+            status = report()
+            assert 'LLAMA_SERVER_PORT' in status and 'external/unverified' not in status, status
+        finally:
+            del os.environ['LLAMA_SERVER_HOST'], os.environ['LLAMA_SERVER_PORT']
+    print('PASS: configured IPv6 fallback is probed and labeled; invalid settings are reported')
+
 model = 'fixture.gguf'
 (root / model).touch()
 marker = root / 'close'
@@ -161,6 +177,13 @@ with bound() as responder:
             status = report()
             assert 'CLI server (ready)' in status and endpoint[1] in status and 'external/unverified' in status, status
             assert report('current') == model and report('list-status').startswith(str(root / model) + '\0')
+            os.environ.update(LLAMA_SERVER_HOST='::1', LLAMA_SERVER_PORT='')
+            try:
+                status = report()
+                assert 'LLAMA_SERVER_PORT' in status and endpoint[1] in status and 'CLI server (ready)' in status, status
+                assert report('current') == model
+            finally:
+                del os.environ['LLAMA_SERVER_HOST'], os.environ['LLAMA_SERVER_PORT']
             with bound() as independent:
                 independent.listen()
                 with spawn(independent, CLOSE_AFTER='') as external:

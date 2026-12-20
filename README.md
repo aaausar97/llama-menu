@@ -11,7 +11,7 @@ Running local LLMs on macOS shouldn't be complicated. **llama-menu** gives you t
 **The solution:** llama-menu is a lightweight native macOS app that:
 
 - Uses **zero background resources** when idle (no daemon, no process)
-- Gives you **direct control** over all llama.cpp server flags through a clean UI
+- Gives you **direct control** over llama.cpp launch flags within a loopback-only policy
 - **Auto-swaps models** seamlessly — agents like Pi, Claude Code, and Hermes keep working when you switch
 - Scans `~/.models/` automatically — drop in a `.gguf` file and it appears in the menu
 - Applies **Apple Silicon optimizations** out of the box (Flash Attention, KV cache quantization, wired memory)
@@ -42,9 +42,9 @@ Running local LLMs on macOS shouldn't be complicated. **llama-menu** gives you t
 - **Flash Attention** toggle (ON by default)
 - **Speculative Decoding** — submenu with draft model selection
 - **Sampling Presets** — Standard, Reasoning, Creative, Structured modes
-- **Custom Flags** — paste any llama-server command for full control
+- **Custom Flags** — edit llama-server arguments while keeping the listener on loopback
 - **Unload Model** — stops server, frees RAM
-- **Open Web Chat** — opens `http://127.0.0.1:11434` in browser
+- **Open Web Chat** — opens the running app-owned server, or the configured loopback endpoint if stopped
 - **Refresh** — re-scans `~/.models/` for new files
 - Server does NOT auto-start on launch — you control when models load
 - Auto-unloads model from RAM after 3 minutes of idle time
@@ -248,7 +248,7 @@ The menu checks health every 5 seconds and reads `/metrics` only for its own rea
 - **Unload Model** — stops server, frees model RAM
 
 ### Other
-- **Open Web Chat** — opens `http://127.0.0.1:11434` in browser
+- **Open Web Chat** — opens the running app-owned server, or the configured loopback endpoint if stopped
 - **Refresh** — re-scans `~/.models/` for new files
 
 ## Server Flags Explained
@@ -270,8 +270,8 @@ Applied automatically when you click "Start Server":
 --jinja                    # Jinja templates (function calling)
 --ui-mcp-proxy             # MCP server CORS proxy
 --metrics                  # Enable metrics endpoint
---host 127.0.0.1           # Bind address
---port 11434               # Port
+--host 127.0.0.1           # Default loopback address (LLAMA_SERVER_HOST)
+--port 11434               # Default TCP port (LLAMA_SERVER_PORT)
 --sleep-idle-seconds 180   # Auto-unload after 3 min idle
 ```
 
@@ -364,8 +364,8 @@ llama status             # Check health and CLI child details
 - `llama status` and `models list` show other local servers as **read-only**, alongside the CLI-owned PID, mode and RAM when available. `models current` prints just the model filename while the CLI owns a server; otherwise it reports endpoint status. Only the CLI supervisor supplies a local model filename or running marker.
 - The menu and CLI look for observable processes belonging to your user whose executable is named exactly `llama-server`. They show PIDs and actual TCP listeners, including non-default ports. Each controller also recognizes its own child under another executable name. A server controlled by the other interface is never adopted.
 - Health checks use numeric loopback only. Wildcard binds use `127.0.0.1` or `::1` in the same address family. Other binds, processes without visible listeners, and shared or changing endpoints can show **unknown**. A listener alone doesn't mean the server is ready. Readiness and menu metrics for an owned child require that child's own stable listener.
-- If no identified listener accounts for `127.0.0.1:11434`, a response there is **external/unverified**. Custom Flags don't change launch preflight: any HTTP reply at the default address blocks a start, including redirects, authentication errors and loading responses. Only a refused connection permits launch; a timeout does not. Checks don't follow redirects or send credentials.
-- Replacements validate the launch plan first and wait for the owned child to exit. A busy controller, lost ownership or a three-second stop timeout blocks replacement; there's no forced kill. An interrupted stop can still finish, but won't start a replacement.
+- If no identified listener accounts for the configured loopback endpoint, an HTTP response there is **external/unverified**. Launch preflight checks the endpoint in the actual launch arguments, including Custom Flags: an occupied TCP port (even without HTTP) or an inconclusive check prevents starting. Health checks don't follow redirects or send credentials.
+- Replacements validate the launch plan first. If the endpoint changes, the new target is checked before stopping the owned child; a conflict leaves it running. The controller waits for the child to exit and checks the target again before launch. A busy controller, lost ownership or a three-second stop timeout blocks replacement; there's no forced kill. An interrupted stop can still finish, but won't start a replacement.
 - Once the supervisor confirms the child exited, use `llama start` or `models serve` again, even after a late stop.
 - CLI control uses a private `$HOME/.llama-menu` directory (0700) and `owner` file (0600). Use a real, non-symlinked home directory. Damaged state or a supervisor crash without a confirmed exit blocks control. Remove stale `owner` only after independently confirming both the supervisor and server have exited. Never bypass a busy or slow stop.
 
@@ -373,9 +373,12 @@ llama status             # Check health and CLI child details
 
 - `LLAMA_SERVER_BIN`: an optional executable file path. An invalid override is an error; with no override, lookup checks `PATH`, then `/opt/homebrew/bin` and `/usr/local/bin`.
 - `LLAMA_MODELS_DIR`: an optional model directory used by the app, `llama start`, and `models` (including list, download, and delete). Defaults to `$HOME/.models`, or the account home when `HOME` is unset. Relative overrides are resolved from the working directory; quote values containing spaces.
-- The GUI reads its own environment, which need not match an interactive shell. Custom Flags are seeded from the GUI launch settings. A nonempty edit replaces the whole argument list; quotes group tokens without shell expansion.
+- `LLAMA_SERVER_HOST`: unset defaults to `127.0.0.1`. Use a dotted-decimal IPv4 loopback literal (`127.x.x.x`) or IPv6 `::1` (unbracketed in the setting). `localhost` means `127.0.0.1` without DNS. Blank values, wildcards, non-loopback addresses, other hostnames and Unix sockets are rejected. Remote mode is unavailable.
+- `LLAMA_SERVER_PORT`: unset defaults to `11434`. Explicit values must be ASCII decimal digits representing `1`–`65535`; blanks, signs and whitespace are invalid.
+- The GUI reads its own environment, which need not match an interactive shell. These settings apply to the GUI, `llama start` / `llama restart` (including `spec`) and `models serve`. For example, `LLAMA_SERVER_HOST=::1 LLAMA_SERVER_PORT=18080 llama start` uses `http://[::1]:18080` for clients.
+- Custom Flags start with the generated GUI arguments. A nonempty edit replaces the other flags, and quotes group tokens without shell expansion. Use at most one `--host ADDRESS` and `--port PORT` pair to override those fields; omitted fields use the configured values. Duplicate, alternate and `--flag=value` bind forms are rejected. Native `LLAMA_ARG_HOST` and `LLAMA_ARG_PORT` are not endpoint settings for these launches.
 
-All generated launches include `--metrics` and bind to `127.0.0.1:11434`. With Custom Flags, include `--metrics` yourself if wanted. The GUI uses the selected batch size; `llama start` (including `spec`) sets 512; `models serve` leaves it to llama-server. Only the GUI and `models serve` enable the MCP proxy by default.
+All generated launches include `--metrics`; with Custom Flags, include it yourself if wanted. The GUI uses the selected batch size; `llama start` (including `spec`) sets 512; `models serve` leaves it to llama-server. Only the GUI and `models serve` enable the MCP proxy by default.
 
 ## Building from Source
 
@@ -436,7 +439,7 @@ Make sure `--ui-mcp-proxy` is enabled (it is by default).
 
 ### Metrics not showing
 - Make sure the server is started with `--metrics` flag (enabled by default)
-- Check that the server is running: `curl http://127.0.0.1:11434/metrics`
+- Check the running endpoint's `/metrics` route (default: `curl http://127.0.0.1:11434/metrics`).
 
 ## References
 

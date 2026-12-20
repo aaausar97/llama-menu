@@ -56,7 +56,13 @@ class Probe(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-with socket.socket() as offline, socketserver.ThreadingTCPServer(('127.0.0.1', 0), Probe) as server:
+with socket.socket(socket.AF_INET6) as raw, socket.socket(socket.AF_INET6) as offline6, \
+        socket.socket() as offline, socketserver.ThreadingTCPServer(('127.0.0.1', 0), Probe) as server:
+    raw.bind(('::1', 0))
+    raw.listen()
+    offline6.bind(('::1', 0))
+    collision, free6 = raw.getsockname()[1], offline6.getsockname()[1]
+    offline6.close()
     offline.bind(('127.0.0.1', 0))
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -64,8 +70,12 @@ with socket.socket() as offline, socketserver.ThreadingTCPServer(('127.0.0.1', 0
     assert 11434 not in (port, refused)
     # Darwin drops SYNs to a bound but non-listening socket instead of refusing.
     offline.close()
-    os.environ.update(PROBE_URL=f'http://127.0.0.1:{port}', REFUSED_URL=f'http://127.0.0.1:{refused}')
+    os.environ.update(PROBE_URL=f'http://127.0.0.1:{port}', REFUSED_URL=f'http://127.0.0.1:{refused}',
+                      COLLISION_PORT=str(collision), FREE_IPV6_PORT=str(free6))
     profile = f'''(version 1)(allow default)(deny network*)(deny signal)
         (allow signal (target self) (target children))
-        (allow network-outbound (remote tcp "localhost:{port}") (remote tcp "localhost:{refused}"))'''
+        (allow network-bind (local tcp "localhost:{collision}") (local tcp "localhost:{free6}") (local tcp "localhost:{refused}"))
+        (allow network-inbound (local tcp "localhost:{collision}") (local tcp "localhost:{free6}") (local tcp "localhost:{refused}"))
+        (allow network-outbound (remote tcp "localhost:{port}") (remote tcp "localhost:{refused}")
+                                (remote tcp "localhost:{collision}") (remote tcp "localhost:{free6}"))'''
     sys.exit(subprocess.call(['/usr/bin/sandbox-exec', '-p', profile, *sys.argv[2:]]))

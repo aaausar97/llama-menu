@@ -22,8 +22,19 @@ final class OwnedChild {
         var actions: posix_spawn_file_actions_t?
         guard posix_spawn_file_actions_init(&actions) == 0 else { throw LaunchFailure("Cannot prepare server") }
         defer { posix_spawn_file_actions_destroy(&actions) }
+        // Keep native endpoint defaults out of the child; the validated argv is authoritative.
+        var environment: [UnsafeMutablePointer<CChar>?] = []
+        var entry = environ
+        while let value = entry.pointee {
+            if strncmp(value, "LLAMA_ARG_HOST=", 15) != 0, strncmp(value, "LLAMA_ARG_PORT=", 15) != 0,
+               strncmp(value, "LLAMA_ARG_UNIX_SOCKET=", 22) != 0, strncmp(value, "LLAMA_ARG_SERVICE_SOCK=", 23) != 0 {
+                environment.append(value)
+            }
+            entry += 1
+        }
+        environment.append(nil)
         guard posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0,
-              posix_spawn(&pid, plan.executable, &actions, nil, &argv, environ) == 0, pid > 0 else {
+              posix_spawn(&pid, plan.executable, &actions, nil, &argv, &environment) == 0, pid > 0 else {
             throw LaunchFailure("Cannot spawn \(plan.executable)")
         }
     }

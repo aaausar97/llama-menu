@@ -8,7 +8,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem!
     private var child: OwnedChild?
     private var changing = false
-    private var external = false
+    private var blockedEndpoint: Bind?
     private var endpointRows: [String] = []
     var currentModel: String = ""
     var isRunning: Bool { child != nil }
@@ -24,11 +24,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var metrics: Metrics?
     private var sampledListener: Observation?
     private var polling: Task<Void, Never>?
-    private lazy var client = ProbeClient(baseURL: URL(string: serverURL)!)
 
-    let launchEnvironment = LaunchEnvironment()
+    var launchEnvironment = LaunchEnvironment()
     var modelsDir: String { launchEnvironment.modelsDirectory }
-    let serverURL = "http://\(LaunchCore.host):\(LaunchCore.port)"
+    private var ownedEndpoint: Bind?
+    private var configuredEndpoint: Result<Bind, Error> {
+        Result { try LaunchCore.customEndpoint(customFlags, environment: launchEnvironment) }
+    }
+    private var fallbackTarget: Bind? { ownedEndpoint ?? (try? configuredEndpoint.get()) }
+    var serverURL: String? { sampledListener?.destination?.url?.absoluteString ?? fallbackTarget?.url?.absoluteString }
 
     // ─── SCAN ────────────────────────────────────────────────────────────────────
 
@@ -92,12 +96,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func updateMenu() { statusItem.menu = makeMenu() }
 
-    private var canLaunch: Bool { !changing && !external && (!isRunning || (modelLoaded && child?.stopping == false)) }
+    private var canReplace: Bool { !changing && (!isRunning || (modelLoaded && child?.stopping == false)) }
+    private func canLaunch(to endpoint: Bind?) -> Bool {
+        guard let endpoint else { return false }
+        return canReplace && (isRunning || blockedEndpoint != endpoint)
+    }
 
     func makeMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
         let models = scanModels()
+        let configured = configuredEndpoint
+        let canLaunch = self.canLaunch(to: try? configured.get())
+        let canSwitchModel = self.canLaunch(to: try? launchEnvironment.endpoint())
 
         // Status — concise, fits in menu bar
         let statusTitle: String
@@ -105,10 +116,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             statusTitle = "Stopping..."
         } else if changing {
             statusTitle = "Checking endpoint..."
+        } else if !isRunning, case .failure(let error) = configured {
+            statusTitle = error.localizedDescription
         } else if !isRunning && !endpointRows.isEmpty {
             statusTitle = endpointRows[0]
-        } else if external {
-            statusTitle = "External server (read-only): \(lastHealth?.message ?? "unknown")"
         } else if modelLoaded {
             if let rate = metrics?.generationRate, rate > 0 {
                 statusTitle = String(format: "● %@ ~%.0f tok/s", currentModel, rate)
@@ -139,7 +150,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         for m in models {
             let check = (isRunning && modelLoaded && currentModel == m.file) ? " ✓" : ""
             let item = NSMenuItem(title: "\(m.file) (\(formatSize(m.size)))\(check)", action: #selector(switchModel(_:)), keyEquivalent: "")
-            item.target = self; item.representedObject = m.file; item.isEnabled = canLaunch; menu.addItem(item)
+            item.target = self; item.representedObject = m.file; item.isEnabled = canSwitchModel; menu.addItem(item)
         }
         if models.isEmpty {
             let i = NSMenuItem(title: "No .gguf files in \(modelsDir)", action: nil, keyEquivalent: "")
@@ -250,6 +261,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         x.isEnabled = !changing && child?.stopping == false
         ul.isEnabled = x.isEnabled
         r.isEnabled = canLaunch && isRunning
+        wl.isEnabled = serverURL != nil
         return menu
     }
 
@@ -282,12 +294,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         updateMenu()
     }
 
+    func editorArguments() throws -> [String] {
+        LaunchCore.guiArguments(settings, modelPath: launchEnvironment.modelPath(currentModel),
+                                draftPath: selectedDraft.map(launchEnvironment.modelPath),
+                                endpoint: try launchEnvironment.endpoint())
+    }
+
     @objc func customCmd() {
-        let a = NSAlert(); a.messageText = "Custom Flags"; a.informativeText = "Enter replacement arguments, including -m path. Quote paths containing spaces."
+        let seed: [String]
+        do { seed = try editorArguments() }
+        catch { sa("Invalid launch endpoint", error.localizedDescription); return }
+        let a = NSAlert(); a.messageText = "Custom Flags"; a.informativeText = "Enter replacement arguments, including -m path. Only loopback TCP endpoints are allowed. Quote paths containing spaces."
         let i = NSTextField(frame: NSRect(x:0,y:0,width:500,height:60))
-        let draftPath = selectedDraft.map(launchEnvironment.modelPath)
-        i.stringValue = ArgumentText.render(LaunchCore.guiArguments(settings,
-            modelPath: launchEnvironment.modelPath(currentModel), draftPath: draftPath))
+        i.stringValue = ArgumentText.render(seed)
         a.accessoryView = i; a.addButton(withTitle: "Start"); a.addButton(withTitle: "Cancel")
         if a.runModal() == .alertFirstButtonReturn {
             do {
@@ -318,36 +337,54 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func launch(model: String, flags: [String]) {
-        guard canLaunch else { return }
+        guard canReplace else { return }
         do {
             let plan = try LaunchCore.plan(.gui(settings), model: model, draft: selectedDraft,
                                            custom: flags, environment: launchEnvironment)
-            if child != nil {
-                stop { [weak self] stopped in
-                    if stopped { self?.start(plan, model: model, flags: flags) }
-                }
+            if plan.endpoint == ownedEndpoint {
+                replace(plan, model: model, flags: flags)
             } else {
-                start(plan, model: model, flags: flags)
+                checkAndStart(plan, model: model, flags: flags)
             }
         } catch { sa("Failed", error.localizedDescription) }
     }
 
-    private func start(_ plan: LaunchPlan, model: String, flags: [String]) {
-        cancelPolling()
+    private func replace(_ plan: LaunchPlan, model: String, flags: [String]) {
+        stop { [weak self] stopped in
+            if stopped { self?.checkAndStart(plan, model: model, flags: flags) }
+        }
+    }
+
+    private func checkAndStart(_ plan: LaunchPlan, model: String, flags: [String]) {
+        polling?.cancel()
         changing = true
         updateMenu()
         polling = Task {
-            let initial = await health()
+            let initial = await health(at: plan.endpoint)
             guard !Task.isCancelled else { return }
             changing = false
             polling = nil
             guard initial.endpoint == .unavailable else {
-                showEndpoint(initial)
-                sa("Not starting", "Endpoint occupied or unavailable for inspection: \(initial.message).")
+                if child == nil {
+                    if initial.endpoint == .occupied { blockedEndpoint = plan.endpoint }
+                    lastHealth = initial
+                    if let title = Inventory(fallback: initial).fallbackTitle(at: plan.endpoint) {
+                        endpointRows = [title]
+                    }
+                }
+                updateMenu()
+                sa("Not starting", "Endpoint \(plan.endpoint) occupied or unavailable for inspection: \(initial.message).")
                 return
             }
+            if child != nil {
+                replace(plan, model: model, flags: flags)
+                return
+            }
+            cancelPolling()
+            blockedEndpoint = nil
             do {
                 child = try OwnedChild(plan)
+                ownedEndpoint = plan.endpoint
                 currentModel = model
                 customFlags = flags
                 lastActivity = Date()
@@ -372,6 +409,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func clearChild() {
         cancelPolling()
         child = nil
+        ownedEndpoint = nil
         updateMenu()
     }
 
@@ -407,7 +445,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func stopServer() { stop { _ in } }
     @objc func unload() { stopServer() }
-    @objc func openWeb() { NSWorkspace.shared.open(URL(string: serverURL)!) }
+    @objc func openWeb() {
+        if let serverURL, let url = URL(string: serverURL) { NSWorkspace.shared.open(url) }
+    }
     @objc func quitApp() { NSApp.terminate(nil) }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -430,19 +470,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
 
-    func health() async -> Health { await client.health() }
+    func health(at endpoint: Bind) async -> Health { await endpoint.launchAvailability() }
     func inventory(childPID: pid_t?) async -> (RuntimeID?, Inventory) {
-        await Inventory.poll(childPID: childPID, fallback: client)
+        await Inventory.poll(childPID: childPID, target: fallbackTarget)
     }
 
     func fetchMetrics(for observation: Observation) async -> (valid: Bool, sample: Metrics?) {
         await Inventory.metrics(for: observation)
-    }
-
-    private func showEndpoint(_ result: Health) {
-        if result.endpoint != .uncertain { external = result.endpoint == .occupied }
-        lastHealth = result
-        updateMenu()
     }
 
     @objc func checkHealth() {
@@ -453,20 +487,23 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func schedulePoll(attempts: Int) {
-        polling = Task { [child] in
+        polling = Task { [child, fallbackTarget] in
             // A cancelled generation must never release its successor's reservation.
             defer { if !Task.isCancelled { polling = nil } }
             for attempt in 1...attempts {
                 let (owner, report) = await inventory(childPID: child?.pid)
                 guard !Task.isCancelled, self.child === child else { return }
                 var titles = report.externalTitles(excluding: owner)
-                if let fallback = report.fallbackTitle { titles.append(fallback) }
+                if let fallbackTarget, let fallback = report.fallbackTitle(at: fallbackTarget) { titles.append(fallback) }
                 guard let child else {
-                    let occupied = report.rows.contains(where: \.observation.claimsDefault)
-                    if occupied || report.fallback?.endpoint != .uncertain {
-                        external = occupied || report.fallback?.endpoint == .occupied
-                    }
-                    if lastHealth != report.fallback || endpointRows != titles {
+                    let blocked = blockedEndpoint
+                    if let fallbackTarget {
+                        let occupied = report.rows.contains { $0.observation.claims(fallbackTarget) }
+                        if occupied || report.fallback?.endpoint != .uncertain {
+                            blockedEndpoint = (occupied || report.fallback?.endpoint == .occupied) ? fallbackTarget : nil
+                        }
+                    } else { blockedEndpoint = nil }
+                    if lastHealth != report.fallback || endpointRows != titles || blocked != blockedEndpoint {
                         endpointRows = titles
                         lastHealth = report.fallback
                         updateMenu()
@@ -492,7 +529,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         lastHealth = nil
                         sampledListener = nil
                         endpointRows = report.externalTitles(excluding: owner)
-                        if let fallback = report.fallbackTitle { endpointRows.append(fallback) }
+                        if let fallbackTarget, let fallback = report.fallbackTitle(at: fallbackTarget) { endpointRows.append(fallback) }
                         metrics = nil
                         updateMenu()
                     } else if metrics != sample { metrics = sample; updateMenu() }

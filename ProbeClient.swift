@@ -3,7 +3,8 @@ import Foundation
 enum Endpoint: Sendable { case occupied, unavailable, uncertain }
 
 enum ProbeError: Error, Equatable, Sendable {
-    case cancelled, timeout, refused, offline, authentication, unsupported, http(Int), invalidPayload
+    case cancelled, timeout, refused, offline, occupied, bindFailed(Int32)
+    case authentication, unsupported, http(Int), invalidPayload
 
     var message: String {
         switch self {
@@ -11,6 +12,8 @@ enum ProbeError: Error, Equatable, Sendable {
         case .timeout: return "timed out"
         case .refused: return "connection refused"
         case .offline: return "offline"
+        case .occupied: return "TCP address in use"
+        case .bindFailed(let code): return String(cString: strerror(code))
         case .authentication: return "authentication required"
         case .unsupported: return "unsupported endpoint"
         case .http(let code): return "HTTP \(code)"
@@ -22,11 +25,11 @@ enum ProbeError: Error, Equatable, Sendable {
 enum Health: Equatable, Sendable {
     case ready, loading, failed(ProbeError)
 
-    // Only the fixed local listener is ever used for launch preflight.
+    // Readiness is independent of occupancy.
     var endpoint: Endpoint {
         switch self {
         case .failed(.refused): return .unavailable
-        case .failed(.offline), .failed(.timeout), .failed(.cancelled): return .uncertain
+        case .failed(.offline), .failed(.timeout), .failed(.cancelled), .failed(.bindFailed): return .uncertain
         default: return .occupied
         }
     }
@@ -37,6 +40,53 @@ enum Health: Equatable, Sendable {
         case .loading: return "loading"
         case .failed(let error): return error.message
         }
+    }
+}
+
+extension Bind {
+    // Check kernel bindability as well as HTTP: a raw TCP listener may never
+    // answer /health, and a wildcard listener may cover this exact address.
+    func launchAvailability() async -> Health {
+        if let failure = bindFailure() { return .failed(failure) }
+        return await ProbeClient(baseURL: URL(string: "http://\(self)")!).health()
+    }
+
+    private func bindFailure() -> ProbeError? {
+        let family = host == "::1" ? AF_INET6 : AF_INET
+        let fd = socket(family, SOCK_STREAM, 0)
+        guard fd >= 0 else { return .bindFailed(errno) }
+        defer { close(fd) }
+        // Match normal server restarts through TIME_WAIT, but never share a listener.
+        var reuse: Int32 = 1
+        guard setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout.size(ofValue: reuse))) == 0 else {
+            return .bindFailed(errno)
+        }
+        func test<T>(_ address: inout T) -> ProbeError? {
+            let length = socklen_t(MemoryLayout<T>.size)
+            let result = withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, length) }
+            }
+            guard result == 0, listen(fd, 1) == 0 else {
+                let code = errno
+                return code == EADDRINUSE ? .occupied : .bindFailed(code)
+            }
+            return nil
+        }
+        if family == AF_INET6 {
+            var address = sockaddr_in6()
+            address.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            address.sin6_family = sa_family_t(AF_INET6)
+            address.sin6_port = port.bigEndian
+            address.sin6_addr = in6addr_loopback
+            return test(&address)
+        }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = port.bigEndian
+        // Never try a wildcard socket even if an unvalidated Bind reaches here.
+        guard host.hasPrefix("127."), inet_pton(AF_INET, host, &address.sin_addr) == 1 else { return .bindFailed(EINVAL) }
+        return test(&address)
     }
 }
 

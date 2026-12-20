@@ -63,6 +63,9 @@ if [[ -e "$HOME/stubborn" ]]; then trap 'touch "$HOME/requested"' TERM; fi
 echo "$$" > "$CAPTURE.pid"
 printf 'fake server stdout\n'
 printf 'fake server stderr\n' >&2
+if [[ ${LLAMA_ARG_HOST+x}${LLAMA_ARG_PORT+x}${LLAMA_ARG_UNIX_SOCKET+x}${LLAMA_ARG_SERVICE_SOCK+x} ]]; then
+    touch "$CAPTURE.native-endpoint"
+fi
 printf '%s\0' "$@" > "$CAPTURE.tmp"
 mv "$CAPTURE.tmp" "$CAPTURE"
 if [[ -e "$HOME/crash" ]]; then exit 1; fi
@@ -108,8 +111,8 @@ check_argv() {
 
 ready() { grep -Fq 'Server ready on http://127.0.0.1:11434' "$tmp/out" || fail 'health did not report ready'; }
 common=(--threads 8 --cache-type-k q8_0 --cache-type-v q8_0 -fa auto --tools all --jinja)
-endpoint=(--host 127.0.0.1 --port 11434 --sleep-idle-seconds 180)
-llama_default=(-ngl 99 --ctx-size 16384 --batch-size 512 "${common[@]}" --metrics "${endpoint[@]}")
+endpoint=(--host 127.0.0.1 --port 11434)
+llama_default=(-ngl 99 --ctx-size 16384 --batch-size 512 "${common[@]}" --metrics --sleep-idle-seconds 180)
 
 : > "$CONTROL"
 touch "$HOME/gate"
@@ -140,7 +143,7 @@ for output in "$offline" "$online" "$current" "$listing"; do
 done
 echo 'PASS: busy CLI ownership during unavailable and responsive probes, owned PID after readiness'
 ready
-check_argv -m "$LLAMA_MODELS_DIR/$main" "${llama_default[@]}"
+check_argv -m "$LLAMA_MODELS_DIR/$main" "${endpoint[@]}" "${llama_default[@]}"
 grep -Fq 'fake server stdout' "$tmp/out" || fail 'llama lost server stdout'
 grep -Fq 'fake server stderr' "$tmp/err" || fail 'llama lost server stderr'
 echo 'PASS: checkout llama start: exact argv and inherited output'
@@ -149,7 +152,7 @@ llama start spec > "$tmp/out" 2> "$tmp/err"
 ready
 status=$(LLAMA_SERVER_BIN=/missing llama status)
 [[ $status == *"PID: $(<"$CAPTURE.pid")"* && $status == *"speculative"* ]] || fail "wrong custom child status: $status"
-check_argv -m "$LLAMA_MODELS_DIR/$main" --spec-draft-model "$LLAMA_MODELS_DIR/$draft" \
+check_argv -m "$LLAMA_MODELS_DIR/$main" "${endpoint[@]}" --spec-draft-model "$LLAMA_MODELS_DIR/$draft" \
     --spec-draft-type-k q8_0 --spec-draft-type-v q8_0 --spec-type draft-simple "${llama_default[@]}"
 grep -Fq "$draft" "$tmp/out" || fail 'llama spec did not report draft'
 echo 'PASS: installed llama start spec: exact argv and draft output'
@@ -169,8 +172,8 @@ for query in "$model" 'space ; $[x]|' owner/Qwen3.5-9B-space-GGUF; do
         [[ "$status$listing$current" != *--ctx-size* ]] || fail 'argv leak'
         echo 'PASS: custom engine PID, mode, model with spaces and running marker'
     fi
-    check_argv -m "$LLAMA_MODELS_DIR/$model" -ngl 99 --ctx-size 16384 \
-        "${common[@]}" --ui-mcp-proxy --metrics "${endpoint[@]}"
+    check_argv -m "$LLAMA_MODELS_DIR/$model" "${endpoint[@]}" -ngl 99 --ctx-size 16384 \
+        "${common[@]}" --ui-mcp-proxy --metrics --sleep-idle-seconds 180
     grep -Fq -- "Serving: $model" "$tmp/out" || fail "models did not report the resolved model for $query"
     if grep -Fq 'fake server' "$tmp/out" "$tmp/err"; then fail 'models serve leaked server output'; fi
 done
@@ -327,6 +330,58 @@ expect_launch_failure() {
 }
 expect_launch_failure 'LLAMA_SERVER_BIN is not an executable regular file' /usr/bin/env LLAMA_SERVER_BIN="$tmp/not found" llama start
 expect_launch_failure 'LLAMA_SERVER_BIN is not an executable regular file' /usr/bin/env LLAMA_SERVER_BIN="$tmp/not found" models serve "$model"
+(
+    export LLAMA_SERVER_HOST=::1 LLAMA_SERVER_PORT=$COLLISION_PORT
+    for wrapper in 'llama start' 'models serve'; do
+        previous=$(<"$CAPTURE.pid")
+        if [[ $wrapper == 'llama start' ]]; then refuse llama start
+        else refuse models serve "$model"; fi
+        grep -Fq "[::1]:$COLLISION_PORT" "$tmp/err" || fail 'collision did not identify checked endpoint'
+        grep -qi 'occupied' "$tmp/err" || fail 'raw collision did not report occupancy'
+        [[ ! -e "$CAPTURE" && $(<"$CAPTURE.pid") == "$previous" ]] || fail 'launched against raw listener'
+    done
+    echo 'PASS: both wrappers reject a real IPv6 raw TCP collision without spawning'
+)
+(
+    export LLAMA_SERVER_HOST=::1 LLAMA_SERVER_PORT=$FREE_IPV6_PORT
+    export LLAMA_ARG_HOST=0.0.0.0 LLAMA_ARG_PORT=0 LLAMA_ARG_UNIX_SOCKET="$tmp/native.sock"
+    export LLAMA_ARG_SERVICE_SOCK="$tmp/router.sock"
+    configured=(--host ::1 --port "$LLAMA_SERVER_PORT")
+    spec=(--spec-draft-model "$LLAMA_MODELS_DIR/$draft" --spec-draft-type-k q8_0 --spec-draft-type-v q8_0 --spec-type draft-simple)
+    for command in 'llama start' 'llama restart spec' 'models serve'; do
+        case $command in
+            'llama start') llama start > "$tmp/out" 2> "$tmp/err"
+                check_argv -m "$LLAMA_MODELS_DIR/$main" "${configured[@]}" "${llama_default[@]}" ;;
+            'llama restart spec') llama restart spec > "$tmp/out" 2> "$tmp/err"
+                check_argv -m "$LLAMA_MODELS_DIR/$main" "${configured[@]}" "${spec[@]}" "${llama_default[@]}" ;;
+            'models serve') models serve "$model" > "$tmp/out" 2> "$tmp/err"
+                check_argv -m "$LLAMA_MODELS_DIR/$model" "${configured[@]}" -ngl 99 --ctx-size 16384 "${common[@]}" --ui-mcp-proxy --metrics --sleep-idle-seconds 180 ;;
+        esac
+        grep -Fq "Server ready on http://[::1]:$LLAMA_SERVER_PORT" "$tmp/out" || fail 'missing bracketed configured URL'
+        previous=$(<"$CAPTURE.pid")
+        stopped=$(wc -l < "$STOPPED")
+        LLAMA_SERVER_PORT=$COLLISION_PORT refuse llama restart
+        grep -Fq "[::1]:$COLLISION_PORT" "$tmp/err" || fail 'restart checked the wrong endpoint'
+        LLAMA_SERVER_PORT=$COLLISION_PORT refuse models serve "$model"
+        grep -Fq "[::1]:$COLLISION_PORT" "$tmp/err" || fail 'serve replacement checked the wrong endpoint'
+        LLAMA_SERVER_PORT='' refuse llama restart
+        grep -Fq 'LLAMA_SERVER_PORT' "$tmp/err" || fail 'restart did not reject invalid port'
+        LLAMA_SERVER_HOST='::' refuse models serve "$model"
+        grep -Fq 'LLAMA_SERVER_HOST' "$tmp/err" || fail 'serve did not reject invalid host'
+        [[ ! -e "$CAPTURE" && $(<"$CAPTURE.pid") == "$previous" && $(wc -l < "$STOPPED") == "$stopped" ]] ||
+            fail 'conflicting or invalid replacement affected the owned child'
+        [[ $(llama status) == *"PID: $previous "* ]] || fail 'lost owner after rejecting replacement'
+    done
+    export LLAMA_SERVER_HOST=localhost LLAMA_SERVER_PORT=${REFUSED_URL##*:}
+    llama restart > "$tmp/out" 2> "$tmp/err"
+    grep -Fq "Server ready on http://127.0.0.1:$LLAMA_SERVER_PORT" "$tmp/out" || fail 'did not move to the free IPv4 endpoint'
+    check_argv -m "$LLAMA_MODELS_DIR/$main" --host 127.0.0.1 --port "$LLAMA_SERVER_PORT" "${llama_default[@]}"
+    llama stop
+    [[ ! -e "$CAPTURE.native-endpoint" ]] || fail 'native endpoint defaults reached the child'
+)
+expect_launch_failure 'LLAMA_SERVER_HOST' /usr/bin/env LLAMA_SERVER_HOST=0.0.0.0 llama start
+expect_launch_failure 'LLAMA_SERVER_PORT' /usr/bin/env LLAMA_SERVER_PORT=0 models serve "$model"
+echo 'PASS: configured IPv6 wrapper argv, native defaults neutralized, invalid host and port rejected'
 rm "$LLAMA_MODELS_DIR/$draft"
 expect_launch_failure 'Draft model not found:' llama start spec
 rm "$LLAMA_MODELS_DIR/$main"

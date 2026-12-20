@@ -1,0 +1,13 @@
+(version 1)
+(allow default)
+(deny network*)
+(deny mach-lookup)
+(deny signal)
+(allow signal (target self) (target children))
+(deny file-write*)
+(allow file-write* (subpath (param "SCRATCH")) (literal "/dev/null"))
+; The compiler needs ancestor metadata to resolve its working directory.
+(deny file-read-data file-read-xattr (subpath "/Users") (subpath "/private/var/root") (subpath (param "HOST_HOME")))
+(allow file-read-data file-read-xattr (subpath (param "CHECKOUT")) (subpath (param "SCRATCH")))
+(deny file-read* (regex #"/([Kk]eychains|tailscaled\.sock)(/|$)"))
+(deny process-exec (regex #"/(Tailscale|tailscale|tailscaled|security|caddy)(/|$)"))

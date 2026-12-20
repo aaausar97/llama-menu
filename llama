@@ -7,6 +7,7 @@
 #   llama restart        — restart without speculative
 #   llama restart spec   — restart WITH speculative
 #   llama status         — show server health
+#   llama tailnet status — detect Tailscale without starting exposure
 
 set -e
 
@@ -14,7 +15,7 @@ cmd="${1:-status}"
 shift || true
 
 case "$cmd" in
-    start|restart|stop|status)
+    start|restart|stop|status|tailnet)
         script_dir=$(dirname -- "$0")
         helper="$script_dir/llama-launch"
         if [[ ! -x "$helper" ]]; then helper="$script_dir/.build/llama-launch"; fi
@@ -27,7 +28,7 @@ case "$cmd" in
         ;;
 
     *)
-        echo "Usage: llama start|start spec|stop|restart|restart spec|status"
+        echo "Usage: llama start|start spec|stop|restart|restart spec|status|tailnet"
         exit 1
         ;;
 esac

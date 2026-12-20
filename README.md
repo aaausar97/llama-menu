@@ -351,6 +351,7 @@ llama start spec         # Also use Qwen_Qwen3.5-0.8B-Q4_K_M.gguf as draft
 llama stop               # Stop server
 llama restart [spec]     # Stop and start the default model, optionally with draft
 llama status             # Check health and CLI child details
+llama tailnet status     # Detect Tailscale; does not start exposure
 ```
 
 ### Who controls a server?
@@ -379,7 +380,7 @@ Generated launches keep Jinja for client function calling, without built-in serv
 
 ### Authenticated loopback backend for a private HTTPS gateway
 
-`LLAMA_SERVER_ALLOW_REMOTE=1` opts a generated GUI or CLI launch into backend authentication. Unset or `0` keeps ordinary unauthenticated loopback mode; anything else refuses launch. **The opt-in does not expose a service.** The backend still binds only to loopback. llama-menu does not start a gateway or tunnel, change networking settings, or adopt an existing listener.
+`LLAMA_SERVER_ALLOW_REMOTE=1` opts a generated GUI or CLI launch into backend authentication. Unset or `0` keeps ordinary unauthenticated loopback mode; anything else refuses launch. **The opt-in does not expose a service.** The backend still binds only to loopback. Starting the app or backend does not start a gateway or tunnel, change networking settings, or adopt an existing listener.
 
 If you configure a separate private gateway, terminate HTTPS and enforce client authentication on **every forwarded route**, including health, UI assets and all methods. Forward only to the explicitly launched, authenticated loopback instance; never publish or reuse an unauthenticated local listener. Use the managed key as the gateway's backend `Authorization: Bearer` credential; do not send it over a remote plaintext HTTP connection. Direct non-loopback binds are refused even with the opt-in: upstream [native authentication](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/server-http.cpp) exempts `/health` and `/v1/health`, some versions also exempt embedded UI assets (including `/`), and upstream can handle CORS `OPTIONS` before authentication. Exact exceptions are version-specific; the gateway must not rely on native auth alone.
 
@@ -387,7 +388,7 @@ If you configure a separate private gateway, terminate HTTPS and enforce client 
 
 1. In Keychain Access, select the **login** keychain and choose **File → New Password Item**. Set **Keychain Item Name** (service) to `com.llama-menu.backend` and **Account Name** to `llama-server`. Use a unique, randomly generated password of 32–256 ASCII letters, digits, hyphens or underscores. Keep one matching generic password entry; don't put the value in shell commands, environment settings or Custom Flags.
 2. Set the opt-in in the launching GUI process's environment or on the CLI command (for example, `LLAMA_SERVER_ALLOW_REMOTE=1 llama start`). Use a trusted llama.cpp build that supports `LLAMA_API_KEY`. Approve access for the rebuilt app and/or `llama-launch` if Keychain prompts; do not grant access to all applications. A missing, malformed or inaccessible item blocks launch before a running child is stopped. Authenticated launches use generated settings only.
-3. To rotate, pause gateway forwarding, edit the entry's password in Keychain Access and update the gateway's backend secret. Restart the owned backend with the opt-in still set. Before restoring forwarding, verify the intended backend rejects missing and wrong credentials and accepts the new one on a protected route; `/health` alone does not test authentication.
+3. To rotate, stop forwarding first (stop any foreground Serve command, then the gateway). Edit the password in Keychain Access and restart the owned backend with the opt-in still set. The CLI gateway rereads the item at startup; update the backend secret separately if you run your own proxy. Before restoring forwarding, verify the intended backend rejects missing and wrong credentials and accepts the new one on a protected route; `/health` alone does not test authentication.
 
 The launcher reads the Keychain item using macOS Security. The CLI supervisor reads it independently before approving replacement. The managed key is injected into `LLAMA_API_KEY` only when spawning the server. It is not in argv, preferences or owner files; both child output streams are discarded in authenticated mode, and generated launches do not enable file logging. Same-user process inspection or debugging may still reveal a child environment or memory.
 
@@ -395,17 +396,60 @@ Public `/health` is not proof of authentication. In authenticated mode, the menu
 
 An authenticated launch that fails verification shows **backend authentication not verified**. The CLI refuses success and asks its supervisor to stop and reap the new child on a failed proof. If public health is still loading when the wait expires, the CLI exits nonzero without declaring readiness; the child may still be running. The app leaves its child under **Stop Server** control. `llama status` and `models list` verify again for a ready candidate, so a missing or rotated Keychain key can withhold the ready label until the backend is restarted. `models current` is only a filename lookup.
 
+### Optional foreground tailnet gateway (CLI-owned backend only)
+
+`llama tailnet status` checks the standard [macOS Tailscale CLI paths](https://tailscale.com/docs/reference/tailscale-cli): the `/Applications/Tailscale.app` executable first (Standalone or App Store), then `/opt/homebrew/bin/tailscale` and `/usr/local/bin/tailscale`. There is no PATH lookup, shell evaluation, or fallback to another executable when the selected client fails. The command distinguishes a missing CLI, unavailable status, unsupported JSON/state, a disconnected client, and a running node with validated self IPs. MagicDNS and HTTPS certificate eligibility are reported only when the status provides evidence for them. Detection is not proof of a listener, an issued certificate, firewall policy or remote reachability.
+
+The gateway requires an existing Homebrew Caddy at `/opt/homebrew/bin/caddy` or `/usr/local/bin/caddy`, a ready **CLI-owned** authenticated backend (`llama start` or `models serve` with `LLAMA_SERVER_ALLOW_REMOTE=1`), and an independent client password. The gateway won't adopt a GUI-owned or external listener. It rechecks the backend's `/props` key proof and only passes bytes to connections accepted by the original child, not by a process that reuses its port. Stop the gateway before stopping, restarting or rotating the backend. Use a supported Tailscale/Caddy build; an unrecognized result is a refusal, not a fallback.
+
+Create a private file containing a Caddy bcrypt hash (cost 10–16), from an interactive terminal. Use a different strong password from the Keychain backend key. The gateway account is `llama`; clients must support HTTP Basic over verified HTTPS, including on `/health`, UI routes, `OPTIONS`, and API requests.
+
+```bash
+(umask 077; /opt/homebrew/bin/caddy hash-password --algorithm bcrypt --bcrypt-cost 12 > "$HOME/llama-gateway.hash")
+```
+
+Omit `--plaintext` so the password is not in argv. [Caddy v2.10.2](https://github.com/caddyserver/caddy/blob/v2.10.2/modules/caddyhttp/caddyauth/command.go) prompts without echo when stdin is a terminal and prints the raw bcrypt `$2a$…` hash, not a base64 wrapper (despite the CLI help text). The hash file does not contain the backend key. Caddy gets the generated configuration through stdin, with no admin endpoint, access logs or configuration persistence; its standard output and error are suppressed. The backend key is inserted only on the private upstream leg. The gateway and localhost traffic do not protect against root or a compromised process running as your user.
+
+**Preferred: operator-owned Tailscale Serve.** Use a node where you control Serve administration exclusively and MagicDNS and HTTPS are **already** enabled. The helper requires a completely empty Serve config before starting and rejects all conflicting, persistent, public, ambiguous or unknown configurations. It never writes Tailscale config or starts Serve, and never starts direct mode for you.
+
+```bash
+llama tailnet serve-check 443 19001
+llama tailnet gateway-serve 443 19001 "$HOME/llama-gateway.hash"
+```
+
+Use an unused loopback port that is different from both the backend and HTTPS listener. In a second terminal, run the exact foreground command printed by the helper: `TAILSCALE_BE_CLI=1 '<detected-cli>' serve --https=443 http://127.0.0.1:19001`. Do not use `--bg`, an alternate target or path, public ingress, or any override/reset. Cancel if Tailscale requests consent or changes to policy. Once the gateway observes one exact foreground HTTPS root mapping to its loopback listener, it permits forwarding. Serve terminates HTTPS; only the hop from Serve to the gateway uses plaintext HTTP on this Mac. `serve-check` reports configuration, not whether traffic can reach the gateway.
+
+In Tailscale v1.92.5 [the JSON status command](https://github.com/tailscale/tailscale/blob/v1.92.5/cmd/tailscale/cli/serve_legacy.go) marshals the full config, including `Foreground`. The [target parser](https://github.com/tailscale/tailscale/blob/v1.92.5/ipn/serve.go) preserves the explicit `http://127.0.0.1:19001` URL with no trailing slash. A target spelled `localhost` stays `localhost` in the v1.92.5 foreground command, so it does not pass the helper's exact check.
+
+Stop the foreground Serve command with Ctrl-C **first**, then verify `serve-check` reports an empty config and stop the gateway if it hasn't exited. The helper's [read-only checks](https://github.com/tailscale/tailscale/blob/main/ipn/serve.go) cannot atomically reserve a listener in Tailscale, prove who owns a matching foreground session, or prevent another administrator from racing a config change. The forwarding lease expires if checks stop; a detected conflict or changed session closes the gate. If either process crashes or is killed, the helper cannot remove a stale Tailscale mapping. Stop your foreground Serve process, verify the config is empty, and **do not reuse the gateway port until then**. A Caddy child left by a forced kill cannot reach the now-closed private backend socket. Do not use the workflow on an already-shared Serve node or where another operator can change those mappings concurrently.
+
+**Explicit alternative: direct HTTPS.** Use a numeric IP from `llama tailnet status` that is assigned to exactly one active local `utun` interface. Some Tailscale variants or configurations may not present a bindable address. The gateway binds only the requested IP and interface, not a wildcard or LAN address. Supply an existing PEM certificate (and chain) with the selected IP in its SAN and its PEM private key. Arrange client trust yourself; the helper does not obtain certificates, alter trust stores or change tailnet policy.
+
+```bash
+llama tailnet gateway-direct "$TAILNET_IP" 8443 /absolute/path/cert.pem /absolute/path/key.pem "$HOME/llama-gateway.hash"
+```
+
+For clients that omit SNI when connecting by IP, direct mode sets Caddy's [`default_sni`](https://github.com/caddyserver/caddy/blob/v2.10.2/modules/caddytls/connpolicy.go) to the selected IP. Do not put another proxy or Serve route in front of the direct listener. Verify TLS on clients; do not use `curl -k` or send passwords to an HTTP URL. Use Ctrl-C to close the gateway.
+
+**Owner-run smoke test (isolated test tailnet/node only):**
+
+1. Use a disposable node/account, a test backend, a new gateway password and a second test-tailnet peer. Check reported addresses and DNS against that node's Tailscale UI. Confirm `serve-check` is empty and keep an unused `19001` reserved for this test. Start the authenticated CLI backend and the Serve gateway, then run the printed foreground command. Check `serve-check 443 19001` now reports the exact mapping.
+2. From the peer, use the printed node's `https://` MagicDNS URL. Check that unauthenticated `/`, `/health`, `/v1/models` and `OPTIONS /health` all return 401, as does a wrong password entered at the `curl --user llama` prompt. Then use `curl --user llama https://NODE/v1/models` and try a streaming completion with a test model. An off-tailnet or ACL-denied peer should not connect. These are reachability and auth tests; the detection output alone proves neither.
+3. Stop Serve first. Check the config is empty, a new request cannot reach the gateway, and the unchanged backend still works only on loopback. On a disposable run, start the gateway before Serve and stop the gateway while Serve is still running: no backend traffic should pass, and the loopback gateway port must stay unused until you stop Serve and verify empty. Also check that a pre-existing route, external backend or unauthenticated backend is refused, without modifying the existing route.
+4. If testing direct mode, verify separately with the assigned IPv4 and IPv6 addresses your node supports. Test with a trusted cert, the same unauthorized route matrix and a LAN peer that cannot reach the interface-bound listener. Use brackets in the IPv6 HTTPS URL, not in the CLI IP argument. Verify disconnect or backend loss ends forwarding. None of these live checks is part of the offline test suite.
+
 ## Building from Source
 
 ```bash
 bash build.sh                    # .build/llama-menu.app and .build/llama-launch
 bash models list                 # wrappers in the checkout use .build/llama-launch
 bash tests/check.sh              # temporary build, core, HTTP, menu and shell regressions
+bash tests/check.sh --offline    # both builds and offline fixtures, always via the tailnet sandbox
 ```
 
 `bash setup.sh` builds both Swift executables for macOS 14+ and installs the newly built app to `/Applications/llama-menu.app` and `llama`, `models`, and their sibling `llama-launch` to `/usr/local/bin`. The installed CLI does not need Swift build tools. The source bundle contains only assets; the stale standalone executable is no longer distributed. Setup, the rebuilt app and both wrappers leave any existing legacy launch agent untouched; the sample plist is not an authenticated launch path.
 
-Tests use macOS `sandbox-exec`, system Python 3 and temporary files under `TMPDIR`. Discovery and auth fixtures use ephemeral loopback ports; test helpers restrict inspection to fixture PIDs and their own children. Menu tests exercise menu items and fake children without launching the app. The auth fixture uses injected credentials and verifies launch and HTTP probe plumbing, not real Keychain access, upstream enforcement or gateway interoperability. No model or live llama-server is required.
+Set `TMPDIR` to an existing scratch parent before running checks. The normal suite includes socket fixtures that use ephemeral loopback ports. For socket-free checks, `bash tests/check.sh --offline` (equivalently `bash tests/tailnet.sh --check`) enters the same clean, bounded sandbox as the focused `bash tests/tailnet.sh --gateway`. The policy denies network and Mach lookup, restricts signals to self and children, blocks reading host home contents outside the checkout and fixture scratch, and confines writes to scratch. Ancestor metadata is needed for the compiler to resolve paths. Offline checks build both release binaries and the integration helpers without running any socket fixtures, Tailscale, Caddy, real llama-server, or Keychain operations. They do not establish live gateway interoperability.
 
 ### llama.cpp response assumptions
 

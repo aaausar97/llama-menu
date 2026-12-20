@@ -96,6 +96,11 @@ struct ServerProps: Decodable, Sendable {
     let defaultGenerationSettings: Settings?
     let totalSlots: Int?
     let modelPath: String?
+
+    // Every field is optional on the wire; an empty/error object is not proof.
+    var identifiesBackend: Bool {
+        (totalSlots ?? 0) > 0 || (defaultGenerationSettings?.nCtx ?? 0) > 0 || modelPath?.isEmpty == false
+    }
 }
 
 struct Slot: Decodable, Sendable {
@@ -249,9 +254,7 @@ final class ProbeClient: Sendable {
         }
         guard !Task.isCancelled, maySendKey(),
               let props = try? decode(ServerProps.self, from: await get("props", bearer: key.value)) else { return false }
-        // The general decoder has optional fields; {} or an error object isn't props.
-        return (props.totalSlots ?? 0) > 0 || (props.defaultGenerationSettings?.nCtx ?? 0) > 0 ||
-            props.modelPath?.isEmpty == false
+        return props.identifiesBackend
     }
 
     func props() async throws -> ServerProps { try decode(ServerProps.self, from: await get("props")) }

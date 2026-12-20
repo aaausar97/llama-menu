@@ -17,7 +17,8 @@ fi
 
 target="$(uname -m)-apple-macosx14.0"
 shared=("$root/LaunchCore.swift" "$root/OwnedChild.swift" "$root/ProbeClient.swift" "$root/ServerInventory.swift")
-xcrun swiftc -target "$target" -o "$out/llama-launch" "${shared[@]}" "$root/llama-launch.swift"
+xcrun swiftc -target "$target" -o "$out/llama-launch" "${shared[@]}" \
+    "$root/Tailnet.swift" "$root/TailnetGateway.swift" "$root/TailnetRelay.swift" "$root/llama-launch.swift"
 ditto "$root/llama-menu.app" "$out/llama-menu.app"
 mkdir -p "$out/llama-menu.app/Contents/MacOS"
 xcrun swiftc -target "$target" -o "$out/llama-menu.app/Contents/MacOS/llama-menu" \

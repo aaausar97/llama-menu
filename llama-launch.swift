@@ -435,6 +435,35 @@ private func control(_ plan: LaunchPlan?, quiet: Bool = false, restart: Bool = f
     }
 }
 
+private func tailnet(_ args: [String], environment: LaunchEnvironment) throws {
+    switch args.first {
+    case "status" where args.count == 1, "serve-check" where args.count == 3:
+        try TailnetGateway.report(args)
+    case "gateway-serve", "gateway-direct":
+        guard args.count == (args.first == "gateway-serve" ? 4 : 6) else { throw LaunchFailure(TailnetGateway.usage) }
+        // Keep the CLI owner directory shared-locked for the entire gateway
+        // lifetime. Stop/replacement cannot start until forwarding has ended.
+        let directory = try openDirectory(create: false, exclusive: false)
+        defer { close(directory) }
+        let fd = openat(directory, "owner", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { throw unavailable }
+        let mailbox = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        let snapshot = try Snapshot.read(fd)
+        guard snapshot.authenticated == true, let runtime = snapshot.runtime, runtime.pid == snapshot.pid,
+              let endpoint = snapshot.endpoint, endpoint.port != 0,
+              (try? Bind.loopbackHost(endpoint.host, setting: "Backend host")) == endpoint.host,
+              let listener = Inventory.unique(Inventory.Snapshot.capture(owner: runtime).observations).first(where: {
+                  $0.runtime == runtime && $0.isBound(to: endpoint) && $0.sockets.count == 1
+              }) else { throw LaunchFailure("An authenticated CLI-owned loopback backend with a unique listener is required") }
+        let seal = BackendSeal(runtime: runtime, endpoint: endpoint, listener: listener) {
+            snapshot.sameLaunch(as: try? Snapshot.read(mailbox.fileDescriptor))
+        }
+        try TailnetGateway.run(args, seal: seal, readKey: environment.readBackendKey)
+    default:
+        throw LaunchFailure(TailnetGateway.usage)
+    }
+}
+
 #if !AUTH_TEST
 @main
 #endif
@@ -455,6 +484,7 @@ struct LaunchHelper {
                 guard let mode = BackendMode(rawValue: args[1]) else { throw LaunchFailure("Invalid supervisor mode") }
                 try supervise(executable: args[2], arguments: Array(args.dropFirst(3)), mode: mode, environment: environment)
             case "status", "current", "list-status": await report(args[0], environment: environment)
+            case "tailnet": try tailnet(Array(args.dropFirst()), environment: environment)
             case "stop": try await control(nil)
             case "start", "restart":
                 let draft = args.dropFirst().first == "spec" ? LaunchCore.defaultDraft : nil

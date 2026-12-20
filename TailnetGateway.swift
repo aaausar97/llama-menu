@@ -1,0 +1,272 @@
+import Foundation
+
+struct ServeWindow {
+    enum Action { case waiting, forward, stop }
+    private var session: String?
+    private var stopped = false
+
+    mutating func observe(_ config: TailnetCLI.Serve) -> Action {
+        guard !stopped else { return .stop }
+        switch config {
+        case .empty where session == nil: return .waiting
+        case .exact(let id) where session == nil || session == id:
+            session = id
+            return .forward
+        default:
+            stopped = true
+            return .stop
+        }
+    }
+}
+
+struct GatewayPlan {
+    enum Mode { case serve(String, UInt16), direct(String, String) }
+    let mode: Mode
+    let front: Bind
+    let interface: UInt32?
+
+    init(_ args: [String], status: TailnetStatus, backend: Bind,
+         serve: (String, UInt16, UInt16) -> TailnetCLI.Serve, interface: (String) -> UInt32?) throws {
+        guard status.state == .connected else { throw LaunchFailure("Tailscale is \(status.state.rawValue); no gateway started") }
+        switch args.first {
+        case "serve" where args.count == 3:
+            let port = try Bind.tcpPort(args[1], setting: "Serve HTTPS port")
+            let local = try Bind.tcpPort(args[2], setting: "Gateway loopback port")
+            guard local != backend.port, local != port, port != backend.port else {
+                throw LaunchFailure("Serve, gateway and backend must use different ports")
+            }
+            guard status.httpsAdvertised, let dns = status.dnsName else { throw LaunchFailure("MagicDNS and HTTPS are not both advertised; no gateway started") }
+            guard serve(dns, port, local) == .empty else { throw LaunchFailure("Serve config is not known empty; refusing to start") }
+            mode = .serve(dns, port)
+            front = Bind(host: "127.0.0.1", port: local)
+            self.interface = nil
+        case "direct" where args.count == 5:
+            guard let ip = TailnetStatus.address(args[1]), status.addresses.contains(ip), let index = interface(ip) else {
+                throw LaunchFailure("Direct mode needs one exact, currently reported Tailscale IP assigned to a unique active utun interface")
+            }
+            let port = try Bind.tcpPort(args[2], setting: "Direct HTTPS port")
+            guard port != backend.port else { throw LaunchFailure("Choose a gateway port different from the backend port") }
+            guard args[3...4].allSatisfy({ $0.hasPrefix("/") && $0.utf8.count <= 512 && !$0.contains("{") && !$0.contains("}") }) else {
+                throw LaunchFailure("Direct mode needs absolute PEM certificate and key paths (no placeholders)")
+            }
+            mode = .direct(args[3], args[4])
+            front = Bind(host: ip, port: port)
+            self.interface = index
+        default:
+            throw LaunchFailure("Use gateway-serve HTTPS_PORT LOOPBACK_PORT HASH_FILE or gateway-direct IP PORT CERT_PEM KEY_PEM HASH_FILE")
+        }
+    }
+
+    func proxyConfig(directory: String, backend: Bind, key: BackendKey, hash: String) throws -> Data {
+        guard hash.wholeMatch(of: #/\$2[aby]\$(?:1[0-6])\$[A-Za-z0-9./]{53}/#) != nil else {
+            throw LaunchFailure("Use a Caddy bcrypt password hash (cost 10–16), not a plaintext password")
+        }
+        let authentication: [String: Any] = ["handler": "authentication", "providers": ["http_basic": [
+            "accounts": [["username": "llama", "password": hash]]
+        ]]]
+        let proxy: [String: Any] = [
+            "handler": "reverse_proxy", "upstreams": [["dial": "unix/\(directory)/back"]],
+            "transport": ["protocol": "http", "versions": ["1.1"], "keep_alive": ["enabled": false]],
+            "headers": ["request": ["set": ["Authorization": ["Bearer \(key.value)"], "Host": [backend.description]],
+                                    "delete": ["Proxy-Authorization", "Upgrade"]]]
+        ]
+        var server: [String: Any] = [
+            "listen": ["unix/\(directory)/front"], "protocols": ["h1"], "automatic_https": ["disable": true],
+            "read_header_timeout": 5_000_000_000, "idle_timeout": 15_000_000_000,
+            "routes": [["handle": [authentication, proxy], "terminal": true]]
+        ]
+        var apps: [String: Any] = [:]
+        if case .direct(let cert, let keyFile) = mode {
+            apps["tls"] = ["certificates": ["load_files": [["certificate": cert, "key": keyFile]]]]
+            // IP clients omit SNI, and Caddy sees a Unix socket, not the TCP listener.
+            server["tls_connection_policies"] = [["alpn": ["http/1.1"], "default_sni": front.host]]
+        }
+        apps["http"] = ["servers": ["gateway": server]]
+        return try JSONSerialization.data(withJSONObject: [
+            "admin": ["disabled": true, "config": ["persist": false]], "apps": apps
+        ])
+    }
+
+    static func prove(key: BackendKey, request: (String?) -> (Int, Data)?) -> Bool {
+        for token in [nil, "invalid"] as [String?] {
+            guard let (status, _) = request(token), status == 401 || status == 403 else { return false }
+        }
+        guard let (status, body) = request(key.value), status == 200 else { return false }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        guard let props = try? decoder.decode(ServerProps.self, from: body) else { return false }
+        return props.identifiesBackend
+    }
+}
+
+// A short lease is separate from the proxy's all-route auth configuration.
+// A stuck status query or signal cannot keep the forwarding gate open.
+private final class GatewayLease {
+    private let lock = NSLock()
+    private var until = DispatchTime(uptimeNanoseconds: 0)
+    private var stopped = false
+
+    var running: Bool { lock.withLock { !stopped } }
+    var forwards: Bool { lock.withLock { !stopped && DispatchTime.now() < until } }
+    func renew() { lock.withLock { until = .now() + 2 } }
+    func stop() { lock.withLock { stopped = true } }
+}
+
+enum TailnetGateway {
+    static let usage = "Use llama tailnet status | serve-check HTTPS_PORT LOOPBACK_PORT | gateway-serve HTTPS_PORT LOOPBACK_PORT HASH_FILE | gateway-direct IP PORT CERT_PEM KEY_PEM HASH_FILE"
+
+    static func report(_ args: [String]) throws {
+        let cli = TailnetCLI()
+        let status = cli.detect()
+        print("Tailscale: \(status.state.rawValue)\(cli.path.map { " (\($0))" } ?? "")")
+        if !status.addresses.isEmpty { print("Node IPs: \(status.addresses.joined(separator: ", "))") }
+        if let dns = status.dnsName { print("MagicDNS: \(dns)") }
+        if args == ["status"] {
+            let readable = status.httpsAdvertised && cli.serve() == .empty
+            print("Serve: \(readable ? "HTTPS prerequisites advertised; config JSON is empty" : "not confirmed (HTTPS or empty config not verified)")")
+            print("Detection only; does not test or start exposure.")
+            return
+        }
+        guard args.count == 3, args.first == "serve-check", status.httpsAdvertised, let dns = status.dnsName else {
+            throw LaunchFailure("Cannot validate Serve: HTTPS and MagicDNS must already be advertised. \(usage)")
+        }
+        let port = try Bind.tcpPort(args[1], setting: "Serve HTTPS port"), local = try Bind.tcpPort(args[2], setting: "Gateway loopback port")
+        switch cli.serve(dns: dns, port: port, gateway: local) {
+        case .empty: print("Serve: empty config; no matching mapping detected.")
+        case .exact: print("Serve: exact foreground mapping recorded; gateway state and reachability not checked.")
+        case .blocked: throw LaunchFailure("Serve config is occupied, ambiguous or unavailable; no change made")
+        }
+    }
+
+    static func run(_ args: [String], seal: BackendSeal, readKey: () throws -> Data) throws {
+        guard let action = args.first, (action == "gateway-serve" && args.count == 4) ||
+            (action == "gateway-direct" && args.count == 6) else { throw LaunchFailure(usage) }
+        let cli = TailnetCLI(), initial = cli.detect()
+        let plan = try GatewayPlan([action == "gateway-serve" ? "serve" : "direct"] + args.dropFirst().dropLast(),
+                                   status: initial, backend: seal.endpoint, serve: cli.serve, interface: SocketAddress.tailnetInterface)
+        let caddyPaths = ["/opt/homebrew/bin/caddy", "/usr/local/bin/caddy"]
+        guard let caddy = caddyPaths.first(where: FixedTool.executable) else { throw LaunchFailure("Gateway needs an existing Homebrew Caddy executable") }
+        let hash = try passwordHash(args.last!)
+        let lease = GatewayLease()
+        let signals = [SIGINT, SIGTERM, SIGHUP].map { sig in
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .global())
+            source.setEventHandler { lease.stop() }
+            source.resume()
+            return source
+        }
+        defer { signals.forEach { $0.cancel() } }
+        var template = Array("/private/tmp/llama-gateway.XXXXXXXX".utf8CString)
+        guard let made = mkdtemp(&template) else { throw LaunchFailure("Cannot create private gateway directory") }
+        let directory = String(cString: made)
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        guard let back = SocketAddress.socketPath(directory + "/back"), let front = SocketAddress.socketPath(directory + "/front"),
+              let incoming = SocketAddress.tcp(plan.front) else { throw LaunchFailure("Cannot prepare gateway addresses") }
+        let key = try BackendKey(read: readKey)
+        let config = try plan.proxyConfig(directory: directory, backend: seal.endpoint, key: key, hash: hash)
+        let upstream = ByteRelay(listener: try back.listen(on: nil), allowed: { lease.running }, peer: seal.connect)
+        defer { lease.stop(); upstream.stop() }
+        guard GatewayPlan.prove(key: key, request: { token in
+            request(socket: directory + "/back", url: "http://127.0.0.1/props", bearer: token)
+        }), seal.unchanged(), lease.running else { throw LaunchFailure("Backend authentication or listener ownership not verified; no gateway started") }
+
+        let proxy = try FixedTool.Child(caddy, ["run", "--config", "-"], environment: ["HOME": directory, "XDG_DATA_HOME": directory,
+                                                                                      "XDG_CONFIG_HOME": directory], input: config)
+        defer { proxy.stop() }
+        let tls = plan.interface != nil
+        let url = (tls ? "https" : "http") + "://127.0.0.1/health"
+        let deadline = DispatchTime.now() + 3
+        var ready = false
+        while !ready && lease.running && proxy.running && DispatchTime.now() < deadline {
+            // Probe the private socket without credentials. In direct mode a
+            // successful TLS handshake is required even on this local check.
+            ready = request(socket: directory + "/front", url: url, localTLS: tls)?.0 == 401
+            if !ready { usleep(50_000) }
+        }
+        guard ready, proxy.running, lease.running, seal.unchanged() else {
+            throw LaunchFailure("Caddy did not start an authenticated private listener; no gateway started")
+        }
+
+        func checkServe(_ dns: String, _ port: UInt16) -> TailnetCLI.Serve { cli.serve(dns: dns, port: port, gateway: plan.front.port) }
+        if case .serve(let dns, let port) = plan.mode, checkServe(dns, port) != .empty {
+            throw LaunchFailure("Serve config changed during startup; no gateway started")
+        }
+        let clients = ByteRelay(listener: try incoming.listen(on: plan.interface), allowed: { lease.forwards }, peer: front.dial)
+        defer {
+            lease.stop()
+            // Keep the closed gate's port reserved briefly on normal exit.
+            // Only the foreground Serve operator can remove the mapping.
+            if case .serve(let dns, let port) = plan.mode, checkServe(dns, port) != .empty {
+                notice("Forwarding stopped. Stop the foreground Serve command now; do not reuse loopback port \(plan.front.port) until Serve is confirmed empty.")
+                let until = DispatchTime.now() + 5
+                repeat { usleep(250_000) } while DispatchTime.now() < until && checkServe(dns, port) != .empty
+            }
+            clients.stop()
+        }
+        var window = ServeWindow()
+        if case .serve(_, let port) = plan.mode, let path = cli.path {
+            notice("Private gateway bound at \(plan.front). Not forwarding. In a second terminal on this node, with exclusive Serve administration, run:")
+            notice("TAILSCALE_BE_CLI=1 '\(path)' serve --https=\(port) http://\(plan.front)")
+        }
+        var announced = false
+        while lease.running && proxy.running {
+            let status = cli.detect()
+            guard status.state == .connected, status.addresses == initial.addresses, seal.unchanged() else {
+                throw LaunchFailure("Tailscale node or owned backend listener changed; gateway closed")
+            }
+            switch plan.mode {
+            case .serve(let dns, let port):
+                guard status.dnsName == dns, status.httpsAdvertised else { throw LaunchFailure("Serve HTTPS prerequisites changed; gateway closed") }
+                let config = checkServe(dns, port)
+                switch window.observe(config) {
+                case .waiting: break
+                case .forward:
+                    lease.renew()
+                    if !announced { notice("Exact foreground Serve config detected; gateway forwarding enabled. Remote reachability not verified.") }
+                    announced = true
+                case .stop:
+                    if announced && config == .empty { notice("Foreground Serve ended; gateway closed."); return }
+                    throw LaunchFailure("Unexpected or replaced Serve config; gateway closed")
+                }
+            case .direct:
+                guard SocketAddress.tailnetInterface(plan.front.host) == plan.interface else { throw LaunchFailure("Tailnet interface changed; gateway closed") }
+                lease.renew()
+                if !announced { notice("Direct HTTPS gateway at https://\(plan.front); remote reachability not verified.") }
+                announced = true
+            }
+            usleep(400_000)
+        }
+        if lease.running { throw LaunchFailure("Caddy exited; gateway closed") }
+    }
+
+    private static func notice(_ text: String) {
+        FileHandle.standardOutput.write(Data((text + "\n").utf8))
+    }
+
+    private static func passwordHash(_ path: String) throws -> String {
+        let fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { throw LaunchFailure("Cannot open gateway password hash file") }
+        defer { close(fd) }
+        var info = stat(), buffer = [UInt8](repeating: 0, count: 65)
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
+              info.st_mode & 0o077 == 0, (60...62).contains(info.st_size) else {
+            throw LaunchFailure("Password hash file must be private, owned by you, and contain one bcrypt hash")
+        }
+        let size = read(fd, &buffer, buffer.count)
+        guard size == Int(info.st_size) else { throw LaunchFailure("Cannot read gateway password hash file") }
+        return String(decoding: buffer.prefix(size), as: UTF8.self).trimmingCharacters(in: .newlines)
+    }
+
+    private static func request(socket: String, url: String, bearer: String? = nil, localTLS: Bool = false) -> (Int, Data)? {
+        var args = ["--disable", "--silent", "--max-time", "2", "--max-filesize", "131072", "--noproxy", "*",
+                    "--unix-socket", socket, "--write-out", "%{http_code}"]
+        // Only the unauthenticated readiness check uses this private Unix
+        // socket exception; remote clients must verify the operator's cert.
+        if localTLS { args.append("--insecure") }
+        if bearer != nil { args += ["--header", "@-"] }
+        guard var body = FixedTool.capture("/usr/bin/curl", args + [url], input: bearer.map { Data("Authorization: Bearer \($0)\n".utf8) }),
+              body.count >= 3, let status = Int(String(decoding: body.suffix(3), as: UTF8.self)) else { return nil }
+        body.removeLast(3)
+        return (status, body)
+    }
+}

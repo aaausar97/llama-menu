@@ -2,6 +2,13 @@
 
 Keep the newest five dated entries here. See [README.md](README.md) for setup and checks.
 
+## 2026-12-20 — t_e2a3e6f5
+
+- Added read-only Tailscale detection and Serve config validation, plus an explicit foreground gateway for an authenticated CLI-owned loopback backend. It uses an already installed Caddy for all-route Basic auth. Direct mode requires supplied TLS credentials and the exact reported IP on a locally bound tailnet interface. The GUI and default local workflow are unchanged.
+- Serve is operator-owned: the CLI does not activate, alter or remove mappings and does not fall back to direct. The read-only check is not an atomic reservation or a reachability test; use an isolated/exclusively managed node and never reuse a stale Serve target. See README for teardown and owner smoke steps.
+- Fixture RED: `/bin/bash tests/tailnet.sh` exited 1 before `Tailnet.swift` existed and later caught Darwin accepting an IPv6 scope suffix. `/bin/bash tests/tailnet.sh --gateway` exited 1 before the gateway/relay existed, then passed the injected status, proxy and ownership policy fixtures.
+- Offline GREEN: `/bin/bash tests/tailnet.sh --check` passed the sandboxed core, child, probe, menu and tailnet fixtures. Both release binaries reported `minos 14.0`; discovery, shell and auth integration helpers compiled but their socket fixtures were not run. No live services or Keychain used. Caddy, Tailscale, Darwin socket ownership and HTTPS interoperability still need the isolated owner smoke test.
+
 ## 2026-12-19 — t_dc16ab19
 
 - Generated launches no longer enable built-in tools or the MCP proxy; client function calling remains available. Custom Flags and inherited native defaults cannot override the managed launch policy. The stale standalone app executable was removed; build and setup still use the app bundle assets.
@@ -32,9 +39,3 @@ Keep the newest five dated entries here. See [README.md](README.md) for setup an
 
 - Menu and CLI health checks now use cancellable URLSession requests. Occupancy is distinct from readiness; missing metrics no longer show old or zero values. See README for wire assumptions.
 - RED: stalled preflight blocked the menu and the CLI used curl instead of retrying 503. GREEN: `bash tests/check.sh` passed with isolated loopback fixtures, including socket cancellation, gated startup, stale menu results and child ownership. Download curl is unchanged.
-
-## 2026-12-19 — t_24b535a6
-
-- The app controls only its own child; `llama` and `models serve` share a separate, short-lived CLI supervisor. No name-based stops or legacy server agent unloads. See README for read-only endpoints and stale state recovery.
-- CLI reports use owner snapshots, including custom executable names. A confirmed exit permits a fresh start, never an automatic replacement. `bash tests/check.sh` covers reporting, recycled PIDs, replacement validation, late stops and GUI readiness.
-- During startup, CLI reports now show busy ownership instead of guessing from health. The gated regression first reported `Not running`; sandboxed `bash tests/check.sh` then passed with both probe outcomes and the correct child PID after readiness.

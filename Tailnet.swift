@@ -6,6 +6,7 @@ struct TailnetStatus: Equatable {
     var addresses: [String] = []
     var dnsName: String?
     var httpsAdvertised = false
+    var tunEnabled = false
 
     private struct Wire: Decodable {
         struct Node: Decodable {
@@ -23,9 +24,22 @@ struct TailnetStatus: Equatable {
         let CertDomains: [String]?
     }
 
+    private struct WireStatus: Decodable {
+        private enum CodingKeys: String, CodingKey { case TUN }
+        let required: Wire
+        let tunEnabled: Bool
+
+        init(from decoder: Decoder) throws {
+            required = try Wire(from: decoder)
+            let features = try decoder.container(keyedBy: CodingKeys.self)
+            tunEnabled = (try? features.decode(Bool.self, forKey: .TUN)) == true
+        }
+    }
+
     static func read(_ data: Data) -> Self {
         let unsupported = Self(state: .unsupported)
-        guard let status = try? JSONDecoder().decode(Wire.self, from: data) else { return unsupported }
+        guard let wire = try? JSONDecoder().decode(WireStatus.self, from: data) else { return unsupported }
+        let status = wire.required
         switch status.BackendState {
         case "NoState", "NeedsLogin", "NeedsMachineAuth", "Stopped", "Starting": return Self(state: .disconnected)
         case "Running": break
@@ -37,7 +51,7 @@ struct TailnetStatus: Equatable {
         guard addresses.count == ips.count, Set(addresses).count == ips.count,
               node.TailscaleIPs.count == ips.count, Set(node.TailscaleIPs.compactMap(address)) == Set(addresses)
         else { return unsupported }
-        var result = Self(state: .connected, addresses: addresses.sorted())
+        var result = Self(state: .connected, addresses: addresses.sorted(), tunEnabled: wire.tunEnabled)
         if tailnet.MagicDNSEnabled,
            let suffix = fqdn(tailnet.MagicDNSSuffix), let name = fqdn(node.DNSName), name.hasSuffix("." + suffix),
            !name.dropLast(suffix.count + 1).contains(".") {

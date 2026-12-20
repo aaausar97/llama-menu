@@ -19,14 +19,34 @@ struct ServeWindow {
     }
 }
 
+private struct DirectProof: Equatable {
+    let interface: TailnetInterface
+    private let ipv4: String
+    private let ipv6: String
+
+    init?(ip: String, status: TailnetStatus, localAddresses: () -> [LocalInterfaceAddress]?) {
+        guard status.state == .connected, status.tunEnabled, status.addresses.count == 2 else { return nil }
+        // TailnetStatus normalizes and validates the reported node IPs.
+        let first = status.addresses[0], second = status.addresses[1]
+        let firstIsV6 = first.contains(":")
+        guard firstIsV6 != second.contains(":"), ip == first || ip == second else { return nil }
+        let ipv4 = firstIsV6 ? second : first, ipv6 = firstIsV6 ? first : second
+        guard let rows = localAddresses(), let interface = TailnetInterface.select(ipv4: ipv4, ipv6: ipv6, rows: rows) else { return nil }
+        self.interface = interface
+        self.ipv4 = ipv4
+        self.ipv6 = ipv6
+    }
+}
+
 struct GatewayPlan {
     enum Mode { case serve(String, UInt16), direct(String, String) }
     let mode: Mode
     let front: Bind
-    let interface: UInt32?
+    private let directProof: DirectProof?
+    var interface: TailnetInterface? { directProof?.interface }
 
     init(_ args: [String], status: TailnetStatus, backend: Bind,
-         serve: (String, UInt16, UInt16) -> TailnetCLI.Serve, interface: (String) -> UInt32?) throws {
+         serve: (String, UInt16, UInt16) -> TailnetCLI.Serve, localAddresses: () -> [LocalInterfaceAddress]?) throws {
         guard status.state == .connected else { throw LaunchFailure("Tailscale is \(status.state.rawValue); no gateway started") }
         switch args.first {
         case "serve" where args.count == 3:
@@ -39,10 +59,11 @@ struct GatewayPlan {
             guard serve(dns, port, local) == .empty else { throw LaunchFailure("Serve config is not known empty; refusing to start") }
             mode = .serve(dns, port)
             front = Bind(host: "127.0.0.1", port: local)
-            self.interface = nil
+            directProof = nil
         case "direct" where args.count == 5:
-            guard let ip = TailnetStatus.address(args[1]), status.addresses.contains(ip), let index = interface(ip) else {
-                throw LaunchFailure("Direct mode needs one exact, currently reported Tailscale IP assigned to a unique active utun interface")
+            guard let ip = TailnetStatus.address(args[1]),
+                  let proof = DirectProof(ip: ip, status: status, localAddresses: localAddresses) else {
+                throw LaunchFailure("Direct mode requires TUN enabled and one reported IPv4 and IPv6, both assigned uniquely to the same active utun. Select one of those IPs, or use Serve if available.")
             }
             let port = try Bind.tcpPort(args[2], setting: "Direct HTTPS port")
             guard port != backend.port else { throw LaunchFailure("Choose a gateway port different from the backend port") }
@@ -51,10 +72,15 @@ struct GatewayPlan {
             }
             mode = .direct(args[3], args[4])
             front = Bind(host: ip, port: port)
-            self.interface = index
+            directProof = proof
         default:
             throw LaunchFailure("Use gateway-serve HTTPS_PORT LOOPBACK_PORT HASH_FILE or gateway-direct IP PORT CERT_PEM KEY_PEM HASH_FILE")
         }
+    }
+
+    func keepsDirectBinding(status: TailnetStatus, localAddresses: () -> [LocalInterfaceAddress]?) -> Bool {
+        guard let directProof else { return false }
+        return DirectProof(ip: front.host, status: status, localAddresses: localAddresses) == directProof
     }
 
     func proxyConfig(directory: String, backend: Bind, key: BackendKey, hash: String) throws -> Data {
@@ -143,7 +169,7 @@ enum TailnetGateway {
             (action == "gateway-direct" && args.count == 6) else { throw LaunchFailure(usage) }
         let cli = TailnetCLI(), initial = cli.detect()
         let plan = try GatewayPlan([action == "gateway-serve" ? "serve" : "direct"] + args.dropFirst().dropLast(),
-                                   status: initial, backend: seal.endpoint, serve: cli.serve, interface: SocketAddress.tailnetInterface)
+                                   status: initial, backend: seal.endpoint, serve: cli.serve, localAddresses: LocalInterfaceAddress.snapshot)
         let caddyPaths = ["/opt/homebrew/bin/caddy", "/usr/local/bin/caddy"]
         guard let caddy = caddyPaths.first(where: FixedTool.executable) else { throw LaunchFailure("Gateway needs an existing Homebrew Caddy executable") }
         let hash = try passwordHash(args.last!)
@@ -188,8 +214,13 @@ enum TailnetGateway {
         }
 
         func checkServe(_ dns: String, _ port: UInt16) -> TailnetCLI.Serve { cli.serve(dns: dns, port: port, gateway: plan.front.port) }
-        if case .serve(let dns, let port) = plan.mode, checkServe(dns, port) != .empty {
-            throw LaunchFailure("Serve config changed during startup; no gateway started")
+        switch plan.mode {
+        case .serve(let dns, let port):
+            guard checkServe(dns, port) == .empty else { throw LaunchFailure("Serve config changed during startup; no gateway started") }
+        case .direct:
+            guard plan.keepsDirectBinding(status: cli.detect(), localAddresses: LocalInterfaceAddress.snapshot) else {
+                throw LaunchFailure("Tailscale node or direct interface changed during startup; no gateway started")
+            }
         }
         let clients = ByteRelay(listener: try incoming.listen(on: plan.interface), allowed: { lease.forwards }, peer: front.dial)
         defer {
@@ -211,11 +242,11 @@ enum TailnetGateway {
         var announced = false
         while lease.running && proxy.running {
             let status = cli.detect()
-            guard status.state == .connected, status.addresses == initial.addresses, seal.unchanged() else {
-                throw LaunchFailure("Tailscale node or owned backend listener changed; gateway closed")
-            }
             switch plan.mode {
             case .serve(let dns, let port):
+                guard status.state == .connected, status.addresses == initial.addresses, seal.unchanged() else {
+                    throw LaunchFailure("Tailscale node or owned backend listener changed; gateway closed")
+                }
                 guard status.dnsName == dns, status.httpsAdvertised else { throw LaunchFailure("Serve HTTPS prerequisites changed; gateway closed") }
                 let config = checkServe(dns, port)
                 switch window.observe(config) {
@@ -229,7 +260,10 @@ enum TailnetGateway {
                     throw LaunchFailure("Unexpected or replaced Serve config; gateway closed")
                 }
             case .direct:
-                guard SocketAddress.tailnetInterface(plan.front.host) == plan.interface else { throw LaunchFailure("Tailnet interface changed; gateway closed") }
+                guard seal.unchanged() else { throw LaunchFailure("Owned backend listener changed; gateway closed") }
+                guard plan.keepsDirectBinding(status: status, localAddresses: LocalInterfaceAddress.snapshot) else {
+                    throw LaunchFailure("Tailscale node or direct interface changed; gateway closed")
+                }
                 lease.renew()
                 if !announced { notice("Direct HTTPS gateway at https://\(plan.front); remote reachability not verified.") }
                 announced = true

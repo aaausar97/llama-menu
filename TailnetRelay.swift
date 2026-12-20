@@ -81,6 +81,66 @@ struct BackendSeal {
     }
 }
 
+struct LocalInterfaceAddress {
+    let ip: String
+    let name: String
+    let index: UInt32
+    let flags: UInt32
+
+    static func snapshot() -> [Self]? {
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0, let first = list else { return nil }
+        defer { freeifaddrs(first) }
+
+        let entries = sequence(first: first, next: { $0.pointee.ifa_next })
+        // Take interface indices from the AF_LINK rows of the same snapshot.
+        var indices: [String: UInt32] = [:]
+        for row in entries {
+            let entry = row.pointee
+            guard let address = entry.ifa_addr, Int32(address.pointee.sa_family) == AF_LINK else { continue }
+            let link = UnsafeRawPointer(address).assumingMemoryBound(to: sockaddr_dl.self)
+            indices[String(cString: entry.ifa_name)] = UInt32(link.pointee.sdl_index)
+        }
+        return entries.compactMap { row in
+            let entry = row.pointee
+            guard let address = entry.ifa_addr, let ip = SocketAddress.numeric(address)?.host else { return nil }
+            let name = String(cString: entry.ifa_name)
+            return Self(ip: ip, name: name, index: indices[name] ?? 0, flags: entry.ifa_flags)
+        }
+    }
+}
+
+struct TailnetInterface: Equatable {
+    let name: String
+    let index: UInt32
+
+    static func select(ipv4: String, ipv6: String, rows: [LocalInterfaceAddress]) -> Self? {
+        let required = UInt32(IFF_UP | IFF_RUNNING | IFF_POINTOPOINT)
+        var binding: Self?
+        var foundV4 = false, foundV6 = false
+        for row in rows where row.ip == ipv4 || row.ip == ipv6 {
+            // Count matches before excluding any device or checking its flags.
+            if row.ip == ipv4 {
+                guard !foundV4 else { return nil }
+                foundV4 = true
+            } else {
+                guard !foundV6 else { return nil }
+                foundV6 = true
+            }
+            let suffix = row.name.utf8.dropFirst(4)
+            guard row.name.hasPrefix("utun"), !suffix.isEmpty, suffix.allSatisfy({ (48...57).contains($0) }),
+                  row.index != 0, row.flags & required == required, row.flags & UInt32(IFF_LOOPBACK) == 0 else { return nil }
+            let current = Self(name: row.name, index: row.index)
+            guard binding == nil || binding == current else { return nil }
+            binding = current
+        }
+        guard foundV4, foundV6, let binding else { return nil }
+        guard !rows.contains(where: { $0.name == binding.name && $0.ip != ipv4 && $0.ip != ipv6 &&
+            TailnetStatus.address($0.ip) != nil }) else { return nil }
+        return binding
+    }
+}
+
 // Listener and dial addresses are constructed from numeric bytes, never DNS.
 enum SocketAddress {
     case v4(sockaddr_in), v6(sockaddr_in6), unix(sockaddr_un)
@@ -129,7 +189,7 @@ enum SocketAddress {
         fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 && fcntl(fd, F_SETFL, O_NONBLOCK) == 0 && fcntl(fd, F_SETNOSIGPIPE, 1) == 0
     }
 
-    func listen(on interface: UInt32?) throws -> Int32 {
+    func listen(on interface: TailnetInterface?) throws -> Int32 {
         let fd = socket(family, SOCK_STREAM, 0)
         guard fd >= 0 else { throw LaunchFailure("Cannot create gateway socket") }
         var keep = false
@@ -139,7 +199,8 @@ enum SocketAddress {
             var one: Int32 = 1
             guard setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, 4) == 0 else { throw LaunchFailure("Cannot enforce IPv6-only listener") }
         }
-        if var index = interface {
+        if let interface {
+            var index = interface.index
             let (level, name) = family == AF_INET6 ? (IPPROTO_IPV6, IPV6_BOUND_IF) : (IPPROTO_IP, IP_BOUND_IF)
             guard setsockopt(fd, level, name, &index, 4) == 0 else { throw LaunchFailure("Cannot restrict listener to the tailnet interface") }
         }
@@ -185,7 +246,7 @@ enum SocketAddress {
         }
     }
 
-    private static func numeric(_ address: UnsafeRawPointer) -> Bind? {
+    fileprivate static func numeric(_ address: UnsafeRawPointer) -> Bind? {
         switch Int32(address.assumingMemoryBound(to: sockaddr.self).pointee.sa_family) {
         case AF_INET:
             var value = address.load(as: sockaddr_in.self)
@@ -195,24 +256,6 @@ enum SocketAddress {
             return text(AF_INET6, &value.sin6_addr).map { Bind(host: $0, port: value.sin6_port.bigEndian) }
         default: return nil
         }
-    }
-
-    static func tailnetInterface(_ ip: String) -> UInt32? {
-        var first: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&first) == 0, let first else { return nil }
-        defer { freeifaddrs(first) }
-        var row: UnsafeMutablePointer<ifaddrs>? = first
-        var found: UInt32?
-        while let current = row {
-            let entry = current.pointee
-            row = entry.ifa_next
-            guard let addr = entry.ifa_addr, numeric(addr)?.host == ip else { continue }
-            let name = String(cString: entry.ifa_name)
-            let index = if_nametoindex(entry.ifa_name)
-            guard found == nil, name.hasPrefix("utun"), index != 0, entry.ifa_flags & UInt32(IFF_UP) != 0 else { return nil }
-            found = index
-        }
-        return found
     }
 }
 

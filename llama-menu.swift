@@ -17,12 +17,23 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var lastActivity: Date = Date()
     var customFlags: [String] = []
 
-    var settings = GUISettings.load()
+    var settings: GUISettings
+    private let preferences: UserDefaults
+    private let clipboard: (String) -> Void
+
+    init(preferences: UserDefaults = .standard, clipboard: @escaping (String) -> Void = { value in
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+    }) {
+        self.preferences = preferences
+        self.clipboard = clipboard
+        settings = GUISettings.load(from: preferences)
+        super.init()
+    }
     var useSpeculative: Bool = false
     var draftModel: String = ""
 
-    private var metrics: Metrics?
-    private var sampledListener: Observation?
+    private var observation = MenuObservation()
     private var polling: Task<Void, Never>?
 
     var launchEnvironment = LaunchEnvironment()
@@ -33,7 +44,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         Result { try LaunchCore.customEndpoint(customFlags, environment: launchEnvironment) }
     }
     private var fallbackTarget: Bind? { ownedEndpoint ?? (try? configuredEndpoint.get()) }
-    var serverURL: String? { sampledListener?.destination?.url?.absoluteString ?? fallbackTarget?.url?.absoluteString }
+    var serverURL: String? { fallbackTarget?.url?.absoluteString }
 
     // ─── SCAN ────────────────────────────────────────────────────────────────────
 
@@ -110,6 +121,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let configured = configuredEndpoint
         let canLaunch = self.canLaunch(to: try? configured.get())
         let canSwitchModel = self.canLaunch(to: try? LaunchCore.customEndpoint([], environment: launchEnvironment))
+        let metrics = observation.metrics()
 
         // Status — concise, fits in menu bar
         let statusTitle: String
@@ -122,9 +134,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         } else if !isRunning && !endpointRows.isEmpty {
             statusTitle = endpointRows[0]
         } else if modelLoaded {
-            if let rate = metrics?.generationRate, rate > 0 {
+            if let rate = metrics.live?.generationRate, rate > 0 {
                 statusTitle = String(format: "● %@ ~%.0f tok/s", currentModel, rate)
-            } else if let rate = metrics?.promptRate, rate > 0 {
+            } else if let rate = metrics.live?.promptRate, rate > 0 {
                 statusTitle = "● \(currentModel) reading..."
             } else {
                 let idleMin = Int(Date().timeIntervalSince(lastActivity) / 60)
@@ -133,7 +145,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         } else if isRunning {
             let status = lastHealth?.message ??
-                (ownedCredential == nil ? "status unknown" : ProbeError.backendAuthenticationNotVerified.message)
+                (ownedCredential == nil ? "checking readiness" : ProbeError.backendAuthenticationNotVerified.message)
             statusTitle = "● \(currentModel) \(status)..."
         } else if let lastHealth, lastHealth.endpoint == .uncertain {
             statusTitle = "Endpoint status unknown: \(lastHealth.message)"
@@ -149,6 +161,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         for title in endpointRows where title != statusTitle {
             menu.addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
+        }
+        if let child, !endpointRows.contains(where: { $0.hasPrefix("This app  ") }), let ownedEndpoint {
+            let status = child.stopping ? "stopping" : "checking readiness"
+            menu.addItem(withTitle: "This app  PID: \(child.pid)  \(ownedEndpoint) — \(status)",
+                         action: nil, keyEquivalent: "").isEnabled = false
         }
         menu.addItem(NSMenuItem.separator())
 
@@ -234,13 +251,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Metrics submenu
         let metricsMenu = NSMenu(title: "Metrics")
-        func measurement(_ label: String, _ value: String?) {
-            metricsMenu.addItem(withTitle: "\(label): \(value ?? "unavailable")", action: nil, keyEquivalent: "")
+        if let selected = observation.choice.selection {
+            let source = selected.observation
+            metricsMenu.addItem(withTitle: "PID: \(source.runtime.pid)  \(source.address)", action: nil, keyEquivalent: "")
         }
-        measurement("Gen", metrics?.generationRate.map { String(format: "%.0f tok/s", $0) })
-        measurement("Prompt", metrics?.promptRate.map { String(format: "%.0f tok/s", $0) })
-        measurement("Generated", metrics?.generated.map { "\($0) tokens" })
-        measurement("Decodes", metrics?.decodes.map(String.init))
+        func measurement(_ label: String, _ value: String?, empty: String? = nil) {
+            metricsMenu.addItem(withTitle: "\(label): \(value ?? empty ?? metrics.emptyLabel)", action: nil, keyEquivalent: "")
+        }
+        let rateStatus: String?
+        if case .live(_, reset: true) = metrics { rateStatus = "checking after reset" } else { rateStatus = nil }
+        measurement("Gen", metrics.live?.generationRate.map { String(format: "%.0f tok/s", $0) }, empty: rateStatus)
+        measurement("Prompt", metrics.live?.promptRate.map { String(format: "%.0f tok/s", $0) }, empty: rateStatus)
+        measurement("Generated", metrics.live?.generated.map { "\($0) tokens" })
+        measurement("Prompt total", metrics.live?.promptTokens.map { "\($0) tokens" })
+        measurement("Processing", metrics.live?.processing.map(String.init))
+        measurement("Queued", metrics.live?.deferred.map(String.init))
+        measurement("Decodes", metrics.live?.decodes.map(String.init))
         let metricsItem = NSMenuItem(title: "📊 Metrics", action: nil, keyEquivalent: "")
         metricsItem.submenu = metricsMenu; adv.addItem(metricsItem)
 
@@ -260,6 +286,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let x = NSMenuItem(title: "Stop Server", action: #selector(stopServer), keyEquivalent: "x"); x.target = self; menu.addItem(x)
         let r = NSMenuItem(title: "Restart Server", action: #selector(restartServer), keyEquivalent: "r"); r.target = self; menu.addItem(r)
         menu.addItem(NSMenuItem.separator())
+        addCopyItem(.apiEndpoint, to: menu)
+        addCopyItem(.modelID, to: menu)
         let wl = NSMenuItem(title: "Open Web Chat", action: #selector(openWeb), keyEquivalent: "w"); wl.target = self; menu.addItem(wl)
         let ref = NSMenuItem(title: "Refresh", action: #selector(updateMenu), keyEquivalent: ""); ref.target = self; menu.addItem(ref)
         let q = NSMenuItem(title: "Quit", action: #selector(quitApp), keyEquivalent: "q"); q.target = self; menu.addItem(q)
@@ -286,7 +314,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func setCtx(_ s: NSMenuItem) { if let v = s.representedObject as? Int { settings.contextSize = v }; if isRunning { restartServer() } else { updateMenu() } }
     @objc func setKV(_ s: NSMenuItem) { if let v = s.representedObject as? String { settings.kvCacheType = v }; if isRunning { restartServer() } else { updateMenu() } }
     @objc func setBatch(_ s: NSMenuItem) {
-        if let size = s.representedObject as? Int { settings.selectBatchSize(size) }
+        if let size = s.representedObject as? Int { settings.selectBatchSize(size, defaults: preferences) }
         if isRunning { restartServer() } else { updateMenu() }
     }
     @objc func setSamplingPreset(_ s: NSMenuItem) {
@@ -295,9 +323,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func resetAll() {
-        settings.reset()
+        settings.reset(defaults: preferences)
         useSpeculative = false; draftModel = ""; customFlags = []
-        metrics = nil
         updateMenu()
     }
 
@@ -413,8 +440,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         polling = nil
         lastHealth = nil
         endpointRows = []
-        sampledListener = nil
-        metrics = nil
+        observation = MenuObservation()
     }
 
     private func clearChild() {
@@ -492,12 +518,66 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         await Inventory.proveAuthentication(for: observation, owner: owner, endpoint: endpoint, key: key)
     }
 
-    func fetchMetrics(for observation: Observation) async -> (valid: Bool, sample: Metrics?) {
-        if let key = ownedCredential {
-            guard let endpoint = ownedEndpoint, let child, let owner = RuntimeID.read(child.pid) else { return (false, nil) }
-            return await Inventory.metrics(for: observation, authentication: (owner, endpoint, key))
+    func fetchDetails(for selection: ObservationSelection, key: BackendKey?) async -> ObservationSelection.Details? {
+        await selection.details(key: key)
+    }
+
+    // For display/copy only. The CLI gateway does not publish an association
+    // to the menu, so only the selected listener's loopback URL is available.
+    func effectiveURL(for source: Observation) -> URL? { source.destination?.url }
+
+    private enum CopyKind: Equatable {
+        case apiEndpoint, modelID
+
+        var title: String {
+            switch self {
+            case .apiEndpoint: return "Copy API Endpoint (/v1)"
+            case .modelID: return "Copy Advertised Model ID"
+            }
         }
-        return await Inventory.metrics(for: observation)
+    }
+
+    private struct CopyValue: Equatable {
+        let kind: CopyKind
+        let source: ObservationSelection
+        let text: String
+    }
+
+    private func copyValue(_ kind: CopyKind) -> CopyValue? {
+        guard !changing, child?.stopping != true, observation.fresh(),
+              let source = observation.choice.selection else { return nil }
+        let text: String?
+        switch kind {
+        case .apiEndpoint: text = effectiveURL(for: source.observation).flatMap(APIEndpoint.init)?.url.absoluteString
+        case .modelID: text = observation.modelID
+        }
+        return text.map { CopyValue(kind: kind, source: source, text: $0) }
+    }
+
+    private func addCopyItem(_ kind: CopyKind, to menu: NSMenu) {
+        let item = menu.addItem(withTitle: kind.title, action: #selector(copyObservedValue(_:)), keyEquivalent: "")
+        let value = copyValue(kind)
+        item.target = self
+        item.representedObject = value
+        item.isEnabled = value != nil
+    }
+
+    #if MENU_TEST
+    var copyListenerIsCurrent: @MainActor (ObservationSelection) async -> Bool = { await $0.isCurrent() }
+    #endif
+
+    @objc private func copyObservedValue(_ item: NSMenuItem) {
+        guard item.isEnabled, let value = item.representedObject as? CopyValue,
+              copyValue(value.kind) == value else { return }
+        Task {
+            #if MENU_TEST
+            let current = await copyListenerIsCurrent(value.source)
+            #else
+            let current = await value.source.isCurrent()
+            #endif
+            guard current, copyValue(value.kind) == value else { return }
+            clipboard(value.text)
+        }
     }
 
     @objc func checkHealth() {
@@ -516,52 +596,53 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 guard !Task.isCancelled, self.child === child else { return }
                 var titles = report.externalTitles(excluding: owner)
                 if let fallbackTarget, let fallback = report.fallbackTitle(at: fallbackTarget) { titles.append(fallback) }
-                guard let child else {
-                    let blocked = blockedEndpoint
+                if child?.running == false { clearChild(); return }
+                let launched = child == nil ? nil : fallbackTarget
+                if child == nil {
                     if let fallbackTarget {
                         let occupied = report.rows.contains { $0.observation.claims(fallbackTarget) }
                         if occupied || report.fallback?.endpoint != .uncertain {
                             blockedEndpoint = (occupied || report.fallback?.endpoint == .occupied) ? fallbackTarget : nil
                         }
                     } else { blockedEndpoint = nil }
-                    if lastHealth != report.fallback || endpointRows != titles || blocked != blockedEndpoint {
-                        endpointRows = titles
-                        lastHealth = report.fallback
-                        updateMenu()
-                    }
-                    return
                 }
-                guard child.running else { clearChild(); return }
                 let key = ownedCredential
-                let authEndpoint = key == nil ? nil : ownedEndpoint
-                let row = report.preferred(owner, at: authEndpoint)
+                let choice = ObservationChoice(report.observations, owner: owner, ownedEndpoint: launched)
+                let selection = choice.selection
+                // Local readiness can cover grouped sockets; sampling and authenticated
+                // readiness both require a single, unchanged listener.
+                let row = report.rows.first { row in
+                    if let launched {
+                        return row.observation.runtime == owner && (key == nil
+                            ? row.observation.destination == launched : row.observation.isBound(to: launched))
+                    }
+                    return row.observation == selection?.observation
+                }
                 let notVerified = Health.failed(.backendAuthenticationNotVerified)
                 @MainActor func publish(_ result: Health?) {
-                    let rendered = titles + report.rows.filter { $0.observation.runtime == owner }.map {
-                        let health = key == nil ? $0.health :
-                            ($0.observation == row?.observation ? result : nil)
+                    let authenticated = key != nil
+                    let selected = authenticated && result != .ready ? .none : choice
+                    let starting = child != nil && attempts > 1 && (result == nil || row?.health == .loading)
+                    observation.observe(selected, health: result, starting: starting)
+                    endpointRows = titles + report.rows.filter { $0.observation.runtime == owner }.map {
+                        let health = authenticated ? ($0.observation == row?.observation ? result : nil) : $0.health
                         return "This app  \(Inventory.Row(observation: $0.observation, health: health).title)"
                     }
-                    let listener = key == nil || result == .ready ? row?.observation : nil
-                    if lastHealth != result || endpointRows != rendered || sampledListener != listener {
-                        if result != .ready || sampledListener != listener { metrics = nil }
-                        sampledListener = listener
-                        endpointRows = rendered
-                        lastHealth = result
-                        updateMenu()
-                    }
+                    lastHealth = child == nil ? report.fallback : result
+                    updateMenu()
                 }
 
                 var result = row?.health
                 if let key {
                     result = notVerified
-                    if let owner, let authEndpoint, let row, row.health == .ready {
-                        // Keep the last proof and sample visible only while rechecking that same listener.
-                        if sampledListener != row.observation { publish(notVerified) }
+                    if let owner, let launched, let row, let selection,
+                       selection.observation == row.observation, row.health == .ready {
+                        // Keep a previous proof and sample only while rechecking the same listener.
+                        if observation.choice != choice { publish(notVerified) }
                         let proof = await proveAuthentication(for: row.observation, owner: owner,
-                                                              endpoint: authEndpoint, key: key)
+                                                              endpoint: launched, key: key)
                         guard !Task.isCancelled, self.child === child else { return }
-                        guard child.running else { clearChild(); return }
+                        if child?.running == false { clearChild(); return }
                         if proof == .verified { result = .ready }
                         if proof == .unverified {
                             publish(notVerified)
@@ -570,18 +651,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
                 publish(result)
-                if let row, result == .ready {
-                    let (valid, sample) = await fetchMetrics(for: row.observation)
+                if let selection, result == .ready {
+                    let details = await fetchDetails(for: selection, key: key)
                     guard !Task.isCancelled, self.child === child else { return }
-                    guard child.running else { clearChild(); return }
-                    if !valid {
+                    if child?.running == false { clearChild(); return }
+                    if let details {
+                        observation.receive(details)
+                    } else {
+                        // Identity changed during the probes; neither readiness nor copy
+                        // may inherit the result for the old listener.
+                        observation.observe(.none, health: nil, starting: true)
+                        endpointRows = titles
                         lastHealth = key == nil ? nil : notVerified
-                        sampledListener = nil
-                        endpointRows = report.externalTitles(excluding: owner)
-                        if let fallbackTarget, let fallback = report.fallbackTitle(at: fallbackTarget) { endpointRows.append(fallback) }
-                        metrics = nil
-                        updateMenu()
-                    } else if metrics != sample { metrics = sample; updateMenu() }
+                    }
+                    updateMenu()
+                    if details != nil || key != nil || attempt == attempts { return }
+                } else if child == nil || result == .ready {
                     return
                 }
                 if attempt < attempts {

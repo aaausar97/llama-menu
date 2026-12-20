@@ -1,5 +1,7 @@
 import Cocoa
 
+private struct ListenerChanged: Error {}
+
 @MainActor
 private final class Menu: AppDelegate {
     var rendered: NSMenu?
@@ -26,6 +28,8 @@ private final class Menu: AppDelegate {
     }
     var injected: Inventory?
     var generation: UInt64 = 1
+    var extraOwnedSocket = false
+    var contested = false
     var observed: Bind = .standard
     var observedOwner: RuntimeID?
     override func inventory(childPID: pid_t?) async -> (RuntimeID?, Inventory) {
@@ -34,9 +38,12 @@ private final class Menu: AppDelegate {
         observedOwner = owner
         let result = await gatedHealth()
         guard let owner else { return (nil, Inventory(fallback: result)) }
-        let listener = Listener(bind: observed, generation: generation)
-        let observation = Observation(runtime: owner, destination: observed, sockets: [listener])
-        return (owner, Inventory(rows: [.init(observation: observation, health: result)]))
+        var sockets = [Listener(bind: observed, generation: generation)]
+        if extraOwnedSocket { sockets.append(Listener(bind: observed, generation: generation + 1)) }
+        let observation = Observation(runtime: owner, destination: observed, sockets: Set(sockets))
+        var current = observation
+        current.contested = contested
+        return (owner, Inventory.reconcile([observation: result], current: [current]))
     }
     var gateProof = false
     var authRequests: [CheckedContinuation<Inventory.AuthenticationProof, Never>] = []
@@ -46,9 +53,27 @@ private final class Menu: AppDelegate {
         return await super.proveAuthentication(for: observation, owner: owner, endpoint: endpoint, key: key)
     }
 
-    override func fetchMetrics(for observation: Observation) async -> (valid: Bool, sample: Metrics?) {
-        let sample = try? await withCheckedThrowingContinuation { metricsRequests.append($0) }
-        return (true, sample)
+    var publication: (listener: Observation, url: URL)?
+    override func effectiveURL(for source: Observation) -> URL? {
+        if let publication, publication.listener == source { return publication.url }
+        return super.effectiveURL(for: source)
+    }
+
+    var detailsKey: BackendKey?
+    var detailsListener: Observation?
+    override func fetchDetails(for selection: ObservationSelection, key: BackendKey?) async -> ObservationSelection.Details? {
+        detailsKey = key
+        detailsListener = selection.observation
+        do {
+            let sample = try await withCheckedThrowingContinuation { metricsRequests.append($0) }
+            return .init(metrics: .success(sample), modelID: "fake-advertised-model")
+        } catch is ListenerChanged {
+            return nil
+        } catch let error as ProbeError {
+            return .init(metrics: .failure(error), modelID: nil)
+        } catch {
+            return .init(metrics: .failure(.offline), modelID: nil)
+        }
     }
     var title: String { rendered?.items.first?.title ?? "" }
     var metricTitles: [String] {
@@ -59,12 +84,51 @@ private final class Menu: AppDelegate {
 
 @main
 struct MenuTests {
+    private static func checkObservationTimeline() {
+        let now = ContinuousClock.now
+        let owner = RuntimeID(pid: 42, seconds: 1, micros: 0)
+        let source = Observation(runtime: owner, destination: .standard,
+                                 sockets: [Listener(bind: .standard, generation: 1)])
+        let choice = ObservationChoice([source], owner: owner, ownedEndpoint: .standard)
+        var state = MenuObservation()
+        state.observe(choice, health: .ready, starting: false)
+
+        let before = Metrics(generationRate: 41, promptRate: 70, generated: 20, promptTokens: 90, decodes: 45)
+        state.receive(.init(metrics: .success(before), modelID: "advertised"), at: now)
+        precondition(state.metrics(at: now + .seconds(11)) == .live(before, reset: false))
+        precondition(state.fresh(at: now + .milliseconds(11_999)))
+        precondition(!state.fresh(at: now + .seconds(12)) && state.metrics(at: now + .seconds(12)) == .stale,
+                     "an expired sample remained live")
+
+        let resetAt = now + .seconds(13)
+        // Only the prompt total drops. Both rates are from the old epoch;
+        // missing decodes must not carry its old counter into the new epoch.
+        let reset = Metrics(generationRate: 91, promptRate: 80, generated: 21, promptTokens: 0, processing: 0)
+        state.receive(.init(metrics: .success(reset), modelID: "advertised"), at: resetAt)
+        precondition(state.metrics(at: resetAt) == .live(Metrics(generated: 21, promptTokens: 0, processing: 0), reset: true),
+                     "prompt counter reset did not suppress both rates while preserving new counts")
+        let next = Metrics(generationRate: 0, promptRate: 0, generated: 22, promptTokens: 1, decodes: 2, deferred: 0)
+        state.receive(.init(metrics: .success(next), modelID: "advertised"), at: resetAt + .seconds(1))
+        precondition(state.metrics(at: resetAt + .seconds(1)) == .live(next, reset: false),
+                     "zero rates or a newly reported counter were lost after reset")
+        state.receive(.init(metrics: .failure(.unsupported), modelID: nil), at: resetAt + .seconds(2))
+        precondition(state.metrics(at: resetAt + .seconds(2)) == .unsupported)
+        state.receive(.init(metrics: .failure(.offline), modelID: nil), at: resetAt + .seconds(3))
+        precondition(state.metrics(at: resetAt + .seconds(3)) == .stale)
+        print("PASS: monotonic sample expiry, prompt reset, zero values, unsupported and stale metrics")
+    }
+
     @MainActor static func main() throws {
+        checkObservationTimeline()
         let events = CommandLine.arguments[1] + "/events"
         let server = CommandLine.arguments[1] + "/fake-server"
         setenv("LLAMA_SERVER_BIN", server, 1)
         setenv("EVENTS", events, 1)
-        let menu = Menu()
+        let suite = "llama-menu-tests.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var copied: [String] = []
+        let menu = Menu(preferences: defaults, clipboard: { copied.append($0) })
         func require(_ condition: @autoclosure () -> Bool, _ message: String) {
             let deadline = Date().addingTimeInterval(2)
             while !condition() {
@@ -113,11 +177,18 @@ struct MenuTests {
         let socket = Listener(bind: .standard, generation: 7)
         let endpoint = Observation(runtime: other, destination: .standard, sockets: [socket])
         let idle = Observation(runtime: RuntimeID(pid: 403, seconds: 10, micros: 2), destination: nil, sockets: [])
-        menu.injected = Inventory(rows: [.init(observation: endpoint, health: .ready), .init(observation: idle, health: nil)])
+        let separateBind = Bind(host: "::1", port: 23456)
+        let separate = Observation(runtime: other, destination: separateBind, sockets: [Listener(bind: separateBind, generation: 8)])
+        menu.injected = Inventory(rows: [.init(observation: endpoint, health: .ready),
+                                         .init(observation: idle, health: nil),
+                                         .init(observation: separate, health: .ready)])
         menu.checkHealth()
         require(menu.title.contains("402") && menu.title.contains("127.0.0.1:11434"), "missing identified endpoint")
         let rows = menu.rendered!.items.filter { $0.title.contains("read-only") }
-        precondition(rows.count == 2 && rows.allSatisfy { !$0.isEnabled && $0.action == nil })
+        precondition(rows.count == 3 && rows.allSatisfy { !$0.isEnabled && $0.action == nil })
+        precondition(menu.metricTitles.contains("Gen: ambiguous listener"))
+        precondition(menu.rendered?.item(withTitle: "Copy API Endpoint (/v1)")?.isEnabled == false &&
+                     menu.rendered?.item(withTitle: "Copy Advertised Model ID")?.isEnabled == false)
         precondition(rows[1].title.contains("403") && rows[1].title.contains("unknown"))
         precondition(!menu.modelLoaded && !menu.isRunning && menu.metricsRequests.isEmpty)
         precondition(menu.rendered?.item(withTitle: "Start Server")?.isEnabled == false)
@@ -148,8 +219,40 @@ struct MenuTests {
         require(menu.title.contains("loading") && !menu.modelLoaded, "503 marked ready")
         print("PASS: GUI unload, duplicate exclusion and stale startup callback")
 
+        menu.extraOwnedSocket = true
+        respond(.ready)
+        require(menu.metricTitles.contains("Gen: ambiguous listener"), "grouped owned sockets were sampled")
+        if !menu.modelLoaded || menu.rendered?.item(withTitle: "Restart Server")?.isEnabled != true {
+            menu.stopServer()
+            require(!menu.isRunning, "cleanup of fake child")
+            print("FAIL: verified ready owned row with grouped sockets disabled restart")
+            exit(1)
+        }
+        let retryDeadline = Date().addingTimeInterval(1.1)
+        RunLoop.current.run(until: retryDeadline)
+        precondition(menu.healthRequests.isEmpty && menu.metricsRequests.isEmpty,
+                     "verified owned readiness did not finish startup polling")
+        precondition(menu.rendered?.item(withTitle: "Stop Server")?.isEnabled == true &&
+                     menu.rendered?.item(withTitle: "Copy API Endpoint (/v1)")?.isEnabled == false &&
+                     menu.rendered?.item(withTitle: "Copy Advertised Model ID")?.isEnabled == false)
+        menu.contested = true
+        menu.checkHealth()
+        respond(.ready)
+        require(!menu.modelLoaded && menu.rendered?.item(withTitle: "Restart Server")?.isEnabled == false,
+                "contested owned row retained readiness")
+        precondition(menu.metricsRequests.isEmpty)
+        menu.contested = false
+        menu.extraOwnedSocket = false
+        print("PASS: verified grouped owned row finishes startup and keeps controls without sampling; contested row fails closed")
+
+        menu.checkHealth()
         respond(.ready)
         require(menu.metricsRequests.count == 1, "no metrics after readiness")
+        menu.metricsRequests.removeFirst().resume(throwing: ProbeError.invalidPayload)
+        require(menu.metricTitles.contains("Gen: unavailable"), "invalid first sample was not unavailable")
+        menu.checkHealth()
+        respond(.ready)
+        require(menu.metricsRequests.count == 1, "unavailable sample prevented polling")
         menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 33, generated: 77))
         require(menu.title.contains("33 tok/s") && menu.metricTitles.contains("Generated: 77 tokens"), "missing live metrics")
         let endpointTitle = menu.rendered!.items.first { $0.title.hasPrefix("This app  ") }!.title
@@ -158,17 +261,30 @@ struct MenuTests {
         respond(.ready)
         require(menu.metricsRequests.count == 1, "missing gated metrics for rebound listener")
         precondition(menu.rendered?.item(withTitle: endpointTitle) != nil && menu.modelLoaded)
-        precondition(!menu.title.contains("tok/s") && menu.metricTitles.contains("Generated: unavailable"),
+        precondition(!menu.title.contains("tok/s") && menu.metricTitles.contains("Generated: checking"),
                      "same-address rebind inherited metrics while new sample was pending")
+        precondition(menu.rendered?.item(withTitle: "Copy API Endpoint (/v1)")?.isEnabled == false &&
+                     menu.rendered?.item(withTitle: "Copy Advertised Model ID")?.isEnabled == false,
+                     "same-address rebind inherited copy values")
         print("PASS: unchanged endpoint text, new socket generation clears rate and counts before metrics return")
         menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 41))
         require(menu.title.contains("41 tok/s"), "new listener missing metrics")
         menu.checkHealth()
         respond(.ready)
         require(menu.metricsRequests.count == 1, "no metrics refresh")
+        menu.metricsRequests.removeFirst().resume(throwing: ListenerChanged())
+        require(!menu.modelLoaded && !menu.title.contains("tok/s") &&
+                menu.rendered?.item(withTitle: "Restart Server")?.isEnabled == false,
+                "listener replaced during details retained owned readiness")
+        precondition(menu.rendered?.item(withTitle: "Copy API Endpoint (/v1)")?.isEnabled == false &&
+                     menu.rendered?.item(withTitle: "Copy Advertised Model ID")?.isEnabled == false)
+        menu.checkHealth()
+        respond(.ready)
+        require(menu.metricsRequests.count == 1, "no metrics refresh after identity change")
         menu.metricsRequests.removeFirst().resume(throwing: ProbeError.unsupported)
-        require(!menu.title.contains("tok/s"), "stale rate after unavailable metrics")
-        precondition(menu.metricTitles.contains("Gen: unavailable") && menu.metricTitles.contains("Generated: unavailable"))
+        require(menu.metricTitles.contains("Gen: not supported") && menu.metricTitles.contains("Generated: not supported"),
+                "unsupported metrics did not update the menu")
+        precondition(!menu.title.contains("tok/s"), "stale rate after unavailable metrics")
         menu.checkHealth()
         respond(.ready)
         require(menu.metricsRequests.count == 1, "no stalled metrics")
@@ -276,8 +392,82 @@ struct MenuTests {
         precondition(!menu.modelLoaded && menu.metricsRequests.isEmpty)
         menu.authRequests.removeFirst().resume(returning: .verified)
         require(menu.modelLoaded && menu.metricsRequests.count == 1, "verified GUI child did not become ready")
-        menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 51))
+        precondition(menu.detailsKey?.value == "fixture_only_Llama_Backend_0123456789",
+                     "verified app-owned details did not retain the launch credential")
+        let proxy = URL(string: "https://user:fixture@proxy.invalid/team%2Fwest/v1/?token=fixture#fixture")!
+        let safeURL = "https://proxy.invalid/team%2Fwest/v1"
+        menu.publication = (menu.detailsListener!, proxy)
+        menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 51, promptRate: 70,
+                                                                    generated: 24, promptTokens: 90))
         require(menu.title.contains("51 tok/s"), "verified GUI metrics missing")
+
+        var copyChecks: [(source: Observation, reply: CheckedContinuation<Bool, Never>)] = []
+        menu.copyListenerIsCurrent = { selection in
+            await withCheckedContinuation { copyChecks.append((selection.observation, $0)) }
+        }
+        let apiTitle = "Copy API Endpoint (/v1)", modelTitle = "Copy Advertised Model ID"
+        func invoke(_ item: NSMenuItem) {
+            // Dispatch the actual target/action without starting NSApplication.
+            guard item.isEnabled, let target = item.target as? NSObject, let action = item.action,
+                  target.responds(to: action) else { fatalError("missing enabled copy action") }
+            _ = target.perform(action, with: item)
+        }
+        func copyCheck(_ item: NSMenuItem) -> CheckedContinuation<Bool, Never> {
+            invoke(item)
+            require(copyChecks.count == 1, "copy did not check listener identity")
+            let check = copyChecks.removeFirst()
+            precondition(check.source == menu.detailsListener, "copy checked a different listener")
+            return check.reply
+        }
+        func expectCopy(_ item: NSMenuItem, _ text: String) {
+            let expected = copied + [text]
+            copyCheck(item).resume(returning: true)
+            require(copied == expected, "copy wrote the wrong endpoint or model ID")
+        }
+        func rejectCopies(_ items: NSMenuItem...) {
+            let before = copied
+            for item in items { invoke(item) }
+            tick()
+            precondition(copied == before && copyChecks.isEmpty, "retained copy item survived a proof or listener change")
+        }
+        func refreshVerified() {
+            menu.checkHealth()
+            respond(.ready)
+            require(menu.authRequests.count == 1, "missing authenticated refresh proof")
+            menu.authRequests.removeFirst().resume(returning: .verified)
+            require(menu.metricsRequests.count == 1, "verified refresh did not request details")
+            precondition(menu.detailsKey?.value == "fixture_only_Llama_Backend_0123456789")
+        }
+        expectCopy(menu.rendered!.item(withTitle: apiTitle)!, safeURL)
+        expectCopy(menu.rendered!.item(withTitle: modelTitle)!, "fake-advertised-model")
+        let beforeCopy = copied
+        copyCheck(menu.rendered!.item(withTitle: apiTitle)!).resume(returning: false)
+        tick()
+        precondition(copied == beforeCopy, "copy ignored the current-listener check")
+
+        refreshVerified()
+        menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 900, promptRate: 800,
+                                                                    generated: 0, promptTokens: 3, processing: 0))
+        require(Set(["Gen: checking after reset", "Prompt: checking after reset", "Generated: 0 tokens",
+                     "Prompt total: 3 tokens", "Processing: 0"]).isSubset(of: menu.metricTitles) &&
+                !menu.title.contains("tok/s"), "reset did not render new counts while suppressing both rates")
+        refreshVerified()
+        menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 0, promptRate: 0, deferred: 0))
+        require(Set(["Gen: 0 tok/s", "Prompt: 0 tok/s", "Queued: 0"]).isSubset(of: menu.metricTitles),
+                "valid zero measurements were not rendered")
+        refreshVerified()
+        menu.metricsRequests.removeFirst().resume(throwing: ProbeError.unsupported)
+        require(menu.metricTitles.contains("Gen: not supported"), "unsupported result did not replace the sample")
+        refreshVerified()
+        menu.metricsRequests.removeFirst().resume(throwing: ProbeError.offline)
+        require(menu.metricTitles.contains("Gen: stale") && !menu.title.contains("tok/s"),
+                "a failed refresh left a live metric")
+        refreshVerified()
+        menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 51))
+        require(menu.title.contains("51 tok/s"), "live metrics did not return after stale data")
+        let priorAPI = menu.rendered!.item(withTitle: apiTitle)!
+        let priorModel = menu.rendered!.item(withTitle: modelTitle)!
+        let inFlight = copyCheck(priorAPI)
 
         menu.checkHealth()
         respond(.ready)
@@ -287,6 +477,11 @@ struct MenuTests {
         menu.authRequests.removeFirst().resume(returning: .unverified)
         require(!menu.modelLoaded && menu.title.contains("backend authentication not verified")
                 && menu.metricTitles.contains("Gen: unavailable"), "failed proof did not clear the verified state")
+        precondition(menu.metricsRequests.isEmpty &&
+                     menu.rendered?.item(withTitle: "Copy API Endpoint (/v1)")?.isEnabled == false &&
+                     menu.rendered?.item(withTitle: "Copy Advertised Model ID")?.isEnabled == false)
+        inFlight.resume(returning: true)
+        rejectCopies(priorAPI, priorModel)
 
         menu.checkHealth()
         respond(.ready)
@@ -295,6 +490,21 @@ struct MenuTests {
         require(menu.modelLoaded && menu.metricsRequests.count == 1, "successful retry did not restore readiness")
         menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 52))
         require(menu.title.contains("52 tok/s"), "successful retry did not restore metrics")
+        let oldAPI = menu.rendered!.item(withTitle: apiTitle)!
+        let oldModel = menu.rendered!.item(withTitle: modelTitle)!
+        let oldListener = menu.detailsListener
+        menu.generation += 1
+        refreshVerified()
+        precondition(menu.detailsListener != oldListener)
+        // Identical displayed URL and model ID on a different socket must not
+        // make an item rendered for the old socket current again.
+        menu.publication = (menu.detailsListener!, proxy)
+        menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 53))
+        require(menu.title.contains("53 tok/s"), "replacement listener did not supply fresh details")
+        rejectCopies(oldAPI, oldModel)
+        expectCopy(menu.rendered!.item(withTitle: apiTitle)!, safeURL)
+        expectCopy(menu.rendered!.item(withTitle: modelTitle)!, "fake-advertised-model")
+        print("PASS: keyed observation copies sanitized URL and model ID, rejecting stale actions and listeners")
 
         menu.generation += 1
         menu.checkHealth()
@@ -303,6 +513,8 @@ struct MenuTests {
         precondition(!menu.modelLoaded && menu.title.contains("backend authentication not verified")
                      && menu.metricsRequests.isEmpty && menu.metricTitles.contains("Gen: unavailable")
                      && !menu.rendered!.items.contains { $0.title.hasSuffix(" — ready") })
+        precondition(menu.rendered?.item(withTitle: "Copy API Endpoint (/v1)")?.isEnabled == false &&
+                     menu.rendered?.item(withTitle: "Copy Advertised Model ID")?.isEnabled == false)
         let oldProof = menu.authRequests.removeFirst()
         menu.stopServer()
         require(!menu.isRunning && history() == beforeAuth + "start\nstop\n", "authenticated GUI fake child was not stopped")
@@ -311,9 +523,17 @@ struct MenuTests {
         precondition(!menu.modelLoaded && menu.metricsRequests.isEmpty)
         print("PASS: GUI preserves readiness during same-socket rechecks, clears it on failure or rebind, and ignores cancelled proof")
 
+        menu.injected = Inventory(rows: [.init(observation: endpoint, health: .ready)])
+        menu.checkHealth()
+        require(menu.metricsRequests.count == 1, "read-only listener was not sampled after the authenticated child stopped")
+        precondition(menu.detailsListener == endpoint && menu.detailsKey == nil && menu.authRequests.isEmpty,
+                     "read-only listener inherited the authenticated child's credential")
+        menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 1))
+        require(menu.metricTitles.contains("Gen: 1 tok/s"), "anonymous read-only observation did not render")
+
         setenv("LLAMA_SERVER_HOST", "::1", 1)
         setenv("LLAMA_SERVER_PORT", "23456", 1)
-        let configured = Menu()
+        let configured = Menu(preferences: defaults, clipboard: { _ in fatalError("unexpected copy") })
         require(configured.serverURL == "http://[::1]:23456", "idle web chat ignored configured IPv6 address")
         let seed = try configured.editorArguments()
         let seeded = try LaunchCore.plan(.gui(configured.settings), model: "", custom: seed, environment: configured.launchEnvironment)
@@ -323,7 +543,7 @@ struct MenuTests {
         configured.checkHealth()
         require(configured.title.contains("[::1]:23456"), "fallback status ignored configured IPv6 address")
         require(configured.rendered?.item(withTitle: "Start Server")?.isEnabled == false, "occupied configured endpoint allowed start")
-        configured.injected = Inventory(rows: [.init(observation: endpoint, health: .ready)], fallback: .failed(.refused))
+        configured.injected = Inventory(rows: [.init(observation: endpoint, health: .loading)], fallback: .failed(.refused))
         configured.checkHealth()
         require(configured.rendered?.item(withTitle: "Start Server")?.isEnabled == true, "different external endpoint blocked start")
         require(configured.title.contains("127.0.0.1:11434"), "external inventory lost its actual endpoint")

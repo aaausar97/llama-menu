@@ -285,16 +285,72 @@ struct Inventory: Sendable {
         return verified ? .verified : .unverified
     }
 
-    static func metrics(for observation: Observation, authentication: (owner: RuntimeID, endpoint: Bind, key: BackendKey)? = nil)
-        async -> (valid: Bool, sample: Metrics?) {
-        func stillUnique() -> Bool {
-            if let authentication {
-                return matchesOwnedSocket(observation, owner: authentication.owner, endpoint: authentication.endpoint)
-            }
-            return !Task.isCancelled && unique(Snapshot.capture(owner: observation.runtime).observations).contains(observation)
+    var observations: [Observation] { rows.map(\.observation) }
+}
+
+// The menu observes one explicitly launched address, or one unambiguous
+// external listener. Display order and health never choose between listeners.
+enum ObservationChoice: Equatable, Sendable {
+    case none, ambiguous, selected(ObservationSelection)
+
+    init(_ rows: [Observation], owner: RuntimeID?, ownedEndpoint: Bind?) {
+        let candidates = rows.filter {
+            if let ownedEndpoint { return $0.runtime == owner && $0.destination == ownedEndpoint }
+            return $0.destination != nil
         }
-        guard let url = observation.destination?.url, stillUnique() else { return (false, nil) }
-        let sample = try? await ProbeClient(baseURL: url, bearer: authentication?.key.value).metrics()
-        return stillUnique() ? (true, sample) : (false, nil)
+        guard let row = candidates.first else { self = .none; return }
+        guard candidates.count == 1, row.sockets.count == 1, !row.contested,
+              !rows.contains(where: { other in
+                  other != row && other.sockets.contains { socket in row.sockets.contains(where: socket.overlaps) }
+              }) else { self = .ambiguous; return }
+        guard row.destination?.url != nil else { self = .none; return }
+        self = .selected(ObservationSelection(observation: row, ownedEndpoint: ownedEndpoint))
+    }
+
+    var selection: ObservationSelection? {
+        if case .selected(let selection) = self { return selection }
+        return nil
+    }
+}
+
+struct ObservationSelection: Equatable, Sendable {
+    let observation: Observation
+    let ownedEndpoint: Bind?
+
+    struct Details: Sendable {
+        let metrics: Result<Metrics, ProbeError>
+        let modelID: String?
+    }
+
+    private func matchesInventory() -> Bool {
+        guard !Task.isCancelled else { return false }
+        let owner = ownedEndpoint.map { _ in observation.runtime }
+        let rows = Inventory.Snapshot.capture(owner: owner).observations
+        return ObservationChoice(rows, owner: owner, ownedEndpoint: ownedEndpoint) == .selected(self)
+    }
+
+    // Reuse exactly the same selection check for probe batches and copy
+    // actions; a menu item can outlive the socket it was rendered for.
+    func isCurrent() async -> Bool { matchesInventory() }
+
+    // The caller supplies the key only after proof for this exact launch socket.
+    func details(key: BackendKey?) async -> Details? {
+        guard key == nil || observation.isBound(to: ownedEndpoint),
+              let url = observation.destination?.url, matchesInventory() else { return nil }
+        let probe = ProbeClient(baseURL: url, bearer: key?.value)
+        async let metrics = Self.readMetrics(probe)
+        async let models = try? probe.models()
+        let (sample, ids) = await (metrics, models)
+        guard matchesInventory() else { return nil }
+        let id = ids.flatMap { $0.count == 1 ? $0.first : nil }
+        return Details(metrics: sample, modelID: id.flatMap {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0
+        })
+    }
+
+    private static func readMetrics(_ probe: ProbeClient) async -> Result<Metrics, ProbeError> {
+        do { return .success(try await probe.metrics()) }
+        catch let error as ProbeError { return .failure(error) }
+        catch { return .failure(.offline) }
     }
 }

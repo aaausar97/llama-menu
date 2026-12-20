@@ -77,15 +77,17 @@ struct InventoryTests {
             var prior = Inventory.Snapshot()
             prior.add(owner, Listener.all(owner.pid))
             let observation = Inventory.unique(prior.observations).first!
-            let result = await Inventory.metrics(for: observation)
-            precondition(!result.valid && result.sample == nil)
+            let selection = ObservationSelection(observation: observation, ownedEndpoint: observation.destination)
+            let result = await selection.details(key: nil)
+            precondition(result == nil)
             print("PASS: hidden co-owner invalidates previously unique metrics target")
             return
         }
         let inventory = await Inventory.poll(owner: owner, ownerOnly: true)
         guard let row = inventory.preferred(owner), row.health == .ready else { fatalError("missing live listener") }
-        let result = await Inventory.metrics(for: row.observation)
-        precondition(result.valid && result.sample == nil)
+        let result = await ObservationSelection(observation: row.observation,
+                                                ownedEndpoint: row.observation.destination).details(key: nil)
+        precondition(result?.metrics == .failure(.unsupported) && result?.modelID == nil)
         print("PASS: real nonstandard owned listener ready with unavailable metrics")
     }
 }

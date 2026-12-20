@@ -91,6 +91,26 @@ struct ProbeTests {
             Wire.reply = ("metrics", 200, body)
             do { _ = try await probe.metrics(); fatalError() } catch ProbeError.invalidPayload {}
         }
+        Wire.reply = ("metrics", 200, """
+            llamacpp:requests_processing 0
+            llamacpp:requests_deferred 2
+            llamacpp:tokens_predicted_total 1.5
+            llamacpp:prompt_tokens_total 17
+            llamacpp:predicted_tokens_seconds -4
+            llamacpp:prompt_tokens_seconds 3
+            """)
+        do {
+            let partial = try await probe.metrics()
+            guard partial.generated == nil, partial.promptTokens == 17,
+                  partial.generationRate == nil, partial.promptRate == 3,
+                  partial.processing == 0, partial.deferred == 2 else {
+                print("FAIL: malformed fields hid or corrupted independent metrics")
+                exit(1)
+            }
+        } catch {
+            print("FAIL: partial metrics rejected: \(error)")
+            exit(1)
+        }
         print("PASS: health vs occupancy, errors, request paths, bearer, models, props, slots and metrics")
 
         let key = try BackendKey { Data("fixture_only_Llama_Backend_0123456789".utf8) }

@@ -29,7 +29,7 @@ fi
 bash build.sh "$tmp/build"
 echo 'PASS: macOS 14 Cocoa app and launch helper compiled'
 xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -D MENU_TEST -o "$tmp/menu-tests" \
-    LaunchCore.swift OwnedChild.swift ProbeClient.swift ServerInventory.swift llama-menu.swift tests/MenuTests.swift -framework Cocoa
+    LaunchCore.swift OwnedChild.swift ProbeClient.swift ServerInventory.swift MenuObservation.swift llama-menu.swift tests/MenuTests.swift -framework Cocoa
 if [[ "$offline" == --offline ]]; then
     LLAMA_SERVER_BIN=/bin/bash LLAMA_MODELS_DIR="$tmp" "$tmp/menu-tests" "$tmp"
     /bin/cp llama "$tmp/build/llama"
@@ -45,7 +45,7 @@ if [[ "$offline" == --offline ]]; then
     for script in tests/discovery.sh tests/shell-launch.sh tests/auth-launch.sh; do
         /bin/bash "$script" --build-only
     done
-    echo 'PASS: discovery, shell and auth integration helpers compiled (socket fixtures not run)'
+    echo 'PASS: discovery, menu observability, shell and auth integration helpers compiled (socket fixtures not run)'
 else
     LLAMA_SERVER_BIN=/bin/bash LLAMA_MODELS_DIR="$tmp" sandbox-exec -p "$profile" "$tmp/menu-tests" "$tmp"
     /bin/bash tests/tailnet.sh --gateway

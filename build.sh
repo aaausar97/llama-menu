@@ -22,4 +22,4 @@ xcrun swiftc -target "$target" -o "$out/llama-launch" "${shared[@]}" \
 ditto "$root/llama-menu.app" "$out/llama-menu.app"
 mkdir -p "$out/llama-menu.app/Contents/MacOS"
 xcrun swiftc -target "$target" -o "$out/llama-menu.app/Contents/MacOS/llama-menu" \
-    "${shared[@]}" "$root/llama-menu.swift" -framework Cocoa
+    "${shared[@]}" "$root/MenuObservation.swift" "$root/llama-menu.swift" -framework Cocoa

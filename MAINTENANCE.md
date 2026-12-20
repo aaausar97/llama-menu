@@ -2,6 +2,11 @@
 
 Keep the newest five dated entries here. See [README.md](README.md) for setup and checks.
 
+## 2026-12-20 — t_479030b4 + t_2c33aac5 (observability integration)
+
+- The menu shows live metrics from one verified listener and copies its sanitized API URL or single advertised model ID. Ambiguity, stale data or listener replacement cannot supply an old copy value. For its authenticated child, the menu proves `/props` before sampling metrics and models with the launch key.
+- The foreground gateway exposes no authenticated endpoint association to the menu; product copy stays on observed loopback. The headless GUI fixture binds an injected effective URL to one socket identity and covers keyed observations, lost proof, and stale copy actions. The read-only CLI fixture still uses `models serve`. The offline runner compiles both menu fixtures and does not run the socket cases.
+
 ## 2026-12-20 — t_281d4873
 
 - Direct HTTPS fails closed unless Tailscale reports `TUN: true` and one IPv4 and one IPv6 node address, each uniquely present on the same active point-to-point `utun` interface with a matching nonzero index and no extra Tailscale node-range addresses. It binds only the selected IP and interface and rechecks the topology before binding and before renewing each short forwarding lease. See the [README direct HTTPS rules](README.md#optional-foreground-tailnet-gateway-cli-owned-backend-only).
@@ -32,10 +37,3 @@ Keep the newest five dated entries here. See [README.md](README.md) for setup an
 - The GUI, `llama` and `models serve` share the validated loopback launch endpoint. A conflicting new target no longer stops the current child. See README for the environment and Custom Flags rules.
 - RED: core tests found missing Custom Flags endpoint pairs; wrapper tests showed default instead of configured IPv6 argv; the raw TCP collision allowed startup; the menu stopped its child before checking the new address. GREEN: `bash tests/check.sh` passed in a loopback-only sandbox on a disposable copy, including both builds, menu/editor endpoints, raw TCP collision rejection and preservation of the owned child.
 - Rework GREEN: focused sandboxed core and menu checks passed; both preset spellings are rejected, ordinary custom argv is preserved, and the running fake child is not stopped.
-
-## 2026-12-19 — t_f1f1e5a1
-
-- Menu and CLI reports now show local llama-server PIDs and actual listening addresses. External servers are read-only. A shared, missing or replaced listener cannot supply the owned child's readiness or metrics. Launch defaults and stop authority are unchanged.
-- RED: sandboxed `tests/discovery.sh` failed with `AssertionError: Not running` for an independent non-default listener. GREEN: the same fixture reported `External (read-only)` with its PID and endpoint. Sandboxed `tests/check.sh` passed, including IPv4/IPv6, multiple and shared listeners, restart, unavailable metrics, menu rows and CLI ownership.
-- Follow-up: a listener shared with an unrelated executable incorrectly showed `ready`, and `models current` appended external rows to the owned filename. Sandboxed `tests/discovery.sh` and `tests/check.sh` passed after the fixes, including no health or metrics requests to the shared socket and clearing menu samples on a same-address rebind.
-- Darwin libproc reports IPv4-mapped listeners as `AF_INET6` with only the IPv4 flag and without the `::ffff:` prefix. Render these as IPv4 at discovery so probes, default occupancy and collisions use the same address. Sandboxed `tests/discovery.sh` and `tests/check.sh` both passed (exit 0), including the mapped and mixed-family socket regressions.

@@ -9,6 +9,11 @@ if CommandLine.arguments.dropFirst().first == "-m" {
     address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
     address.sin_family = sa_family_t(AF_INET)
     address.sin_addr.s_addr = inet_addr("127.0.0.1")
+    if env["MENU_FIXTURE"] != nil {
+        let arguments = CommandLine.arguments
+        precondition(arguments[arguments.firstIndex(of: "--host")! + 1] == "127.0.0.1")
+        address.sin_port = UInt16(arguments[arguments.firstIndex(of: "--port")! + 1])!.bigEndian
+    }
     let size = socklen_t(address.sin_len)
     withUnsafeMutablePointer(to: &address) {
         $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
@@ -41,8 +46,39 @@ for fd in descriptors {
                 precondition(log >= 0)
                 close(log)
             }
-            let response = env["RAW"] != nil ? "not HTTP" :
-                request.hasPrefix("GET /health ") ? "200 OK\r\n\r\n{\"status\":\"ok\"}" : "404 Not Found\r\n\r\n"
+            func fixtureReply(_ key: String) -> String {
+                let body = try! String(contentsOfFile: env[key]!, encoding: .utf8)
+                if body == "@404" { return "404 Not Found\r\n\r\n" }
+                if body == "@503" { return "503 Service Unavailable\r\n\r\n" }
+                return "200 OK\r\n\r\n" + body
+            }
+            let route = request.split(separator: " ").dropFirst().first
+            let violation = env["AUTH_VIOLATION"]
+            let authorization = request.components(separatedBy: "\r\n").first {
+                $0.lowercased().hasPrefix("authorization:")
+            }?.dropFirst("authorization:".count).trimmingCharacters(in: .whitespaces)
+            let keyed = env["LLAMA_API_KEY"].map { authorization == "Bearer \($0)" } ?? false
+            let proofBlocked = env["BLOCK_PROOF"].map { FileManager.default.fileExists(atPath: $0) } ?? false
+            let ready = env["READY_GATE"].map { FileManager.default.fileExists(atPath: $0) } ?? true
+            let badDetails = (route == "/metrics" || route == "/v1/models") && (!keyed || proofBlocked || !ready)
+            let reply: String
+            switch route {
+            case _ where violation != nil && (badDetails || (route == "/health" && authorization != nil)):
+                precondition(FileManager.default.createFile(atPath: violation!, contents: nil))
+                reply = "403 Forbidden\r\n\r\n"
+            case "/props" where violation != nil:
+                reply = keyed && !proofBlocked && ready
+                    ? "200 OK\r\n\r\n{\"total_slots\":1,\"model_path\":\"fixture.gguf\"}"
+                    : "401 Unauthorized\r\n\r\n"
+            case "/health":
+                reply = ready ? "200 OK\r\n\r\n{\"status\":\"ok\"}" : "503 Service Unavailable\r\n\r\n"
+            case "/metrics" where env["MENU_FIXTURE"] != nil:
+                reply = fixtureReply("METRICS_FILE")
+            case "/v1/models" where env["MENU_FIXTURE"] != nil:
+                reply = fixtureReply("MODELS_FILE")
+            default: reply = "404 Not Found\r\n\r\n"
+            }
+            let response = env["RAW"] != nil ? "not HTTP" : reply
             let data = Data("HTTP/1.0 \(response)".utf8)
             data.withUnsafeBytes { _ = write(client, $0.baseAddress, $0.count) }
         }

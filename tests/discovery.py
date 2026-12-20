@@ -47,6 +47,50 @@ def report(command='status'):
     return subprocess.check_output([helper, command], text=True, timeout=6).strip()
 
 
+def menu_observability():
+    results = []
+    (root / 'fixture.gguf').touch()
+    shutil.copy2('models', root / 'models')
+    metrics, models = root / 'metrics', root / 'models.json'
+    initial = ('llamacpp:predicted_tokens_seconds 19\nllamacpp:prompt_tokens_seconds 64\n'
+               'llamacpp:tokens_predicted_total 23\nllamacpp:prompt_tokens_total 101\n'
+               'llamacpp:requests_processing 0\nllamacpp:requests_deferred 2\n')
+    for kind in ('gui', 'cli'):
+        metrics.write_text(initial)
+        models.write_text('{"data":[{"id":" advertised/opaque:β "}]}\n')
+        home = root / kind
+        home.mkdir(mode=0o700)
+        with bound() as spare:
+            port = spare.getsockname()[1]
+        fixture = dict(os.environ, HOME=str(home), LLAMA_MODELS_DIR=str(root),
+                       LLAMA_SERVER_BIN=str(root / 'llama-server'), LLAMA_SERVER_HOST='127.0.0.1',
+                       LLAMA_SERVER_PORT=str(port), MENU_FIXTURE='1',
+                       METRICS_FILE=str(metrics), MODELS_FILE=str(models), FIXTURE_PIDS='',
+                       CLOSE_AFTER=str(root / f'{kind}-close'), PATH='/usr/bin:/bin',
+                       PROBE_URL=f'http://127.0.0.1:{port}')
+        for name in ('READY_GATE', 'BLOCK_PROOF', 'AUTH_VIOLATION'):
+            fixture.pop(name, None)
+        if kind == 'gui':
+            fixture.update(READY_GATE=str(root / 'ready'), BLOCK_PROOF=str(root / 'block-proof'),
+                           AUTH_VIOLATION=str(root / 'auth-violation'))
+        try:
+            if kind == 'cli':
+                launch = subprocess.check_output(['/bin/bash', root / 'models', 'serve', 'fixture.gguf'],
+                                                 env=fixture, text=True, timeout=10)
+                assert f'Server ready on http://127.0.0.1:{port}' in launch, launch
+                status = subprocess.check_output([helper, 'status'], env=fixture, text=True, timeout=6)
+                fixture['FIXTURE_PIDS'] = re.search(r'CLI server \(ready\).*?PID: (\d+)', status, re.S)[1]
+            results.append(subprocess.run([root / 'menu-observability', kind], env=fixture, timeout=25).returncode)
+        finally:
+            if kind == 'cli':
+                subprocess.run([helper, 'stop'], env=fixture, check=True, timeout=6)
+    return not any(results)
+
+
+if sys.argv[2:] == ['--menu-only']:
+    sys.exit(not menu_observability())
+
+
 mapped_loopback = '::ffff:127.0.0.1'
 
 
@@ -203,4 +247,4 @@ with bound() as responder:
         assert 'external/unverified' in report()
         print('PASS: exact alternate child, actual startup URL, ownership independent of readiness and fallback')
 
-sys.exit(not mapped_result.wasSuccessful())
+sys.exit(not (menu_observability() and mapped_result.wasSuccessful()))

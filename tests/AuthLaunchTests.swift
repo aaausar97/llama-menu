@@ -50,15 +50,17 @@ struct AuthLaunchTests {
         }
         let key = try BackendKey { Data(fixtureKey.utf8) }
         let observation = row.observation
-        let matched = await Inventory.metrics(for: observation, authentication: (owner, endpoint, key))
-        precondition(matched.valid && matched.sample?.generated == 42, "owned metrics did not authenticate")
+        let matched = await ObservationSelection(observation: observation, ownedEndpoint: endpoint).details(key: key)
+        guard case .success(let sample)? = matched?.metrics else { fatalError("owned metrics did not authenticate") }
+        precondition(sample.generated == 42 && matched?.modelID == "fixture", "owned details did not authenticate")
         let otherEndpoint = Bind(host: "127.0.0.2", port: endpoint.port)
-        let wrongSocket = await Inventory.metrics(for: observation, authentication: (owner, otherEndpoint, key))
+        let wrongSocket = await ObservationSelection(observation: observation, ownedEndpoint: otherEndpoint).details(key: key)
         let wrongOwner = RuntimeID(pid: owner.pid, seconds: owner.seconds + 1, micros: owner.micros)
-        let replaced = await Inventory.metrics(for: observation, authentication: (wrongOwner, endpoint, key))
-        precondition(!wrongSocket.valid && !replaced.valid, "credential used for a mismatched listener")
-        let authorized = try await ProbeClient(baseURL: url, bearer: key.value).models()
-        precondition(authorized == ["fixture"])
-        print("PASS: missing/wrong key is rejected for props and metrics; correct Bearer authorizes owned metrics")
+        let replaced = Observation(runtime: wrongOwner, destination: endpoint, sockets: observation.sockets)
+        let wrongRuntime = await ObservationSelection(observation: replaced, ownedEndpoint: endpoint).details(key: key)
+        let external = await ObservationSelection(observation: observation, ownedEndpoint: nil).details(key: key)
+        precondition(wrongSocket == nil && wrongRuntime == nil && external == nil,
+                     "credential used for a mismatched or unowned listener")
+        print("PASS: missing/wrong key is rejected for props and metrics; correct Bearer authorizes owned metrics and model ID")
     }
 }

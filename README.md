@@ -190,7 +190,7 @@ When you switch models in the menu bar, the next agent request uses the new mode
 
 ## Live Performance Metrics
 
-llama-menu displays real-time performance data with near-zero overhead:
+llama-menu displays the latest performance data from the selected listener:
 
 **Status line** (always visible):
 - `● ModelName ~33 tok/s` — actively generating tokens
@@ -202,10 +202,13 @@ llama-menu displays real-time performance data with near-zero overhead:
 **Metrics submenu** (Advanced → 📊 Metrics):
 - `Gen: 33 tok/s` — generation throughput
 - `Prompt: 120 tok/s` — prompt processing throughput
-- `Generated: 847 tokens` — total tokens generated this session
-- `Decodes: 971` — total decode iterations
+- `Prompt total` and `Generated` — prompt and generated token totals since the server's last reset
+- `Processing` and `Queued` — active processing and deferred requests, when reported
+- `Decodes` — total decode iterations, when reported
 
-The menu checks health every 5 seconds and reads `/metrics` only for its own ready server. Checks don't overlap. Missing measurements and failed metrics requests show **unavailable**, not zero or an earlier sample.
+The menu checks readiness every 5 seconds (more often during app startup). Rows show **This app** or **External (read-only)**, with PID, observed address and readiness. Metrics and copy actions use the app's launched listener, or the single identified external listener when the app isn't running a server. With multiple external listeners, you can still see their rows, but the menu does not guess which one to sample.
+
+Checks don't overlap. Metrics distinguish **checking**, **not supported**, **not reported**, **unavailable**, and **stale**. A reported zero is shown as zero. Stale numbers are hidden, including the rate in the menu status line. After a counter reset, new totals appear immediately and rates resume with the next valid sample.
 
 ## Menu Bar App Usage
 
@@ -238,7 +241,8 @@ The menu checks health every 5 seconds and reads `/metrics` only for its own rea
 ### Metrics (hover to expand)
 - Live generation throughput (tok/s)
 - Live prompt processing throughput (tok/s)
-- Total tokens generated
+- Prompt and generated token totals
+- Processing and queued requests
 - Total decode calls
 
 ### Server Control
@@ -249,6 +253,8 @@ The menu checks health every 5 seconds and reads `/metrics` only for its own rea
 
 ### Other
 - **Open Web Chat** — opens the running app-owned server, or the configured loopback endpoint if stopped
+- **Copy API Endpoint (/v1)** — copies the selected listener's verified loopback API URL, without credentials, query, or fragment. It does not copy a tailnet gateway URL.
+- **Copy Advertised Model ID** — copies the single nonblank ID returned by `/v1/models` exactly as advertised. It doesn't use the model filename or a configured default. A missing, failed, stale, or multi-model response disables the action.
 - **Refresh** — re-scans `~/.models/` for new files
 
 ## Server Flags Explained
@@ -360,7 +366,7 @@ llama tailnet status     # Detect Tailscale; does not start exposure
 - `llama` and `models serve` share one CLI owner per user and home directory. Either launch command can replace that owner's server. `llama stop` and `llama restart` require a live CLI owner, even if `LLAMA_SERVER_BIN` has since changed. A small `llama-launch` supervisor runs only for the lifetime of the CLI child; it isn't an installed service.
 - `llama status` and `models list` show other local servers as **read-only**, alongside the CLI-owned PID, mode and RAM when available. `models current` prints just the model filename while the CLI owns a server; otherwise it reports endpoint status. Only the CLI supervisor supplies a local model filename or running marker.
 - The menu and CLI look for observable processes belonging to your user whose executable is named exactly `llama-server`. They show PIDs and actual TCP listeners, including non-default ports. Each controller also recognizes its own child under another executable name. A server controlled by the other interface is never adopted.
-- Health checks use numeric loopback only. Wildcard binds use `127.0.0.1` or `::1` in the same address family. Other binds, processes without visible listeners, and shared or changing endpoints can show **unknown**. A listener alone doesn't mean the server is ready. Readiness and menu metrics for an owned child require that child's own stable listener.
+- Health checks use numeric loopback only. Wildcard binds use `127.0.0.1` or `::1` in the same address family. Other binds, processes without visible listeners, and shared or changing endpoints can show **unknown**. A listener alone doesn't mean the server is ready. Metrics and copy actions require a ready, unambiguous listener, and copy actions recheck listener identity before writing.
 - If no identified listener accounts for the configured loopback endpoint, an HTTP response there is **external/unverified**. Launch preflight checks the endpoint in the actual launch arguments, including Custom Flags: an occupied TCP port (even without HTTP) or an inconclusive check prevents starting. Health checks don't follow redirects or send credentials.
 - Replacements validate the launch plan first. If the endpoint changes, the new target is checked before stopping the owned child; a conflict leaves it running. The controller waits for the child to exit and checks the target again before launch. A busy controller, lost ownership or a three-second stop timeout blocks replacement; there's no forced kill. An interrupted stop can still finish, but won't start a replacement.
 - Once the supervisor confirms the child exited, use `llama start` or `models serve` again, even after a late stop.
@@ -392,7 +398,7 @@ If you configure a separate private gateway, terminate HTTPS and enforce client 
 
 The launcher reads the Keychain item using macOS Security. The CLI supervisor reads it independently before approving replacement. The managed key is injected into `LLAMA_API_KEY` only when spawning the server. It is not in argv, preferences or owner files; both child output streams are discarded in authenticated mode, and generated launches do not enable file logging. Same-user process inspection or debugging may still reveal a child environment or memory.
 
-Public `/health` is not proof of authentication. In authenticated mode, the menu and CLI report readiness only if `GET /props` returns 401 or 403 both without credentials and with a deliberately invalid Bearer token, then returns valid properties with the configured key. They send that key only to a uniquely owned listener at the exact launch address, and check that the listener hasn't changed. Discovery, health and launch preflight never send keys. The menu only samples authenticated metrics after proof. This checks `/props`, not every route, and listener identity is observed rather than cryptographically authenticated.
+Public `/health` is not proof of authentication. In authenticated mode, the menu and CLI report readiness only if `GET /props` returns 401 or 403 both without credentials and with a deliberately invalid Bearer token, then returns valid properties with the configured key. They send that key only to a uniquely owned listener at the exact launch address, and check that the listener hasn't changed. Discovery, health and launch preflight never send keys. The menu uses the launch key for both `/metrics` and `/v1/models` on its authenticated child, only after proof and without an unauthenticated retry. It never borrows keys for external servers. Failed proof clears readiness and disables copying for the owned child. This checks `/props`, not every route, and listener identity is observed rather than cryptographically authenticated.
 
 An authenticated launch that fails verification shows **backend authentication not verified**. The CLI refuses success and asks its supervisor to stop and reap the new child on a failed proof. If public health is still loading when the wait expires, the CLI exits nonzero without declaring readiness; the child may still be running. The app leaves its child under **Stop Server** control. `llama status` and `models list` verify again for a ready candidate, so a missing or rotated Keychain key can withhold the ready label until the backend is restarted. `models current` is only a filename lookup.
 
@@ -401,6 +407,8 @@ An authenticated launch that fails verification shows **backend authentication n
 `llama tailnet status` checks the standard [macOS Tailscale CLI paths](https://tailscale.com/docs/reference/tailscale-cli): the `/Applications/Tailscale.app` executable first (Standalone or App Store), then `/opt/homebrew/bin/tailscale` and `/usr/local/bin/tailscale`. There is no PATH lookup, shell evaluation, or fallback to another executable when the selected client fails. The command distinguishes a missing CLI, unavailable status, unsupported JSON/state, a disconnected client, and a running node with validated self IPs. MagicDNS and HTTPS certificate eligibility are reported only when the status provides evidence for them. Detection is not proof of a listener, an issued certificate, firewall policy or remote reachability.
 
 The gateway requires an existing Homebrew Caddy at `/opt/homebrew/bin/caddy` or `/usr/local/bin/caddy`, a ready **CLI-owned** authenticated backend (`llama start` or `models serve` with `LLAMA_SERVER_ALLOW_REMOTE=1`), and an independent client password. The gateway won't adopt a GUI-owned or external listener. It rechecks the backend's `/props` key proof and only passes bytes to connections accepted by the original child, not by a process that reuses its port. Stop the gateway before stopping, restarting or rotating the backend. Use a supported Tailscale/Caddy build; an unrecognized result is a refusal, not a fallback.
+
+Gateway information stays in the foreground CLI: direct mode prints its bound HTTPS address after enabling forwarding; Serve prints the operator command and reports when the exact foreground mapping enables forwarding. Neither mode publishes an authenticated association to the menu. The menu treats a CLI child as read-only and does not infer a gateway URL from Tailscale status or a saved port.
 
 Create a private file containing a Caddy bcrypt hash (cost 10–16), from an interactive terminal. Use a different strong password from the Keychain backend key. The gateway account is `llama`; clients must support HTTP Basic over verified HTTPS, including on `/health`, UI routes, `OPTIONS`, and API requests.
 
@@ -453,13 +461,15 @@ bash tests/check.sh --offline    # both builds and offline fixtures, always via 
 
 `bash setup.sh` builds both Swift executables for macOS 14+ and installs the newly built app to `/Applications/llama-menu.app` and `llama`, `models`, and their sibling `llama-launch` to `/usr/local/bin`. The installed CLI does not need Swift build tools. The source bundle contains only assets; the stale standalone executable is no longer distributed. Setup, the rebuilt app and both wrappers leave any existing legacy launch agent untouched; the sample plist is not an authenticated launch path.
 
-Set `TMPDIR` to an existing scratch parent before running checks. The normal suite includes socket fixtures that use ephemeral loopback ports. For socket-free checks, `bash tests/check.sh --offline` (equivalently `bash tests/tailnet.sh --check`) enters the same clean, bounded sandbox as the focused `bash tests/tailnet.sh --gateway`. The policy denies network and Mach lookup, restricts signals to self and children, blocks reading host home contents outside the checkout and fixture scratch, and confines writes to scratch. Ancestor metadata is needed for the compiler to resolve paths. Offline checks build both release binaries and the integration helpers without running any socket fixtures, Tailscale, Caddy, real llama-server, or Keychain operations. They do not establish live gateway interoperability.
+Set `TMPDIR` to an existing scratch parent before running checks. The normal suite includes socket fixtures that use ephemeral loopback ports. For socket-free checks, `bash tests/check.sh --offline` (equivalently `bash tests/tailnet.sh --check`) enters the same clean, bounded sandbox as the focused `bash tests/tailnet.sh --gateway`. The policy denies network and Mach lookup, restricts signals to self and children, blocks reading host home contents outside the checkout and fixture scratch, and confines writes to scratch. Ancestor metadata is needed for the compiler to resolve paths. Offline checks build both release binaries and the integration helpers, including the headless menu fixture, without running any socket fixtures, Tailscale, Caddy, real llama-server, or Keychain operations. They do not establish live gateway interoperability.
+
+`bash tests/discovery.sh --menu-only` runs the headless AppKit fixtures with an authenticated GUI launch and a separate read-only CLI launch. They use fake loopback servers, an injected test key, isolated preferences and a recording copy sink, not a live model, Keychain or the system clipboard.
 
 ### llama.cpp response assumptions
 
 - `GET /health`: HTTP 200 with `{"status":"ok"}` means ready; 503 means loading. A malformed success body isn't ready.
-- `GET /metrics`: Prometheus text, one sample per series. Rates are `llamacpp:predicted_tokens_seconds` and `llamacpp:prompt_tokens_seconds`. Counts are `llamacpp:tokens_predicted_total`, `llamacpp:prompt_tokens_total` and `llamacpp:n_decode_total`; whole values can use decimal or exponent notation.
-- The read-only client also understands `/v1/models` (`data[].id` verbatim), `/props` (`model_path`, `total_slots`, `default_generation_settings.n_ctx`) and `/slots` (array of slot IDs with optional `n_ctx` and `is_processing`). The menu uses `/props` for authenticated readiness; it doesn't poll model listing or slots, or enable slots.
+- `GET /metrics`: Prometheus text, one sample per series. Rates are `llamacpp:predicted_tokens_seconds` and `llamacpp:prompt_tokens_seconds`. Totals are `llamacpp:tokens_predicted_total`, `llamacpp:prompt_tokens_total` and `llamacpp:n_decode_total`. Slot activity is `llamacpp:requests_processing` and `llamacpp:requests_deferred`. Whole values can use decimal or exponent notation. Unrecognized or invalid fields don't replace other valid measurements.
+- `GET /v1/models`: `data[].id` is read verbatim. The menu uses `/props` for authenticated readiness and does not poll or enable `/slots`.
 - HTTP 401/403 indicate authentication problems; 404/405/501 indicate unsupported routes. For metrics and slots, an explicit `not_supported_error` or “This server does not support … endpoint” error also means disabled, not a generic server failure.
 
 See [MAINTENANCE.md](MAINTENANCE.md) for the handoff and check history.

@@ -115,6 +115,8 @@ struct Metrics: Sendable, Equatable {
     var generated: Int?
     var promptTokens: Int?
     var decodes: Int?
+    var processing: Int?
+    var deferred: Int?
 
     static func parse(_ data: Data) throws -> Metrics {
         guard let text = String(data: data, encoding: .utf8) else { throw ProbeError.invalidPayload }
@@ -124,20 +126,23 @@ struct Metrics: Sendable, Equatable {
         var found = false
         for line in text.split(whereSeparator: \.isNewline) {
             guard let match = line.wholeMatch(of: sample), let value = Double(match.2) else { continue }
-            found = true
-            guard value.isFinite else { continue }
-            func count() throws -> Int {
-                guard let n = Int(match.2) ?? Int(exactly: value), n >= 0 else { throw ProbeError.invalidPayload }
+            func rate() -> Double? { value.isFinite && value >= 0 ? value : nil }
+            func count() -> Int? {
+                guard let n = Int(match.2) ?? Int(exactly: value), n >= 0 else { return nil }
                 return n
             }
+            let valid: Bool
             switch match.1 {
-            case "llamacpp:predicted_tokens_seconds": result.generationRate = value
-            case "llamacpp:prompt_tokens_seconds": result.promptRate = value
-            case "llamacpp:tokens_predicted_total": result.generated = try count()
-            case "llamacpp:prompt_tokens_total": result.promptTokens = try count()
-            case "llamacpp:n_decode_total": result.decodes = try count()
-            default: continue
+            case "llamacpp:predicted_tokens_seconds": result.generationRate = rate(); valid = result.generationRate != nil
+            case "llamacpp:prompt_tokens_seconds": result.promptRate = rate(); valid = result.promptRate != nil
+            case "llamacpp:tokens_predicted_total": result.generated = count(); valid = result.generated != nil
+            case "llamacpp:prompt_tokens_total": result.promptTokens = count(); valid = result.promptTokens != nil
+            case "llamacpp:n_decode_total": result.decodes = count(); valid = result.decodes != nil
+            case "llamacpp:requests_processing": result.processing = count(); valid = result.processing != nil
+            case "llamacpp:requests_deferred": result.deferred = count(); valid = result.deferred != nil
+            default: valid = true // Recognize Prometheus text even if it supplies none of our fields.
             }
+            found = found || valid
         }
         guard found else { throw ProbeError.invalidPayload }
         return result

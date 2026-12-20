@@ -29,7 +29,8 @@ fi
 bash build.sh "$tmp/build"
 echo 'PASS: macOS 14 Cocoa app and launch helper compiled'
 xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -D MENU_TEST -o "$tmp/menu-tests" \
-    LaunchCore.swift OwnedChild.swift ProbeClient.swift ServerInventory.swift MenuObservation.swift llama-menu.swift tests/MenuTests.swift -framework Cocoa
+    LaunchCore.swift OwnedChild.swift ProbeClient.swift ServerInventory.swift Tailnet.swift GatewayPublication.swift \
+    TailnetGateway.swift TailnetRelay.swift MenuObservation.swift llama-menu.swift tests/MenuTests.swift -framework Cocoa
 if [[ "$offline" == --offline ]]; then
     LLAMA_SERVER_BIN=/bin/bash LLAMA_MODELS_DIR="$tmp" "$tmp/menu-tests" "$tmp"
     /bin/cp llama "$tmp/build/llama"

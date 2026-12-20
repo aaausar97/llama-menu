@@ -5,15 +5,10 @@ private final class FixtureMenu: AppDelegate {
     var rendered: NSMenu?
     var failure: String?
     var ownedListener: Observation?
-    var publication: (listener: Observation, url: URL)?
     override func inventory(childPID: pid_t?) async -> (RuntimeID?, Inventory) {
         let (owner, report) = await super.inventory(childPID: childPID)
         ownedListener = report.preferred(owner)?.observation
         return (owner, report)
-    }
-    override func effectiveURL(for source: Observation) -> URL? {
-        if let publication, publication.listener == source { return publication.url }
-        return super.effectiveURL(for: source)
     }
     override func updateMenu() { rendered = makeMenu() }
     override func sa(_ title: String, _ message: String) { failure = "\(title): \(message)" }
@@ -121,38 +116,9 @@ struct MenuObservability {
         try verifyCopy(model, expected: " advertised/opaque:β ")
         print("PASS: \(kind) headless AppKit launch/discovery, readiness, live metrics and both copy actions")
 
-        var effectiveAPI = endpoint + "/v1"
+        let effectiveAPI = endpoint + "/v1"
         if gui {
             try assertNoAuthViolation()
-            guard let listener = menu.ownedListener else { throw Failure(message: "missing exact owned listener identity") }
-            for (url, expected) in [
-                ("http://[::1]:4711/", "http://[::1]:4711/v1"),
-                ("https://user:secret@proxy.invalid/team%2Fwest/v1/?token=secret#secret", "https://proxy.invalid/team%2Fwest/v1"),
-                ("https://proxy.invalid/team/", "https://proxy.invalid/team/v1"),
-            ] {
-                menu.publication = (listener, URL(string: url)!)
-                menu.updateMenu()
-                try verifyCopy(api, expected: expected)
-            }
-            for invalid in ["file:///tmp/models", "https:///no-host", "https://[not-ipv6]/prefix", "http://proxy.invalid:65536"] {
-                guard let url = URL(string: invalid) else { continue } // Foundation already rejects this input.
-                menu.publication = (listener, url)
-                menu.updateMenu()
-                guard !item(api).isEnabled else { throw Failure(message: "invalid effective URL enabled copy") }
-                try verifyNoCopy(item(api))
-            }
-            let replacement = Observation(runtime: listener.runtime, destination: listener.destination,
-                                          sockets: [Listener(bind: listener.sockets.first!.bind,
-                                                             generation: listener.sockets.first!.generation &+ 1)])
-            let proxy = URL(string: "https://user:fixture@proxy.invalid/team%2Fwest/?token=fixture#fixture")!
-            menu.publication = (replacement, proxy)
-            menu.updateMenu()
-            try verifyCopy(api, expected: effectiveAPI) // Same address is not the same socket.
-            menu.publication = (listener, proxy)
-            menu.updateMenu()
-            effectiveAPI = "https://proxy.invalid/team%2Fwest/v1"
-            try verifyCopy(api, expected: effectiveAPI)
-
             let formerlyProvedAPI = item(api), formerlyProvedModel = item(model)
             try write("", to: "BLOCK_PROOF")
             menu.checkHealth()
@@ -167,7 +133,7 @@ struct MenuObservability {
             try wait("restored proof enables both copy actions") { item(api).isEnabled && item(model).isEnabled }
             try verifyCopy(api, expected: effectiveAPI)
             try verifyCopy(model, expected: " advertised/opaque:β ")
-            print("PASS: keyed details and current proof gate identity-bound, sanitized copy; proxy publication never changes probe transport")
+            print("PASS: keyed details and current proof gate identity-bound loopback and model copy")
         }
 
         let oldModel = item(model)

@@ -253,8 +253,8 @@ Checks don't overlap. Metrics distinguish **checking**, **not supported**, **not
 
 ### Other
 - **Open Web Chat** — opens the running app-owned server, or the configured loopback endpoint if stopped
-- **Copy API Endpoint (/v1)** — copies the selected listener's verified loopback API URL, without credentials, query, or fragment. It does not copy a tailnet gateway URL.
-- **Copy Advertised Model ID** — copies the single nonblank ID returned by `/v1/models` exactly as advertised. It doesn't use the model filename or a configured default. A missing, failed, stale, or multi-model response disables the action.
+- **Copy API Endpoint (/v1)** — copies the selected listener's loopback API URL, or HTTPS when one active, verified CLI gateway matches that exact read-only listener. The URL contains no credentials, query, or fragment. If the gateway changes while the menu is open, reopen or refresh it before copying; the old action won't silently switch to loopback.
+- **Copy Advertised Model ID** — copies one eligible ID from `/v1/models` exactly as advertised, not a filename or a configured default. Missing, failed, stale, or multi-model responses disable the action. For a published gateway this uses a bounded startup snapshot, which may be absent even when the gateway works.
 - **Refresh** — re-scans `~/.models/` for new files
 
 ## Server Flags Explained
@@ -408,7 +408,7 @@ An authenticated launch that fails verification shows **backend authentication n
 
 The gateway requires an existing Homebrew Caddy at `/opt/homebrew/bin/caddy` or `/usr/local/bin/caddy`, a ready **CLI-owned** authenticated backend (`llama start` or `models serve` with `LLAMA_SERVER_ALLOW_REMOTE=1`), and an independent client password. The gateway won't adopt a GUI-owned or external listener. It rechecks the backend's `/props` key proof and only passes bytes to connections accepted by the original child, not by a process that reuses its port. Stop the gateway before stopping, restarting or rotating the backend. Use a supported Tailscale/Caddy build; an unrecognized result is a refusal, not a fallback.
 
-Gateway information stays in the foreground CLI: direct mode prints its bound HTTPS address after enabling forwarding; Serve prints the operator command and reports when the exact foreground mapping enables forwarding. Neither mode publishes an authenticated association to the menu. The menu treats a CLI child as read-only and does not infer a gateway URL from Tailscale status or a saved port.
+The foreground CLI reports when forwarding is enabled. At that same transition it can publish a short-lived, credential-free copy address for the matching read-only backend in the menu: verified MagicDNS and HTTPS port for Serve, or the verified IP and port for direct HTTPS. The menu does not run Tailscale, infer a route from settings, or use the address for probes, web chat, or launch. It won't choose between competing live gateways for one listener. Publication is a same-user local snapshot of the forwarding proof, not a reachability or TLS check; clients still need to verify HTTPS and authenticate separately.
 
 Create a private file containing a Caddy bcrypt hash (cost 10–16), from an interactive terminal. Use a different strong password from the Keychain backend key. The gateway account is `llama`; clients must support HTTP Basic over verified HTTPS, including on `/health`, UI routes, `OPTIONS`, and API requests.
 

@@ -53,12 +53,6 @@ private final class Menu: AppDelegate {
         return await super.proveAuthentication(for: observation, owner: owner, endpoint: endpoint, key: key)
     }
 
-    var publication: (listener: Observation, url: URL)?
-    override func effectiveURL(for source: Observation) -> URL? {
-        if let publication, publication.listener == source { return publication.url }
-        return super.effectiveURL(for: source)
-    }
-
     var detailsKey: BackendKey?
     var detailsListener: Observation?
     override func fetchDetails(for selection: ObservationSelection, key: BackendKey?) async -> ObservationSelection.Details? {
@@ -128,7 +122,8 @@ struct MenuTests {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         var copied: [String] = []
-        let menu = Menu(preferences: defaults, clipboard: { copied.append($0) })
+        var gatewayNow: UInt64 = 1
+        let menu = Menu(preferences: defaults, gatewayClock: { gatewayNow }, clipboard: { copied.append($0) })
         func require(_ condition: @autoclosure () -> Bool, _ message: String) {
             let deadline = Date().addingTimeInterval(2)
             while !condition() {
@@ -394,9 +389,7 @@ struct MenuTests {
         require(menu.modelLoaded && menu.metricsRequests.count == 1, "verified GUI child did not become ready")
         precondition(menu.detailsKey?.value == "fixture_only_Llama_Backend_0123456789",
                      "verified app-owned details did not retain the launch credential")
-        let proxy = URL(string: "https://user:fixture@proxy.invalid/team%2Fwest/v1/?token=fixture#fixture")!
-        let safeURL = "https://proxy.invalid/team%2Fwest/v1"
-        menu.publication = (menu.detailsListener!, proxy)
+        let safeURL = "http://\(menu.observed)/v1"
         menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 51, promptRate: 70,
                                                                     generated: 24, promptTokens: 90))
         require(menu.title.contains("51 tok/s"), "verified GUI metrics missing")
@@ -498,13 +491,12 @@ struct MenuTests {
         precondition(menu.detailsListener != oldListener)
         // Identical displayed URL and model ID on a different socket must not
         // make an item rendered for the old socket current again.
-        menu.publication = (menu.detailsListener!, proxy)
         menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 53))
         require(menu.title.contains("53 tok/s"), "replacement listener did not supply fresh details")
         rejectCopies(oldAPI, oldModel)
         expectCopy(menu.rendered!.item(withTitle: apiTitle)!, safeURL)
         expectCopy(menu.rendered!.item(withTitle: modelTitle)!, "fake-advertised-model")
-        print("PASS: keyed observation copies sanitized URL and model ID, rejecting stale actions and listeners")
+        print("PASS: keyed app-owned observation copies loopback and model ID, rejecting stale actions and listeners")
 
         menu.generation += 1
         menu.checkHealth()
@@ -523,6 +515,52 @@ struct MenuTests {
         precondition(!menu.modelLoaded && menu.metricsRequests.isEmpty)
         print("PASS: GUI preserves readiness during same-socket rechecks, clears it on failure or rebind, and ignores cancelled proof")
 
+        let home = URL(fileURLWithPath: CommandLine.arguments[1]).resolvingSymlinksInPath()
+            .appendingPathComponent("gateway-home")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let directory = try CLIStateDirectory.open(home: home.path, create: true)
+        defer { close(directory) }
+        menu.launchEnvironment.env["HOME"] = home.path
+        let statusJSON = """
+        {"BackendState":"Running","TailscaleIPs":["100.101.102.103"],
+         "Self":{"DNSName":"Node.example.ts.net.","TailscaleIPs":["100.101.102.103"],"CapMap":{"https":null}},
+         "CurrentTailnet":{"MagicDNSSuffix":"example.ts.net","MagicDNSEnabled":true},"CertDomains":["node.example.ts.net"]}
+        """
+        let mapping = """
+        {"Foreground":{"0123456789abcdef":{"TCP":{"8443":{"HTTPS":true}},"Web":{"node.example.ts.net:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:19001"}}}}}}}
+        """
+        var serveJSON = "{}"
+        let cli = TailnetCLI(executable: { _ in true }, run: { _, args in
+            switch args {
+            case ["status", "--json", "--peers=false"]: return Data(statusJSON.utf8)
+            case ["serve", "status", "--json"]: return Data(serveJSON.utf8)
+            default: fatalError("unexpected Tailscale command in gateway fixture")
+            }
+        })
+        let node = cli.detect()
+        let plan = try GatewayPlan(["serve", "8443", "19001"], status: node, backend: socket.bind,
+                                   serve: cli.serve, localAddresses: { nil })
+        let key = try BackendKey(read: menu.launchEnvironment.readBackendKey)
+        let advertisedID = " fixture/org-model:β "
+        let model = TailnetGateway.modelSnapshot(key: key, hash: "fixture-hash") { token in
+            precondition(token == key.value)
+            return (200, Data(#"{"data":[{"id":" fixture/org-model:β "}]}"#.utf8))
+        }
+        var stillOwned = true
+        let seal = BackendSeal(runtime: endpoint.runtime, endpoint: socket.bind, listener: endpoint) { stillOwned }
+        func makeForwarding() -> GatewayForwarding {
+            let writer = GatewayPublication.Writer(directory: directory)!
+            return GatewayForwarding(plan: plan, initial: node, seal: seal, lease: GatewayLease(clock: { gatewayNow }),
+                                     publisher: writer, modelID: model)
+        }
+        func advance(_ gateway: inout GatewayForwarding) throws -> GatewayForwarding.Step {
+            try gateway.advance(status: cli.detect(), serve: { cli.serve(dns: $0, port: $1, gateway: plan.front.port) },
+                                localAddresses: { nil }, proxyRunning: { true }, matches: { $0 == endpoint && $1 == endpoint.runtime && $2 == socket.bind })
+        }
+        var forwarding = makeForwarding()
+        let waiting = try advance(&forwarding)
+        precondition(waiting == .waiting && !forwarding.lease.forwards)
+
         menu.injected = Inventory(rows: [.init(observation: endpoint, health: .ready)])
         menu.checkHealth()
         require(menu.metricsRequests.count == 1, "read-only listener was not sampled after the authenticated child stopped")
@@ -530,6 +568,82 @@ struct MenuTests {
                      "read-only listener inherited the authenticated child's credential")
         menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 1))
         require(menu.metricTitles.contains("Gen: 1 tok/s"), "anonymous read-only observation did not render")
+        precondition(menu.title.contains("External (read-only)") && !menu.isRunning)
+        let loopback = "http://127.0.0.1:11434/v1"
+        let expectedGateway = "https://node.example.ts.net:8443/v1"
+        func apiItem() -> NSMenuItem { menu.rendered!.item(withTitle: apiTitle)! }
+        func modelItem() -> NSMenuItem { menu.rendered!.item(withTitle: modelTitle)! }
+        expectCopy(apiItem(), loopback)
+        serveJSON = mapping
+        let active = try advance(&forwarding)
+        precondition(active == .forwarding && forwarding.lease.forwards)
+        menu.checkHealth()
+        require(menu.metricsRequests.count == 1, "protected external listener was not sampled anonymously")
+        precondition(menu.detailsKey == nil && menu.authRequests.isEmpty)
+        menu.metricsRequests.removeFirst().resume(throwing: ProbeError.authentication)
+        require(menu.metricTitles.contains("Gen: stale"), "gateway publication changed external readiness or metrics")
+        expectCopy(apiItem(), expectedGateway)
+        expectCopy(modelItem(), advertisedID)
+
+        let oldGateway = apiItem(), oldGatewayModel = modelItem()
+        gatewayNow += 400_000_000
+        let gatewayHeartbeat = try advance(&forwarding)
+        precondition(gatewayHeartbeat == .forwarding)
+        expectCopy(oldGateway, expectedGateway)
+        let expiring = copyCheck(oldGateway)
+        gatewayNow += GatewayPublication.leaseNanoseconds
+        precondition(!forwarding.lease.forwards)
+        expiring.resume(returning: true)
+        rejectCopies(oldGateway, oldGatewayModel)
+        menu.updateMenu()
+        expectCopy(apiItem(), loopback)
+        precondition(!modelItem().isEnabled)
+        let renewed = try advance(&forwarding)
+        precondition(renewed == .forwarding)
+        // The same producer, URL, model and socket cannot resurrect an item
+        // from an expired forwarding epoch.
+        rejectCopies(oldGateway, oldGatewayModel)
+        menu.updateMenu()
+        let reboundAPI = apiItem(), reboundModel = modelItem()
+        let replacement = Observation(runtime: endpoint.runtime, destination: socket.bind,
+                                      sockets: [Listener(bind: socket.bind, generation: socket.generation + 1)])
+        menu.injected = Inventory(rows: [.init(observation: replacement, health: .ready)])
+        menu.checkHealth()
+        require(menu.metricsRequests.count == 1, "replacement listener was not sampled")
+        menu.metricsRequests.removeFirst().resume(throwing: ProbeError.authentication)
+        require(menu.metricTitles.contains("Gen: unavailable"), "replacement inherited the former listener's sample")
+        rejectCopies(reboundAPI, reboundModel)
+        expectCopy(apiItem(), loopback)
+        precondition(!modelItem().isEnabled)
+
+        menu.injected = Inventory(rows: [.init(observation: endpoint, health: .ready)])
+        menu.checkHealth()
+        require(menu.metricsRequests.count == 1, "original listener fixture was not restored")
+        menu.metricsRequests.removeFirst().resume(throwing: ProbeError.authentication)
+        require(modelItem().isEnabled, "restored exact listener did not match the live publication")
+        let revokedAPI = apiItem(), revokedModel = modelItem()
+        let replacing = copyCheck(revokedModel)
+        serveJSON = mapping.replacingOccurrences(of: "0123456789abcdef", with: "fedcba9876543210")
+        precondition((try? advance(&forwarding)) == nil && !forwarding.lease.forwards)
+        replacing.resume(returning: true)
+        rejectCopies(revokedAPI, revokedModel)
+        menu.updateMenu()
+        expectCopy(apiItem(), loopback)
+        precondition(!modelItem().isEnabled)
+
+        serveJSON = mapping
+        var second = makeForwarding()
+        let secondActive = try advance(&second)
+        precondition(secondActive == .forwarding)
+        menu.updateMenu()
+        let lostAPI = apiItem(), lostModel = modelItem()
+        stillOwned = false
+        precondition((try? advance(&second)) == nil && !second.lease.forwards)
+        rejectCopies(lostAPI, lostModel)
+        menu.updateMenu()
+        expectCopy(apiItem(), loopback)
+        precondition(!modelItem().isEnabled)
+        print("PASS: exact foreground Serve publishes credential-free HTTPS and one authenticated advertised ID; waiting, expiry, listener change, session replacement and lost ownership fail closed")
 
         setenv("LLAMA_SERVER_HOST", "::1", 1)
         setenv("LLAMA_SERVER_PORT", "23456", 1)

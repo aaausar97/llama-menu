@@ -20,13 +20,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var settings: GUISettings
     private let preferences: UserDefaults
     private let clipboard: (String) -> Void
+    private let gatewayClock: () -> UInt64
 
-    init(preferences: UserDefaults = .standard, clipboard: @escaping (String) -> Void = { value in
+    init(preferences: UserDefaults = .standard, gatewayClock: @escaping () -> UInt64 = GatewayPublication.uptime,
+         clipboard: @escaping (String) -> Void = { value in
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(value, forType: .string)
     }) {
         self.preferences = preferences
         self.clipboard = clipboard
+        self.gatewayClock = gatewayClock
         settings = GUISettings.load(from: preferences)
         super.init()
     }
@@ -286,8 +289,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let x = NSMenuItem(title: "Stop Server", action: #selector(stopServer), keyEquivalent: "x"); x.target = self; menu.addItem(x)
         let r = NSMenuItem(title: "Restart Server", action: #selector(restartServer), keyEquivalent: "r"); r.target = self; menu.addItem(r)
         menu.addItem(NSMenuItem.separator())
-        addCopyItem(.apiEndpoint, to: menu)
-        addCopyItem(.modelID, to: menu)
+        let gateway = copyAssociation()
+        addCopyItem(.apiEndpoint, gateway: gateway, to: menu)
+        addCopyItem(.modelID, gateway: gateway, to: menu)
         let wl = NSMenuItem(title: "Open Web Chat", action: #selector(openWeb), keyEquivalent: "w"); wl.target = self; menu.addItem(wl)
         let ref = NSMenuItem(title: "Refresh", action: #selector(updateMenu), keyEquivalent: ""); ref.target = self; menu.addItem(ref)
         let q = NSMenuItem(title: "Quit", action: #selector(quitApp), keyEquivalent: "q"); q.target = self; menu.addItem(q)
@@ -522,9 +526,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         await selection.details(key: key)
     }
 
-    // For display/copy only. The CLI gateway does not publish an association
-    // to the menu, so only the selected listener's loopback URL is available.
-    func effectiveURL(for source: Observation) -> URL? { source.destination?.url }
+    // Only a read-only listener can have a CLI association. Neither this
+    // lookup nor the resulting URL is ever used by launch or probe code.
+    private func copyAssociation() -> GatewayAssociation? {
+        guard !changing, child == nil, observation.fresh(),
+              let source = observation.choice.selection, source.ownedEndpoint == nil else { return nil }
+        return GatewayPublication.association(for: source.observation, home: launchEnvironment.env["HOME"] ?? launchEnvironment.home,
+                                              now: gatewayClock)
+    }
 
     private enum CopyKind: Equatable {
         case apiEndpoint, modelID
@@ -540,23 +549,28 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private struct CopyValue: Equatable {
         let kind: CopyKind
         let source: ObservationSelection
+        let gateway: GatewayAssociation?
         let text: String
     }
 
-    private func copyValue(_ kind: CopyKind) -> CopyValue? {
+    private func copyValue(_ kind: CopyKind, gateway: GatewayAssociation?) -> CopyValue? {
         guard !changing, child?.stopping != true, observation.fresh(),
               let source = observation.choice.selection else { return nil }
         let text: String?
         switch kind {
-        case .apiEndpoint: text = effectiveURL(for: source.observation).flatMap(APIEndpoint.init)?.url.absoluteString
-        case .modelID: text = observation.modelID
+        case .apiEndpoint:
+            if let gateway { text = gateway.url.hasSuffix("/v1") ? gateway.url : gateway.url + "/v1" }
+            else { text = source.observation.destination?.url?.appending(path: "v1").absoluteString }
+        case .modelID:
+            if let gateway { text = gateway.modelID }
+            else { text = observation.modelID }
         }
-        return text.map { CopyValue(kind: kind, source: source, text: $0) }
+        return text.map { CopyValue(kind: kind, source: source, gateway: gateway, text: $0) }
     }
 
-    private func addCopyItem(_ kind: CopyKind, to menu: NSMenu) {
+    private func addCopyItem(_ kind: CopyKind, gateway: GatewayAssociation?, to menu: NSMenu) {
         let item = menu.addItem(withTitle: kind.title, action: #selector(copyObservedValue(_:)), keyEquivalent: "")
-        let value = copyValue(kind)
+        let value = copyValue(kind, gateway: gateway)
         item.target = self
         item.representedObject = value
         item.isEnabled = value != nil
@@ -568,14 +582,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func copyObservedValue(_ item: NSMenuItem) {
         guard item.isEnabled, let value = item.representedObject as? CopyValue,
-              copyValue(value.kind) == value else { return }
+              copyValue(value.kind, gateway: copyAssociation()) == value else { return }
         Task {
             #if MENU_TEST
             let current = await copyListenerIsCurrent(value.source)
             #else
             let current = await value.source.isCurrent()
             #endif
-            guard current, copyValue(value.kind) == value else { return }
+            guard current, copyValue(value.kind, gateway: copyAssociation()) == value else { return }
             clipboard(value.text)
         }
     }

@@ -6,11 +6,15 @@ struct RuntimeID: Hashable, Codable, Sendable {
     let seconds: UInt64
     let micros: UInt64
 
-    static func read(_ pid: pid_t) -> Self? {
+    static func read(_ pid: pid_t) -> Self? { read(pid, requireLive: false) }
+    static func readLive(_ pid: pid_t) -> Self? { read(pid, requireLive: true) }
+
+    private static func read(_ pid: pid_t, requireLive: Bool) -> Self? {
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout.size(ofValue: info))
+        // Darwin's SZOMB is a PID awaiting collection, not a live producer.
         guard pid > 0, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
-              info.pbi_uid == geteuid() else { return nil }
+              info.pbi_uid == geteuid(), !requireLive || info.pbi_status != 5 else { return nil }
         return Self(pid: pid, seconds: info.pbi_start_tvsec, micros: info.pbi_start_tvusec)
     }
 }
@@ -342,10 +346,7 @@ struct ObservationSelection: Equatable, Sendable {
         async let models = try? probe.models()
         let (sample, ids) = await (metrics, models)
         guard matchesInventory() else { return nil }
-        let id = ids.flatMap { $0.count == 1 ? $0.first : nil }
-        return Details(metrics: sample, modelID: id.flatMap {
-            $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0
-        })
+        return Details(metrics: sample, modelID: ids.flatMap { ProbeClient.singleModelID($0) })
     }
 
     private static func readMetrics(_ probe: ProbeClient) async -> Result<Metrics, ProbeError> {

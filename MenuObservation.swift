@@ -1,41 +1,5 @@
 import Foundation
 
-// Presentation only: the effective URL is supplied for the selected listener.
-// This normalizer neither chooses a destination nor configures probe transport.
-struct APIEndpoint {
-    let url: URL
-
-    init?(_ effectiveURL: URL) {
-        guard var parts = URLComponents(url: effectiveURL, resolvingAgainstBaseURL: false),
-              let scheme = parts.scheme?.lowercased(), scheme == "http" || scheme == "https",
-              let encodedHost = parts.percentEncodedHost, let host = effectiveURL.host,
-              Self.validHost(encodedHost.hasPrefix("[") ? encodedHost : host),
-              parts.port.map({ (1...65535).contains($0) }) ?? true else { return nil }
-        parts.user = nil
-        parts.password = nil
-        parts.query = nil
-        parts.fragment = nil
-        while parts.percentEncodedPath.hasSuffix("/") { parts.percentEncodedPath.removeLast() }
-        let last = parts.percentEncodedPath.split(separator: "/").last
-        if last?.removingPercentEncoding != "v1" { parts.percentEncodedPath += "/v1" }
-        guard let url = parts.url else { return nil }
-        self.url = url
-    }
-
-    private static func validHost(_ host: String) -> Bool {
-        if host.hasPrefix("[") && host.hasSuffix("]") {
-            let literal = host.dropFirst().dropLast()
-            var address = in6_addr()
-            return inet_pton(AF_INET6, String(literal), &address) == 1
-        }
-        let name = host.hasSuffix(".") ? host.dropLast() : host[...]
-        return !name.isEmpty && name.utf8.count <= 253 && name.split(separator: ".", omittingEmptySubsequences: false).allSatisfy {
-            !$0.isEmpty && $0.utf8.count <= 63 && $0.first != "-" && $0.last != "-" &&
-                $0.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 }
-        }
-    }
-}
-
 struct MenuObservation: Equatable {
     enum Readout: Equatable {
         case checking, unavailable, ambiguous, unsupported, stale

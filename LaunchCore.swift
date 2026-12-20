@@ -31,6 +31,28 @@ struct Bind: Hashable, Codable, Sendable, CustomStringConvertible {
     }
 }
 
+enum CLIStateDirectory {
+    static func open(home: String, create: Bool) throws -> Int32 {
+        let unavailable = LaunchFailure("No live CLI owner or unsafe control state")
+        guard home.hasPrefix("/"), !home.utf8.contains(0) else { throw unavailable }
+        let parent = Darwin.open(home, O_DIRECTORY | O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard parent >= 0 else { throw unavailable }
+        defer { close(parent) }
+        var info = stat()
+        guard fstat(parent, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o022 == 0 else { throw unavailable }
+        if create {
+            guard mkdirat(parent, ".llama-menu", 0o700) == 0 || errno == EEXIST else { throw unavailable }
+        }
+        let directory = openat(parent, ".llama-menu", O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard directory >= 0 else { throw unavailable }
+        guard fstat(directory, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o777 == 0o700 else {
+            close(directory)
+            throw LaunchFailure("Unsafe or busy CLI directory")
+        }
+        return directory
+    }
+}
+
 enum BackendMode: String {
     case local, authenticated
 }

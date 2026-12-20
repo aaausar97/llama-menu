@@ -127,15 +127,104 @@ struct GatewayPlan {
 
 // A short lease is separate from the proxy's all-route auth configuration.
 // A stuck status query or signal cannot keep the forwarding gate open.
-private final class GatewayLease {
+final class GatewayLease {
     private let lock = NSLock()
-    private var until = DispatchTime(uptimeNanoseconds: 0)
+    private let clock: () -> UInt64
+    private var until: UInt64 = 0
     private var stopped = false
 
+    init(clock: @escaping () -> UInt64 = GatewayPublication.uptime) { self.clock = clock }
+
     var running: Bool { lock.withLock { !stopped } }
-    var forwards: Bool { lock.withLock { !stopped && DispatchTime.now() < until } }
-    func renew() { lock.withLock { until = .now() + 2 } }
+    var forwards: Bool { lock.withLock { !stopped && clock() < until } }
+    func renew() -> (now: UInt64, until: UInt64)? {
+        lock.withLock {
+            guard !stopped else { return nil }
+            let now = clock()
+            until = now + GatewayPublication.leaseNanoseconds
+            return (now, until)
+        }
+    }
     func stop() { lock.withLock { stopped = true } }
+}
+
+// Entered only after backend authentication, Caddy readiness and bind checks.
+// The sole lease-renewal transition also supplies the optional display record.
+struct GatewayForwarding {
+    enum Step: Equatable { case waiting, forwarding, ended }
+    let plan: GatewayPlan
+    let initial: TailnetStatus
+    let seal: BackendSeal
+    let lease: GatewayLease
+    let publisher: GatewayPublication.Writer?
+    let modelID: String?
+    private var window = ServeWindow()
+    private var forwarded = false
+
+    init(plan: GatewayPlan, initial: TailnetStatus, seal: BackendSeal, lease: GatewayLease,
+         publisher: GatewayPublication.Writer?, modelID: String?) {
+        self.plan = plan
+        self.initial = initial
+        self.seal = seal
+        self.lease = lease
+        self.publisher = publisher
+        self.modelID = modelID
+    }
+
+    func stop() {
+        lease.stop()
+        publisher?.stop()
+    }
+
+    mutating func advance(status: TailnetStatus, serve: (String, UInt16) -> TailnetCLI.Serve,
+                          localAddresses: () -> [LocalInterfaceAddress]?, proxyRunning: () -> Bool,
+                          matches: (Observation, RuntimeID, Bind) -> Bool = Inventory.matchesOwnedSocket) throws -> Step {
+        do {
+            return try renew(status: status, serve: serve, localAddresses: localAddresses,
+                             proxyRunning: proxyRunning, matches: matches)
+        } catch {
+            stop()
+            throw error
+        }
+    }
+
+    private mutating func renew(status: TailnetStatus, serve: (String, UInt16) -> TailnetCLI.Serve,
+                                localAddresses: () -> [LocalInterfaceAddress]?, proxyRunning: () -> Bool,
+                                matches: (Observation, RuntimeID, Bind) -> Bool) throws -> Step {
+        let host: String, port: UInt16
+        switch plan.mode {
+        case .serve(let dns, let httpsPort):
+            guard status.state == .connected, status.addresses == initial.addresses, seal.unchanged(matches: matches) else {
+                throw LaunchFailure("Tailscale node or owned backend listener changed; gateway closed")
+            }
+            guard status.dnsName == dns, status.httpsAdvertised else {
+                throw LaunchFailure("Serve HTTPS prerequisites changed; gateway closed")
+            }
+            let config = serve(dns, httpsPort)
+            switch window.observe(config) {
+            case .waiting: return .waiting
+            case .forward: break
+            case .stop:
+                if forwarded && config == .empty { stop(); return .ended }
+                throw LaunchFailure("Unexpected or replaced Serve config; gateway closed")
+            }
+            host = dns
+            port = httpsPort
+        case .direct:
+            guard plan.keepsDirectBinding(status: status, localAddresses: localAddresses) else {
+                throw LaunchFailure("Tailscale node or direct interface changed; gateway closed")
+            }
+            host = plan.front.host
+            port = plan.front.port
+        }
+        guard seal.unchanged(matches: matches) else { throw LaunchFailure("Owned backend listener changed; gateway closed") }
+        guard proxyRunning() else { throw LaunchFailure("Caddy exited; gateway closed") }
+        guard let renewed = lease.renew() else { stop(); return .ended }
+        publisher?.publish(backend: seal.listener, url: GatewayPublication.apiURL(host: host, port: port),
+                           modelID: modelID, expires: renewed.until, now: renewed.now, forwarding: { lease.forwards })
+        forwarded = true
+        return .forwarding
+    }
 }
 
 enum TailnetGateway {
@@ -164,7 +253,7 @@ enum TailnetGateway {
         }
     }
 
-    static func run(_ args: [String], seal: BackendSeal, readKey: () throws -> Data) throws {
+    static func run(_ args: [String], seal: BackendSeal, stateDirectory: Int32, readKey: () throws -> Data) throws {
         guard let action = args.first, (action == "gateway-serve" && args.count == 4) ||
             (action == "gateway-direct" && args.count == 6) else { throw LaunchFailure(usage) }
         let cli = TailnetCLI(), initial = cli.detect()
@@ -174,14 +263,15 @@ enum TailnetGateway {
         guard let caddy = caddyPaths.first(where: FixedTool.executable) else { throw LaunchFailure("Gateway needs an existing Homebrew Caddy executable") }
         let hash = try passwordHash(args.last!)
         let lease = GatewayLease()
+        let publisher = GatewayPublication.Writer(directory: stateDirectory)
         let signals = [SIGINT, SIGTERM, SIGHUP].map { sig in
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .global())
-            source.setEventHandler { lease.stop() }
+            source.setEventHandler { lease.stop(); publisher?.stop() }
             source.resume()
             return source
         }
-        defer { signals.forEach { $0.cancel() } }
+        defer { lease.stop(); publisher?.stop(); signals.forEach { $0.cancel() } }
         var template = Array("/private/tmp/llama-gateway.XXXXXXXX".utf8CString)
         guard let made = mkdtemp(&template) else { throw LaunchFailure("Cannot create private gateway directory") }
         let directory = String(cString: made)
@@ -213,6 +303,13 @@ enum TailnetGateway {
             throw LaunchFailure("Caddy did not start an authenticated private listener; no gateway started")
         }
 
+        // One bounded, optional snapshot before any lease exists. The key
+        // crosses only the already-proved Unix upstream and its socket guard.
+        let modelID = publisher.flatMap { _ in
+            modelSnapshot(key: key, hash: hash) {
+                request(socket: directory + "/back", url: "http://127.0.0.1/v1/models", bearer: $0, timeout: "0.35")
+            }
+        }
         func checkServe(_ dns: String, _ port: UInt16) -> TailnetCLI.Serve { cli.serve(dns: dns, port: port, gateway: plan.front.port) }
         switch plan.mode {
         case .serve(let dns, let port):
@@ -225,6 +322,7 @@ enum TailnetGateway {
         let clients = ByteRelay(listener: try incoming.listen(on: plan.interface), allowed: { lease.forwards }, peer: front.dial)
         defer {
             lease.stop()
+            publisher?.stop()
             // Keep the closed gate's port reserved briefly on normal exit.
             // Only the foreground Serve operator can remove the mapping.
             if case .serve(let dns, let port) = plan.mode, checkServe(dns, port) != .empty {
@@ -234,38 +332,27 @@ enum TailnetGateway {
             }
             clients.stop()
         }
-        var window = ServeWindow()
+        var forwarding = GatewayForwarding(plan: plan, initial: initial, seal: seal, lease: lease,
+                                            publisher: publisher, modelID: modelID)
         if case .serve(_, let port) = plan.mode, let path = cli.path {
             notice("Private gateway bound at \(plan.front). Not forwarding. In a second terminal on this node, with exclusive Serve administration, run:")
             notice("TAILSCALE_BE_CLI=1 '\(path)' serve --https=\(port) http://\(plan.front)")
         }
         var announced = false
         while lease.running && proxy.running {
-            let status = cli.detect()
-            switch plan.mode {
-            case .serve(let dns, let port):
-                guard status.state == .connected, status.addresses == initial.addresses, seal.unchanged() else {
-                    throw LaunchFailure("Tailscale node or owned backend listener changed; gateway closed")
+            switch try forwarding.advance(status: cli.detect(), serve: checkServe,
+                                           localAddresses: LocalInterfaceAddress.snapshot, proxyRunning: { proxy.running }) {
+            case .waiting: break
+            case .ended:
+                if announced, case .serve = plan.mode { notice("Foreground Serve ended; gateway closed.") }
+                return
+            case .forwarding:
+                if !announced {
+                    switch plan.mode {
+                    case .serve: notice("Exact foreground Serve config detected; gateway forwarding enabled. Remote reachability not verified.")
+                    case .direct: notice("Direct HTTPS gateway at https://\(plan.front); remote reachability not verified.")
+                    }
                 }
-                guard status.dnsName == dns, status.httpsAdvertised else { throw LaunchFailure("Serve HTTPS prerequisites changed; gateway closed") }
-                let config = checkServe(dns, port)
-                switch window.observe(config) {
-                case .waiting: break
-                case .forward:
-                    lease.renew()
-                    if !announced { notice("Exact foreground Serve config detected; gateway forwarding enabled. Remote reachability not verified.") }
-                    announced = true
-                case .stop:
-                    if announced && config == .empty { notice("Foreground Serve ended; gateway closed."); return }
-                    throw LaunchFailure("Unexpected or replaced Serve config; gateway closed")
-                }
-            case .direct:
-                guard seal.unchanged() else { throw LaunchFailure("Owned backend listener changed; gateway closed") }
-                guard plan.keepsDirectBinding(status: status, localAddresses: LocalInterfaceAddress.snapshot) else {
-                    throw LaunchFailure("Tailscale node or direct interface changed; gateway closed")
-                }
-                lease.renew()
-                if !announced { notice("Direct HTTPS gateway at https://\(plan.front); remote reachability not verified.") }
                 announced = true
             }
             usleep(400_000)
@@ -291,8 +378,16 @@ enum TailnetGateway {
         return String(decoding: buffer.prefix(size), as: UTF8.self).trimmingCharacters(in: .newlines)
     }
 
-    private static func request(socket: String, url: String, bearer: String? = nil, localTLS: Bool = false) -> (Int, Data)? {
-        var args = ["--disable", "--silent", "--max-time", "2", "--max-filesize", "131072", "--noproxy", "*",
+    static func modelSnapshot(key: BackendKey, hash: String, request: (String) -> (Int, Data)?) -> String? {
+        guard let (status, body) = request(key.value), status == 200, body.count <= 131_072,
+              let id = GatewayPublication.modelID(ProbeClient.singleModelID(from: body)),
+              !id.contains(key.value), !id.contains(hash) else { return nil }
+        return id
+    }
+
+    private static func request(socket: String, url: String, bearer: String? = nil, localTLS: Bool = false,
+                                timeout: String = "2") -> (Int, Data)? {
+        var args = ["--disable", "--silent", "--max-time", timeout, "--max-filesize", "131072", "--noproxy", "*",
                     "--unix-socket", socket, "--write-out", "%{http_code}"]
         // Only the unauthenticated readiness check uses this private Unix
         // socket exception; remote clients must verify the operator's cert.

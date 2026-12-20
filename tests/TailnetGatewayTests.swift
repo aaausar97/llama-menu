@@ -175,4 +175,144 @@ func gatewayTests() throws {
     supervisorAlive = false
     expect(!seal.unchanged { _, _, _ in true }, "an orphaned backend with the same TCP listener is no longer eligible")
     print("PASS: explicit gateway modes, no Serve fallback, independent gate, TLS/auth proxy policy, and backend/connection proof fixtures")
+
+    for (code, json) in [(403, #"{"data":[{"id":"denied"}]}"#), (200, #"{"data":[{"id":"a"},{"id":"b"}]}"#),
+                         (200, #"{"data":[{"id":false}]}"#), (200, #"{"data":[{"id":" "}]}"#),
+                         (200, #"{"data":[{"id":"/local/path.gguf"}]}"#), (200, "{\"data\":[{\"id\":\"\(secret)\"}]}"),
+                         (200, "{\"data\":[{\"id\":\"\(hash)\"}]}"),
+                         (200, "{\"data\":[{\"id\":\"\(String(repeating: "x", count: 513))\"}]}")] {
+        expect(TailnetGateway.modelSnapshot(key: key, hash: hash) { _ in (code, Data(json.utf8)) } == nil,
+               "unsafe, ambiguous or unavailable metadata must not be published")
+    }
+    let home = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TMPDIR"]!).resolvingSymlinksInPath()
+        .appendingPathComponent("direct-publication")
+    try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: home) }
+    let parent = try CLIStateDirectory.open(home: home.path, create: true)
+    defer { close(parent) }
+    let producer4 = RuntimeID(pid: 41, seconds: 12, micros: 0)
+    let producer6 = RuntimeID(pid: 61, seconds: 12, micros: 0)
+    let writer4 = GatewayPublication.Writer(directory: parent, producer: producer4, producerGone: { _ in false })!
+    let writer6 = GatewayPublication.Writer(directory: parent, producer: producer6, producerGone: { _ in false })!
+    var live = [producer4.pid: producer4, producer6.pid: producer6]
+    func readAssociation() -> GatewayAssociation? {
+        GatewayPublication.association(for: observed, home: home.path, now: { 1 }, live: { live[$0] })
+    }
+    func duringFinalLookup(of producer: RuntimeID, _ change: () -> Void) -> GatewayAssociation? {
+        var visits = 0
+        let found = GatewayPublication.association(for: observed, home: home.path, now: { 1 }, live: { pid in
+            if pid == producer.pid {
+                visits += 1
+                if visits == 2 { change() }
+            }
+            return live[pid]
+        })
+        expect(visits == 2, "fixture did not reach the final producer check")
+        return found
+    }
+    supervisorAlive = true
+    var v4 = GatewayForwarding(plan: directIPv4, initial: status, seal: seal, lease: GatewayLease(clock: { 1 }),
+                               publisher: writer4, modelID: nil)
+    var v6 = GatewayForwarding(plan: direct, initial: status, seal: seal, lease: GatewayLease(clock: { 1 }),
+                               publisher: writer6, modelID: nil)
+    func renew(_ gateway: inout GatewayForwarding, rows: [LocalInterfaceAddress]) throws {
+        let step = try gateway.advance(status: status, serve: { _, _ in fatalError("direct mode queried Serve") },
+                                       localAddresses: { rows }, proxyRunning: { true }, matches: { $0 == observed && $1 == owner && $2 == backend })
+        expect(step == .forwarding && gateway.lease.forwards, "the full direct proof must enable forwarding")
+    }
+    expect(readAssociation() == nil, "startup proof alone must not publish")
+    try renew(&v4, rows: supported)
+    expect(readAssociation()?.url == "https://100.101.102.103:8443/v1" && readAssociation()?.modelID == nil,
+           "direct IPv4 must publish its numeric HTTPS address even without optional metadata")
+    try renew(&v6, rows: supported)
+    expect(readAssociation() == nil && v4.lease.forwards && v6.lease.forwards, "two live associations cannot choose a URL or affect forwarding")
+    live[producer4.pid] = RuntimeID(pid: producer4.pid, seconds: 13, micros: 0)
+    expect(readAssociation()?.url == "https://[fd7a:115c:a1e0::abcd]:8443/v1", "reused producer PID must not mask canonical direct IPv6")
+    let registry = home.appendingPathComponent(".llama-menu/gateways")
+    let v6Record = registry.appendingPathComponent(String(producer6.pid))
+    let replacementRecord = home.appendingPathComponent("replacement-record")
+    try FileManager.default.copyItem(at: v6Record, to: replacementRecord)
+    let replacedDuringRead = duringFinalLookup(of: producer6) {
+        expect(rename(replacementRecord.path, v6Record.path) == 0, "could not replace the matched inode")
+    }
+    expect(replacedDuringRead == nil && readAssociation()?.producer == producer6,
+           "reader must reject a replaced inode even if the new record has identical bytes")
+    try renew(&v6, rows: supported)
+
+    live[producer4.pid] = producer4
+    live[producer6.pid] = nil
+    // The reader still holds a shared registry flock when stop runs.
+    let revokedDuringRead = duringFinalLookup(of: producer4) { v4.stop() }
+    expect(revokedDuringRead == nil && !v4.lease.forwards && readAssociation() == nil,
+           "stop must remove its record without waiting for the reader and the pending read must fail closed")
+    live[producer6.pid] = producer6
+    expect(readAssociation()?.producer == producer6, "revocation must leave the peer record intact")
+    refused("loss of the unselected IPv4 must revoke published IPv6") { try renew(&v6, rows: [row(ipv6)]) }
+    expect(readAssociation() == nil && !v6.lease.forwards, "direct proof loss must revoke forwarding and URL")
+    print("PASS: direct publication uses dual-stack proof and fails closed on competing producers, proof loss, or a revoked/replaced record during lookup")
+    try gatewayRegistryPruning(home: home, parent: parent, registry: registry, observed: observed)
+}
+
+private func gatewayRegistryPruning(home: URL, parent: Int32, registry: URL, observed: Observation) throws {
+    let active = RuntimeID(pid: 71, seconds: 20, micros: 0)
+    let joining = RuntimeID(pid: 72, seconds: 20, micros: 0)
+    let writer = GatewayPublication.Writer(directory: parent, producer: active, producerGone: { _ in false })!
+    let url = "https://node.example.ts.net:8443/v1"
+    writer.publish(backend: observed, url: url, modelID: nil, expires: 2, now: 1, forwarding: { true })
+    func recordPath(_ pid: pid_t) -> URL { registry.appendingPathComponent(String(pid)) }
+    let activeBytes = try Data(contentsOf: recordPath(active.pid))
+    var record = try JSONSerialization.jsonObject(with: activeBytes) as! [String: Any]
+    var association = record["association"] as! [String: Any]
+    func seed(_ bytes: Data, at path: URL) throws {
+        try bytes.write(to: path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
+    }
+    func crashRecord(_ pid: pid_t) throws -> Data {
+        association["producer"] = ["pid": pid, "seconds": 10, "micros": 0]
+        record["association"] = association
+        return try JSONSerialization.data(withJSONObject: record)
+    }
+    func read(_ producer: RuntimeID, at now: UInt64) -> GatewayAssociation? {
+        GatewayPublication.association(for: observed, home: home.path, now: { now },
+                                       live: { $0 == producer.pid ? producer : nil })
+    }
+    let crashPIDs: ClosedRange<pid_t> = 1000...1063
+    let misnamedPID: pid_t = 998
+    var proofs = Set<pid_t>()
+    func gone(_ id: RuntimeID) -> Bool {
+        proofs.insert(id.pid)
+        return (crashPIDs.contains(id.pid) || id.pid == misnamedPID) && id.seconds == 10
+    }
+    let unknown = registry.appendingPathComponent("unknown")
+    let mismatched = recordPath(999)
+    let misnamedBytes = try crashRecord(misnamedPID)
+    try seed(misnamedBytes, at: unknown)
+    try seed(misnamedBytes, at: mismatched)
+    let smallRegistry = GatewayPublication.Writer(directory: parent, producer: joining, producerGone: gone)!
+    smallRegistry.stop()
+    expect(proofs == [active.pid], "pruning must only check the producer of a strictly recognized record")
+    expect(read(active, at: 1)?.producer == active, "pruning removed a producer without proof it was gone")
+    proofs.removeAll()
+    for pid in crashPIDs { try seed(crashRecord(pid), at: recordPath(pid)) }
+    expect(read(active, at: 1) == nil, "an oversized registry must fail closed even with a fresh match")
+
+    let peer = openat(parent, "gateways", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    expect(peer >= 0 && flock(peer, LOCK_EX | LOCK_NB) == 0, "could not lock the fixture registry")
+    defer { close(peer) }
+    let busy = GatewayPublication.Writer(directory: parent, producer: joining, producerGone: gone)!
+    busy.stop()
+    expect(proofs.isEmpty, "writer init must skip pruning while a peer holds the registry lock")
+    expect(flock(peer, LOCK_UN) == 0, "could not unlock the fixture registry")
+
+    let recovered = GatewayPublication.Writer(directory: parent, producer: joining, producerGone: gone)!
+    let remaining = crashPIDs.filter { FileManager.default.fileExists(atPath: recordPath($0).path) }
+    expect(remaining.count == crashPIDs.count - 8, "startup must remove only a bounded batch of crash leftovers")
+    expect(Set(crashPIDs).subtracting(remaining).isSubset(of: proofs),
+           "pruning removed a record without checking its producer")
+    let protectedBytes = try [recordPath(active.pid), unknown, mismatched].map { try Data(contentsOf: $0) }
+    expect(protectedBytes == [activeBytes, misnamedBytes, misnamedBytes],
+           "pruning must preserve the active producer and files with unknown or mismatched names")
+    recovered.publish(backend: observed, url: url, modelID: nil, expires: 3, now: 2, forwarding: { true })
+    expect(read(joining, at: 2)?.producer == joining, "bounded pruning must recover publication after 64 crash leftovers")
+    print("PASS: startup skips a busy registry and clears a bounded batch of gone producer records without deleting active or unknown entries")
 }

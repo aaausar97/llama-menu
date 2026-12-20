@@ -239,12 +239,26 @@ final class ProbeClient: Sendable {
         catch { return .failed(.offline) }
     }
 
+    private struct Models: Decodable {
+        struct Model: Decodable { let id: String }
+        let data: [Model]
+    }
+
     func models() async throws -> [String] {
-        struct List: Decodable {
-            struct Model: Decodable { let id: String }
-            let data: [Model]
-        }
-        return try decode(List.self, from: await get("v1/models")).data.map(\.id)
+        try decode(Models.self, from: await get("v1/models")).data.map(\.id)
+    }
+
+    private static func nonblankID(_ id: String) -> String? {
+        id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : id
+    }
+
+    static func singleModelID(_ ids: [String]) -> String? {
+        ids.count == 1 ? ids.first.flatMap(nonblankID) : nil
+    }
+
+    static func singleModelID(from data: Data) -> String? {
+        guard let models = try? JSONDecoder().decode(Models.self, from: data), models.data.count == 1 else { return nil }
+        return models.data.first.flatMap { nonblankID($0.id) }
     }
 
     // Health is public, and some builds exempt model listing too. Only send the

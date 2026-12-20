@@ -7,11 +7,12 @@ target="$(uname -m)-apple-macosx14.0"
 xcrun swiftc -target "$target" tests/Listener.swift -o "$tmp/llama-server"
 xcrun swiftc -target "$target" -D PROBE_TEST -o "$tmp/llama-launch" \
     LaunchCore.swift OwnedChild.swift ProbeClient.swift ServerInventory.swift \
-    Tailnet.swift TailnetGateway.swift TailnetRelay.swift llama-launch.swift
+    Tailnet.swift GatewayPublication.swift TailnetGateway.swift TailnetRelay.swift llama-launch.swift
 xcrun swiftc -target "$target" -D PROBE_TEST -o "$tmp/inventory-tests" \
     LaunchCore.swift ProbeClient.swift ServerInventory.swift tests/InventoryTests.swift
 xcrun swiftc -target "$target" -D PROBE_TEST -D MENU_TEST -o "$tmp/menu-observability" \
-    LaunchCore.swift OwnedChild.swift ProbeClient.swift ServerInventory.swift MenuObservation.swift llama-menu.swift tests/MenuObservability.swift -framework Cocoa
+    LaunchCore.swift OwnedChild.swift ProbeClient.swift ServerInventory.swift Tailnet.swift GatewayPublication.swift \
+    MenuObservation.swift llama-menu.swift tests/MenuObservability.swift -framework Cocoa
 if [[ ${1:-} == --build-only ]]; then exit 0; fi
 profile='(version 1)(allow default)(deny network*)(deny signal)
     (allow signal (target self) (target children))

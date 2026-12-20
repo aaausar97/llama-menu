@@ -10,7 +10,7 @@ if [[ ${1:-} != --fixture ]]; then
     cd "$root"
     xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -D PROBE_TEST -D SHELL_TEST -o "$tmp/llama-launch" \
         LaunchCore.swift OwnedChild.swift ProbeClient.swift ServerInventory.swift \
-        Tailnet.swift TailnetGateway.swift TailnetRelay.swift llama-launch.swift
+        Tailnet.swift GatewayPublication.swift TailnetGateway.swift TailnetRelay.swift llama-launch.swift
     if [[ ${1:-} != --build-only ]]; then
         /usr/bin/python3 tests/fixture.py "$tmp" /bin/bash tests/shell-launch.sh --fixture "$tmp"
     fi

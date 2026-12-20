@@ -239,21 +239,7 @@ private func live(_ fd: Int32) throws -> State {
 
 private func openDirectory(create: Bool, exclusive: Bool) throws -> Int32 {
     let home = ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()
-    guard home.hasPrefix("/") else { throw unavailable }
-    let parent = open(home, O_DIRECTORY | O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC)
-    guard parent >= 0 else { throw unavailable }
-    defer { close(parent) }
-    var info = stat()
-    guard fstat(parent, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o022 == 0 else { throw unavailable }
-    if create {
-        guard mkdirat(parent, ".llama-menu", 0o700) == 0 || errno == EEXIST else { throw unavailable }
-    }
-    let directory = openat(parent, ".llama-menu", O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-    guard directory >= 0 else { throw unavailable }
-    guard fstat(directory, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o777 == 0o700 else {
-        close(directory)
-        throw LaunchFailure("Unsafe or busy CLI directory")
-    }
+    let directory = try CLIStateDirectory.open(home: home, create: create)
     guard flock(directory, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0 else {
         let contended = errno == EWOULDBLOCK
         close(directory)
@@ -458,7 +444,7 @@ private func tailnet(_ args: [String], environment: LaunchEnvironment) throws {
         let seal = BackendSeal(runtime: runtime, endpoint: endpoint, listener: listener) {
             snapshot.sameLaunch(as: try? Snapshot.read(mailbox.fileDescriptor))
         }
-        try TailnetGateway.run(args, seal: seal, readKey: environment.readBackendKey)
+        try TailnetGateway.run(args, seal: seal, stateDirectory: directory, readKey: environment.readBackendKey)
     default:
         throw LaunchFailure(TailnetGateway.usage)
     }

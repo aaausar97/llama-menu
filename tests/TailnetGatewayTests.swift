@@ -184,8 +184,12 @@ func gatewayTests() throws {
         expect(TailnetGateway.modelSnapshot(key: key, hash: hash) { _ in (code, Data(json.utf8)) } == nil,
                "unsafe, ambiguous or unavailable metadata must not be published")
     }
-    let home = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TMPDIR"]!).resolvingSymlinksInPath()
+    guard let scratch = realpath(ProcessInfo.processInfo.environment["TMPDIR"]!, nil) else {
+        fatalError("Could not canonicalize tailnet gateway fixture scratch parent: \(String(cString: strerror(errno)))")
+    }
+    let home = URL(fileURLWithPath: String(cString: scratch), isDirectory: true)
         .appendingPathComponent("direct-publication")
+    free(scratch)
     try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     defer { try? FileManager.default.removeItem(at: home) }
     let parent = try CLIStateDirectory.open(home: home.path, create: true)

@@ -515,8 +515,12 @@ struct MenuTests {
         precondition(!menu.modelLoaded && menu.metricsRequests.isEmpty)
         print("PASS: GUI preserves readiness during same-socket rechecks, clears it on failure or rebind, and ignores cancelled proof")
 
-        let home = URL(fileURLWithPath: CommandLine.arguments[1]).resolvingSymlinksInPath()
+        guard let scratch = realpath(CommandLine.arguments[1], nil) else {
+            fatalError("Could not canonicalize menu gateway fixture scratch parent: \(String(cString: strerror(errno)))")
+        }
+        let home = URL(fileURLWithPath: String(cString: scratch), isDirectory: true)
             .appendingPathComponent("gateway-home")
+        free(scratch)
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         let directory = try CLIStateDirectory.open(home: home.path, create: true)
         defer { close(directory) }

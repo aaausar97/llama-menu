@@ -192,5 +192,17 @@ struct LaunchCoreTests {
                       ["--service-sock=fixture.sock"], ["--service_sock=fixture.sock"], ["--host\0suffix", "0.0.0.0"]] {
             rejects("Custom Flags") { _ = try LaunchCore.plan(gui, model: "", custom: tokens + flags, environment: environment) }
         }
+
+        environment.env["LLAMA_SERVER_PORT"] = "23456"
+        let ordinary = try LaunchCore.plan(gui, model: "", custom: ["-m", "fixture.gguf"], environment: environment)
+        equal(ordinary.endpoint, Bind(host: "127.0.0.1", port: 23456), "ordinary custom launch keeps the configured endpoint")
+        equal(ordinary.arguments, ["--host", "127.0.0.1", "--port", "23456", "-m", "fixture.gguf"],
+              "ordinary custom launch protects the endpoint prefix and preserves custom argv")
+
+        // A built-in preset can overwrite the port even after the validated endpoint prefix.
+        let acceptedPresets = ["--embd-gemma-default", "--embd_gemma_default"].filter { preset in
+            (try? LaunchCore.plan(gui, model: "", custom: [preset], environment: environment)) != nil
+        }
+        equal(acceptedPresets, [], "custom launch must reject port-changing presets")
     }
 }

@@ -20,9 +20,11 @@ private final class Menu: AppDelegate {
     var injected: Inventory?
     var generation: UInt64 = 1
     var observed: Bind = .standard
+    var observedOwner: RuntimeID?
     override func inventory(childPID: pid_t?) async -> (RuntimeID?, Inventory) {
         if let injected { return (nil, injected) }
         let owner = childPID.flatMap(RuntimeID.read)
+        observedOwner = owner
         let result = await gatedHealth()
         guard let owner else { return (nil, Inventory(fallback: result)) }
         let listener = Listener(bind: observed, generation: generation)
@@ -191,6 +193,17 @@ struct MenuTests {
         menu.checkHealth()
         tick()
         precondition(!menu.title.contains("tok/s") && menu.healthRequests.isEmpty, "stale metrics or cleared new poll")
+
+        guard let owner = menu.observedOwner else { print("FAIL: missing fake child identity"); exit(1) }
+        let beforePreset = history()
+        let ordinaryFlags = menu.customFlags
+        menu.customFlags += ["--host", "::1", "--port", "12345", "--embd-gemma-default"]
+        menu.restartServer()
+        tick()
+        require(menu.modelLoaded && menu.healthRequests.isEmpty && RuntimeID.read(owner.pid) == owner
+                && history() == beforePreset, "port-changing preset did not preserve the running child PID and start/stop history")
+        menu.customFlags = ordinaryFlags
+
         var quit = false
         let reply = menu.prepareToQuit { quit = $0 }
         require(reply == .terminateLater, "quit did not wait for child")

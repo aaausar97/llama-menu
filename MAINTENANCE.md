@@ -6,6 +6,7 @@ Keep the newest five dated entries here. See [README.md](README.md) for setup an
 
 - The GUI, `llama` and `models serve` share the validated loopback launch endpoint. A conflicting new target no longer stops the current child. See README for the environment and Custom Flags rules.
 - RED: core tests found missing Custom Flags endpoint pairs; wrapper tests showed default instead of configured IPv6 argv; the raw TCP collision allowed startup; the menu stopped its child before checking the new address. GREEN: `bash tests/check.sh` passed in a loopback-only sandbox on a disposable copy, including both builds, menu/editor endpoints, raw TCP collision rejection and preservation of the owned child.
+- Rework GREEN: focused sandboxed core and menu checks passed; both preset spellings are rejected, ordinary custom argv is preserved, and the running fake child is not stopped.
 
 ## 2026-12-19 — t_f1f1e5a1
 

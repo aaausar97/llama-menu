@@ -234,6 +234,12 @@ enum LaunchCore {
                 switch name {
                 case "--host", "-host", "--port", "-port", "--unix-socket", "--socket", "--service-sock":
                     throw LaunchFailure("Custom Flags: use only --host ADDRESS and --port PORT for a loopback TCP endpoint (not \(name)).")
+                case "--embd-gemma-default",
+                     "--fim-qwen-1.5b-default", "--fim-qwen-3b-default", "--fim-qwen-7b-default",
+                     "--fim-qwen-7b-spec", "--fim-qwen-14b-spec", "--fim-qwen-30b-default",
+                     "--gpt-oss-20b-default", "--gpt-oss-120b-default",
+                     "--vision-gemma-4b-default", "--vision-gemma-12b-default":
+                    throw LaunchFailure("Custom Flags: \(token) overrides the port. Remove the preset, specify the model with -m and set the port with --port PORT.")
                 default: break
                 }
             }

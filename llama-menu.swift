@@ -28,6 +28,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var launchEnvironment = LaunchEnvironment()
     var modelsDir: String { launchEnvironment.modelsDirectory }
     private var ownedEndpoint: Bind?
+    private var ownedCredential: BackendKey?
     private var configuredEndpoint: Result<Bind, Error> {
         Result { try LaunchCore.customEndpoint(customFlags, environment: launchEnvironment) }
     }
@@ -108,7 +109,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let models = scanModels()
         let configured = configuredEndpoint
         let canLaunch = self.canLaunch(to: try? configured.get())
-        let canSwitchModel = self.canLaunch(to: try? launchEnvironment.endpoint())
+        let canSwitchModel = self.canLaunch(to: try? LaunchCore.customEndpoint([], environment: launchEnvironment))
 
         // Status — concise, fits in menu bar
         let statusTitle: String
@@ -141,6 +142,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         menu.addItem(NSMenuItem(title: statusTitle, action: nil, keyEquivalent: ""))
         menu.items.first?.isEnabled = false
+        if ownedCredential != nil {
+            menu.addItem(withTitle: "Auth: authenticated loopback backend", action: nil, keyEquivalent: "").isEnabled = false
+        }
         for title in endpointRows where title != statusTitle {
             menu.addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
         }
@@ -240,6 +244,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         adv.addItem(NSMenuItem.separator())
         let cf = NSMenuItem(title: "Custom Flags...", action: #selector(customCmd), keyEquivalent: "e"); cf.target = self; adv.addItem(cf)
+        cf.isEnabled = (try? launchEnvironment.backendMode()) == .local
         let rd = NSMenuItem(title: "Reset to Defaults", action: #selector(resetAll), keyEquivalent: ""); rd.target = self; adv.addItem(rd)
 
         let ai = NSMenuItem(title: "Advanced Settings", action: nil, keyEquivalent: "")
@@ -295,9 +300,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func editorArguments() throws -> [String] {
-        LaunchCore.guiArguments(settings, modelPath: launchEnvironment.modelPath(currentModel),
-                                draftPath: selectedDraft.map(launchEnvironment.modelPath),
-                                endpoint: try launchEnvironment.endpoint())
+        guard try launchEnvironment.backendMode() == .local else {
+            throw LaunchFailure("Custom Flags are unavailable with an authenticated loopback backend. Use generated settings instead.")
+        }
+        return LaunchCore.guiArguments(settings, modelPath: launchEnvironment.modelPath(currentModel),
+                                       draftPath: selectedDraft.map(launchEnvironment.modelPath),
+                                       endpoint: try launchEnvironment.endpoint())
     }
 
     @objc func customCmd() {
@@ -385,6 +393,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             do {
                 child = try OwnedChild(plan)
                 ownedEndpoint = plan.endpoint
+                ownedCredential = plan.credential
                 currentModel = model
                 customFlags = flags
                 lastActivity = Date()
@@ -410,6 +419,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         cancelPolling()
         child = nil
         ownedEndpoint = nil
+        ownedCredential = nil
         updateMenu()
     }
 
@@ -476,7 +486,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func fetchMetrics(for observation: Observation) async -> (valid: Bool, sample: Metrics?) {
-        await Inventory.metrics(for: observation)
+        if let key = ownedCredential {
+            guard let endpoint = ownedEndpoint, let child, let owner = RuntimeID.read(child.pid) else { return (false, nil) }
+            return await Inventory.metrics(for: observation, authentication: (owner, endpoint, key))
+        }
+        return await Inventory.metrics(for: observation)
     }
 
     @objc func checkHealth() {
@@ -511,9 +525,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     return
                 }
                 guard child.running else { clearChild(); return }
-                let row = report.preferred(owner)
+                let authEndpoint = ownedCredential == nil ? nil : ownedEndpoint
+                let row = report.preferred(owner, at: authEndpoint)
                 let result = row?.health
-                titles += report.rows.filter { $0.observation.runtime == owner }.map { "This app  \($0.title)" }
+                titles += report.rows.filter { $0.observation.runtime == owner }.map {
+                    let health = authEndpoint == nil || $0.observation.isBound(to: authEndpoint) ? $0.health : nil
+                    return "This app  \(Inventory.Row(observation: $0.observation, health: health).title)"
+                }
                 if lastHealth != result || endpointRows != titles || sampledListener != row?.observation {
                     if result != .ready || sampledListener != row?.observation { metrics = nil }
                     sampledListener = row?.observation

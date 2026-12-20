@@ -2,6 +2,7 @@
 *.log
 llama-menu-bin
 /.build/
+/llama-menu.app/Contents/MacOS/llama-menu
 *.icns
 *.png
 gen-icon.swift

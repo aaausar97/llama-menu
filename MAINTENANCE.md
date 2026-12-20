@@ -2,6 +2,15 @@
 
 Keep the newest five dated entries here. See [README.md](README.md) for setup and checks.
 
+## 2026-12-19 — t_dc16ab19
+
+- Generated launches no longer enable built-in tools or the MCP proxy; client function calling remains available. Custom Flags and inherited native defaults cannot override the managed launch policy. The stale standalone app executable was removed; build and setup still use the app bundle assets.
+- The opt-in is an authenticated loopback backend only. See README for Keychain provisioning, rotation and private HTTPS gateway requirements. The CLI verifies supervisor access to the key before stopping its previous child. No direct non-loopback bind or managed exposure.
+- RED (bounded runner, exit 1 each): `tests/check.sh` failed at `GUI default argv` with tools and MCP present; `tests/shell-launch.sh` failed `argv mismatch` with tools present; `tests/auth-launch.sh` accepted `LLAMA_SERVER_ALLOW_REMOTE=true` (exit 0) and the dummy logged the inherited native key.
+- During verification, the new supervisor entry inherited a blocked SIGTERM on a Swift executor thread. The full check failed with `Stop timed out`; the focused fixture confirmed `SIGTERM was blocked in the managed child`. The supervisor now starts on the main thread.
+- GREEN: bounded `tests/auth-launch.sh` and full `tests/check.sh` passed, including both macOS 14 builds and real loopback fixtures for credential rejection, output suppression and Bearer-protected metrics. `git diff --check` and `plutil -lint` for both plists passed. Sandbox-denied toolchain cache writes were nonfatal.
+- Fixtures verify launch and probe plumbing only. They do not exercise real Keychain access, live llama.cpp enforcement or a gateway. Owned metrics use observed socket identity; public health does not prove authentication.
+
 ## 2026-12-19 — t_b8b4516b
 
 - The GUI, `llama` and `models serve` share the validated loopback launch endpoint. A conflicting new target no longer stops the current child. See README for the environment and Custom Flags rules.
@@ -25,8 +34,3 @@ Keep the newest five dated entries here. See [README.md](README.md) for setup an
 - The app controls only its own child; `llama` and `models serve` share a separate, short-lived CLI supervisor. No name-based stops or legacy server agent unloads. See README for read-only endpoints and stale state recovery.
 - CLI reports use owner snapshots, including custom executable names. A confirmed exit permits a fresh start, never an automatic replacement. `bash tests/check.sh` covers reporting, recycled PIDs, replacement validation, late stops and GUI readiness.
 - During startup, CLI reports now show busy ownership instead of guessing from health. The gated regression first reported `Not running`; sandboxed `bash tests/check.sh` then passed with both probe outcomes and the correct child PID after readiness.
-
-## 2026-12-19 — t_341cc31f
-
-- The GUI remembers batch size across launches and uses it in generated arguments and the editor seed. Reset clears the choice (default 2048). All generated profiles now include `--metrics` once; CLI batch policies and custom overrides are unchanged.
-- RED: core argv lacked GUI batch size and both wrappers lacked metrics. GREEN: `bash tests/check.sh`, isolated AppKit picker/reload/reset smoke and `git diff --check` passed. The existing Cocoa `try?` warning remains.

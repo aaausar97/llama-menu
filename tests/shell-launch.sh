@@ -1,5 +1,6 @@
 #!/bin/bash
 set -eu
+unset LLAMA_SERVER_ALLOW_REMOTE
 
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 if [[ ${1:-} != --fixture ]]; then
@@ -110,7 +111,7 @@ check_argv() {
 }
 
 ready() { grep -Fq 'Server ready on http://127.0.0.1:11434' "$tmp/out" || fail 'health did not report ready'; }
-common=(--threads 8 --cache-type-k q8_0 --cache-type-v q8_0 -fa auto --tools all --jinja)
+common=(--threads 8 --cache-type-k q8_0 --cache-type-v q8_0 -fa auto --jinja)
 endpoint=(--host 127.0.0.1 --port 11434)
 llama_default=(-ngl 99 --ctx-size 16384 --batch-size 512 "${common[@]}" --metrics --sleep-idle-seconds 180)
 
@@ -173,7 +174,7 @@ for query in "$model" 'space ; $[x]|' owner/Qwen3.5-9B-space-GGUF; do
         echo 'PASS: custom engine PID, mode, model with spaces and running marker'
     fi
     check_argv -m "$LLAMA_MODELS_DIR/$model" "${endpoint[@]}" -ngl 99 --ctx-size 16384 \
-        "${common[@]}" --ui-mcp-proxy --metrics --sleep-idle-seconds 180
+        "${common[@]}" --metrics --sleep-idle-seconds 180
     grep -Fq -- "Serving: $model" "$tmp/out" || fail "models did not report the resolved model for $query"
     if grep -Fq 'fake server' "$tmp/out" "$tmp/err"; then fail 'models serve leaked server output'; fi
 done
@@ -355,7 +356,7 @@ expect_launch_failure 'LLAMA_SERVER_BIN is not an executable regular file' /usr/
             'llama restart spec') llama restart spec > "$tmp/out" 2> "$tmp/err"
                 check_argv -m "$LLAMA_MODELS_DIR/$main" "${configured[@]}" "${spec[@]}" "${llama_default[@]}" ;;
             'models serve') models serve "$model" > "$tmp/out" 2> "$tmp/err"
-                check_argv -m "$LLAMA_MODELS_DIR/$model" "${configured[@]}" -ngl 99 --ctx-size 16384 "${common[@]}" --ui-mcp-proxy --metrics --sleep-idle-seconds 180 ;;
+                check_argv -m "$LLAMA_MODELS_DIR/$model" "${configured[@]}" -ngl 99 --ctx-size 16384 "${common[@]}" --metrics --sleep-idle-seconds 180 ;;
         esac
         grep -Fq "Server ready on http://[::1]:$LLAMA_SERVER_PORT" "$tmp/out" || fail 'missing bracketed configured URL'
         previous=$(<"$CAPTURE.pid")

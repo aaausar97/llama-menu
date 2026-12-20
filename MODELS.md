@@ -28,9 +28,7 @@ All models stored in `~/.models/`. Only one model runs at a time on 24GB RAM.
 --cache-type-k q8_0        # KV cache K quantization
 --cache-type-v q8_0        # KV cache V quantization
 -fa auto                   # Flash Attention
---tools all                # Built-in server tools
---jinja                    # Jinja templates (function calling)
---ui-mcp-proxy             # MCP server CORS proxy
+--jinja                    # Jinja templates (client function calling)
 --mlock                    # Pin model in RAM
 --prio 2                   # Higher scheduling priority
 --host 127.0.0.1

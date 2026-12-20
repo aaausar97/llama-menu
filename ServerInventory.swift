@@ -112,6 +112,10 @@ struct Observation: Hashable, Sendable {
     let sockets: Set<Listener>
     var contested = false
     func claims(_ target: Bind) -> Bool { sockets.contains { $0.claims(target) } }
+    func isBound(to target: Bind?) -> Bool {
+        guard let target, destination == target, !sockets.isEmpty else { return false }
+        return sockets.allSatisfy { $0.bind == target }
+    }
     var address: String {
         guard let destination else { return "no observed listener" }
         return sockets.first(where: { $0.bind != destination })?.bind.description ?? destination.description
@@ -129,8 +133,8 @@ struct Inventory: Sendable {
     var rows: [Row] = []
     var fallback: Health?
 
-    func preferred(_ owner: RuntimeID?) -> Row? {
-        let owned = rows.lazy.filter { $0.observation.runtime == owner }
+    func preferred(_ owner: RuntimeID?, at endpoint: Bind? = nil) -> Row? {
+        let owned = rows.lazy.filter { $0.observation.runtime == owner && (endpoint == nil || $0.observation.isBound(to: endpoint)) }
         return owned.first { $0.health == .ready } ?? owned.first { $0.health != nil } ?? owned.first
     }
 
@@ -258,12 +262,18 @@ struct Inventory: Sendable {
         return reconcile(samples, current: after, fallback: occupancy, target: target)
     }
 
-    static func metrics(for observation: Observation) async -> (valid: Bool, sample: Metrics?) {
+    static func metrics(for observation: Observation, authentication: (owner: RuntimeID, endpoint: Bind, key: BackendKey)? = nil)
+        async -> (valid: Bool, sample: Metrics?) {
+        if let authentication {
+            guard observation.runtime == authentication.owner, observation.isBound(to: authentication.endpoint) else {
+                return (false, nil)
+            }
+        }
         func stillUnique() -> Bool {
             !Task.isCancelled && unique(Snapshot.capture(owner: observation.runtime).observations).contains(observation)
         }
         guard let url = observation.destination?.url, stillUnique() else { return (false, nil) }
-        let sample = try? await ProbeClient(baseURL: url).metrics()
+        let sample = try? await ProbeClient(baseURL: url, bearer: authentication?.key.value).metrics()
         return stillUnique() ? (true, sample) : (false, nil)
     }
 }

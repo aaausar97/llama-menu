@@ -1,5 +1,6 @@
 #!/bin/bash
 set -eu
+unset LLAMA_SERVER_ALLOW_REMOTE
 tmp=$(mktemp -d "${TMPDIR:?}/llama-discovery.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 target="$(uname -m)-apple-macosx14.0"

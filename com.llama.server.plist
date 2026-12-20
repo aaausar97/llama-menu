@@ -25,10 +25,7 @@
         <string>q8_0</string>
         <string>-fa</string>
         <string>auto</string>
-        <string>--tools</string>
-        <string>all</string>
         <string>--jinja</string>
-        <string>--ui-mcp-proxy</string>
         <string>--mlock</string>
         <string>--prio</string>
         <string>2</string>

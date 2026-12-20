@@ -22,15 +22,27 @@ final class OwnedChild {
         var actions: posix_spawn_file_actions_t?
         guard posix_spawn_file_actions_init(&actions) == 0 else { throw LaunchFailure("Cannot prepare server") }
         defer { posix_spawn_file_actions_destroy(&actions) }
-        // Keep native endpoint defaults out of the child; the validated argv is authoritative.
         var environment: [UnsafeMutablePointer<CChar>?] = []
         var entry = environ
         while let value = entry.pointee {
-            if strncmp(value, "LLAMA_ARG_HOST=", 15) != 0, strncmp(value, "LLAMA_ARG_PORT=", 15) != 0,
-               strncmp(value, "LLAMA_ARG_UNIX_SOCKET=", 22) != 0, strncmp(value, "LLAMA_ARG_SERVICE_SOCK=", 23) != 0 {
-                environment.append(value)
-            }
+            if !NativeServerEnvironment.excludes(value) { environment.append(value) }
             entry += 1
+        }
+        var keyEntry: UnsafeMutablePointer<CChar>?
+        defer {
+            if let keyEntry {
+                memset_s(keyEntry, strlen(keyEntry), 0, strlen(keyEntry))
+                free(keyEntry)
+            }
+        }
+        if let key = plan.credential {
+            guard posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) == 0,
+                  posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0,
+                  let injected = strdup("LLAMA_API_KEY=" + key.value) else {
+                throw LaunchFailure("Cannot prepare authenticated server")
+            }
+            keyEntry = injected
+            environment.append(injected)
         }
         environment.append(nil)
         guard posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0,

@@ -4,7 +4,7 @@ import Foundation
 // replacement with a directory lock. The supervisor inherits the mailbox's
 // exclusive lock on stdin; the server gets /dev/null instead.
 private enum State: UInt8 {
-    case booting = 1, running, stop, lost = 5, check
+    case booting = 1, running, stop, lost = 5, check, prepared, launch, cancel
 
     static func valid(_ fd: Int32) -> Bool {
         var info = stat()
@@ -63,6 +63,7 @@ private struct Snapshot: Codable {
     let speculative: Bool
     // Older supervisors always planned the default bind.
     let endpoint: Bind?
+    let authenticated: Bool?
     var megabytes: UInt64?
 
     mutating func publish(initial: Bool) {
@@ -139,13 +140,16 @@ private func report(_ command: String, environment: LaunchEnvironment) async {
         let ram = snapshot.megabytes.map { "\($0) MB" } ?? "unavailable"
         let mode = snapshot.speculative ? "speculative decoding" : "standard"
         let owner = snapshot.runtime
-        let health = inventory.preferred(owner)?.health?.message ?? "unknown"
+        let authEndpoint = snapshot.authenticated == true ? snapshot.endpoint : nil
+        let health = inventory.preferred(owner, at: authEndpoint)?.health?.message ?? "unknown"
         if command == "current" {
             lines.append(model)
         } else {
             lines.append("CLI server (\(health))\nPID: \(snapshot.pid)  RAM: \(ram)\nMode: \(mode)\nModel: \(model)")
+            if snapshot.authenticated == true { lines.append("Auth: authenticated loopback backend") }
             for row in inventory.rows where row.observation.runtime == owner {
-                lines.append("\(row.observation.address) — \(row.health?.message ?? "unknown")")
+                let health = authEndpoint == nil || row.observation.isBound(to: authEndpoint) ? row.health : nil
+                lines.append("\(row.observation.address) — \(health?.message ?? "unknown")")
             }
             lines += inventory.externalTitles(excluding: owner)
             if let target, let fallback = inventory.fallbackTitle(at: target) { lines.append(fallback) }
@@ -165,12 +169,22 @@ private func report(_ command: String, environment: LaunchEnvironment) async {
     } else { print(message) }
 }
 
-private func supervise(_ plan: LaunchPlan) throws {
+private func supervise(executable: String, arguments: [String], mode: BackendMode, environment: LaunchEnvironment) throws {
     signal(SIGHUP, SIG_IGN)
     guard try State.read(0) == .booting else { throw LaunchFailure("Invalid launch request") }
+    let plan = try LaunchCore.supervisedPlan(executable: executable, arguments: arguments, mode: mode, environment: environment)
+    if mode == .authenticated {
+        // A prepared supervisor holds a validated key, but cannot spawn until
+        // the client has reaped the old child and published this mailbox.
+        try State.prepared.write(0)
+        let deadline = DispatchTime.now() + 15
+        while (try? State.read(0)) == .prepared && DispatchTime.now() < deadline { usleep(25_000) }
+        guard (try? State.read(0)) == .launch else { return }
+    }
     let child = try OwnedChild(plan)
     var snapshot = Snapshot(pid: child.pid, runtime: RuntimeID.read(child.pid), path: plan.arguments[1],
-                            speculative: plan.arguments.contains("--spec-draft-model"), endpoint: plan.endpoint)
+                            speculative: plan.arguments.contains("--spec-draft-model"), endpoint: plan.endpoint,
+                            authenticated: mode == .authenticated)
     snapshot.publish(initial: true)
     try State.running.write(0)
     var nextSample = DispatchTime.now() + 1
@@ -227,9 +241,56 @@ private func openDirectory(create: Bool, exclusive: Bool) throws -> Int32 {
     return directory
 }
 
+private func startSupervisor(_ plan: LaunchPlan, directory: Int32, name: String, quiet: Bool) throws -> FileHandle {
+    let flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
+    let fd = openat(directory, name, flags | O_CREAT | O_EXCL | O_EXLOCK, 0o600)
+    guard fd >= 0 else { throw unavailable }
+    let mailbox = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    var started = false
+    defer { if !started { _ = unlinkat(directory, name, 0) } }
+    try State.booting.write(fd)
+
+    let owner = Process()
+    owner.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+    owner.arguments = ["supervise", plan.mode.rawValue, plan.executable] + plan.arguments
+    owner.environment = ProcessInfo.processInfo.environment.filter { name, _ in
+        !name.withCString(NativeServerEnvironment.excludes)
+    }
+    owner.standardInput = mailbox
+    if quiet { owner.standardOutput = FileHandle.nullDevice; owner.standardError = FileHandle.nullDevice }
+    try owner.run()
+    try mailbox.close()
+    let current = openat(directory, name, flags)
+    guard current >= 0 else { throw unavailable }
+    started = true
+    return FileHandle(fileDescriptor: current, closeOnDealloc: true)
+}
+
 private func control(_ plan: LaunchPlan?, quiet: Bool = false, restart: Bool = false) async throws {
     let directory = try openDirectory(create: plan != nil && !restart, exclusive: true)
     defer { close(directory) }
+
+    var prepared: FileHandle?
+    defer {
+        if let prepared {
+            try? State.cancel.write(prepared.fileDescriptor)
+            _ = unlinkat(directory, "pending", 0)
+        }
+    }
+    func prepare(_ plan: LaunchPlan) throws {
+        guard plan.mode == .authenticated, prepared == nil else { return }
+        // A client interrupted before publishing could only have left an
+        // unauthorized, expiring supervisor at this name.
+        guard unlinkat(directory, "pending", 0) == 0 || errno == ENOENT else { throw unavailable }
+        let handle = try startSupervisor(plan, directory: directory, name: "pending", quiet: quiet)
+        prepared = handle
+        let fd = handle.fileDescriptor
+        let deadline = DispatchTime.now() + 30
+        while (try? live(fd)) == .booting && DispatchTime.now() < deadline { usleep(25_000) }
+        guard (try? live(fd)) == .prepared else {
+            throw LaunchFailure("Cannot prepare authenticated CLI supervisor. Check access to the llama-menu backend key in Keychain.")
+        }
+    }
 
     let flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
     let previous = openat(directory, "owner", flags)
@@ -242,6 +303,10 @@ private func control(_ plan: LaunchPlan?, quiet: Bool = false, restart: Bool = f
             guard errno == EWOULDBLOCK, try State.read(previous) == .running else { throw unavailable }
             if let plan, plan.endpoint != (try Snapshot.read(previous).endpoint ?? .standard) {
                 try await requireAvailable(plan.endpoint)
+                guard try live(previous) == .running else { throw unavailable }
+            }
+            if let plan {
+                try prepare(plan)
                 guard try live(previous) == .running else { throw unavailable }
             }
             try State.stop.write(previous)
@@ -260,22 +325,21 @@ private func control(_ plan: LaunchPlan?, quiet: Bool = false, restart: Bool = f
     guard let plan else { return }
     try await requireAvailable(plan.endpoint)
 
-    let fd = openat(directory, "owner", flags | O_CREAT | O_EXCL | O_EXLOCK, 0o600)
-    guard fd >= 0 else { throw unavailable }
-    let mailbox = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-    try State.booting.write(fd)
-    let owner = Process()
-    owner.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
-    owner.arguments = ["supervise", plan.executable] + plan.arguments
-    owner.standardInput = mailbox
-    if quiet { owner.standardOutput = FileHandle.nullDevice; owner.standardError = FileHandle.nullDevice }
-    try owner.run()
-    try mailbox.close()
-    let current = openat(directory, "owner", flags)
-    guard current >= 0 else { throw unavailable }
-    defer { close(current) }
+    try prepare(plan)
+    let handle: FileHandle
+    if let staged = prepared {
+        guard try live(staged.fileDescriptor) == .prepared,
+              renameat(directory, "pending", directory, "owner") == 0 else { throw unavailable }
+        try State.launch.write(staged.fileDescriptor)
+        handle = staged
+        prepared = nil
+    } else {
+        handle = try startSupervisor(plan, directory: directory, name: "owner", quiet: quiet)
+    }
+    defer { try? handle.close() }
+    let current = handle.fileDescriptor
     let deadline = DispatchTime.now() + 3
-    while try live(current) == .booting && DispatchTime.now() < deadline { usleep(25_000) }
+    while try [.booting, .launch].contains(live(current)) && DispatchTime.now() < deadline { usleep(25_000) }
     guard try live(current) == .running else { throw unavailable }
     #if !SHELL_TEST
     let ownerID = (try? Snapshot.read(current))?.runtime
@@ -288,7 +352,7 @@ private func control(_ plan: LaunchPlan?, quiet: Bool = false, restart: Bool = f
         let address: String? = plan.endpoint.description
         #else
         let inventory = await Inventory.poll(owner: ownerID, ownerOnly: true)
-        let row = inventory.preferred(ownerID)
+        let row = inventory.preferred(ownerID, at: plan.mode == .authenticated ? plan.endpoint : nil)
         let health = row?.health
         let address = row?.observation.destination?.description
         #endif
@@ -311,19 +375,25 @@ private func control(_ plan: LaunchPlan?, quiet: Bool = false, restart: Bool = f
     }
 }
 
+#if !AUTH_TEST
 @main
+#endif
 struct LaunchHelper {
-    static func main() async {
+    static func main() async { await run(environment: LaunchEnvironment()) }
+
+    // Keep the synchronous supervisor entry on the main thread. A cooperative
+    // executor thread can block SIGTERM, a mask the spawned server inherits.
+    @MainActor static func run(environment: LaunchEnvironment) async {
         let args = Array(CommandLine.arguments.dropFirst())
-        let environment = LaunchEnvironment()
         do {
             switch args.first {
             case "model-dir" where args.count == 1:
                 FileHandle.standardOutput.write(Data((environment.modelsDirectory + "\0").utf8))
             case "server-bin" where args.count == 1:
                 FileHandle.standardOutput.write(Data((try environment.serverExecutable() + "\0").utf8))
-            case "supervise" where args.count >= 2:
-                try supervise(LaunchCore.supervisedPlan(executable: args[1], arguments: Array(args.dropFirst(2))))
+            case "supervise" where args.count >= 3:
+                guard let mode = BackendMode(rawValue: args[1]) else { throw LaunchFailure("Invalid supervisor mode") }
+                try supervise(executable: args[2], arguments: Array(args.dropFirst(3)), mode: mode, environment: environment)
             case "status", "current", "list-status": await report(args[0], environment: environment)
             case "stop": try await control(nil)
             case "start", "restart":

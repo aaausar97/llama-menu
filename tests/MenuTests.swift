@@ -204,6 +204,21 @@ struct MenuTests {
                 && history() == beforePreset, "port-changing preset did not preserve the running child PID and start/stop history")
         menu.customFlags = ordinaryFlags
 
+        let fixture = "auth-test.gguf"
+        try Data().write(to: URL(fileURLWithPath: menu.launchEnvironment.modelPath(fixture)))
+        let newModel = NSMenuItem()
+        newModel.representedObject = fixture
+        menu.launchEnvironment.env["LLAMA_SERVER_ALLOW_REMOTE"] = "1"
+        menu.launchEnvironment.readBackendKey = { throw LaunchFailure("private fixture diagnostic") }
+        menu.switchModel(newModel)
+        require(menu.alert.contains("Keychain") && !menu.alert.contains("private fixture diagnostic"), "GUI did not report key failure safely")
+        menu.restartServer()
+        require(menu.alert.contains("Custom Flags"), "GUI did not refuse Custom Flags under auth")
+        require(menu.modelLoaded && menu.healthRequests.isEmpty && RuntimeID.read(owner.pid) == owner && history() == beforePreset,
+                "refused authenticated launch affected the GUI-owned child")
+        menu.launchEnvironment.env.removeValue(forKey: "LLAMA_SERVER_ALLOW_REMOTE")
+        print("PASS: GUI key and auth-mode Custom Flags errors preserve the running child")
+
         var quit = false
         let reply = menu.prepareToQuit { quit = $0 }
         require(reply == .terminateLater, "quit did not wait for child")

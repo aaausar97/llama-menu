@@ -1,5 +1,6 @@
 #!/bin/bash
 set -eu
+unset LLAMA_SERVER_ALLOW_REMOTE
 
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
@@ -24,3 +25,4 @@ xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -D MENU_TEST -o "$tmp/menu-t
 LLAMA_SERVER_BIN=/bin/bash LLAMA_MODELS_DIR="$tmp" sandbox-exec -p "$profile" "$tmp/menu-tests" "$tmp"
 bash tests/discovery.sh
 bash tests/shell-launch.sh
+bash tests/auth-launch.sh

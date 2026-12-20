@@ -266,9 +266,7 @@ Applied automatically when you click "Start Server":
 --cache-type-k q8_0        # KV cache K quantization (configurable)
 --cache-type-v q8_0        # KV cache V quantization (configurable)
 -fa auto                   # Flash Attention (auto-enable)
---tools all                # Built-in server tools
---jinja                    # Jinja templates (function calling)
---ui-mcp-proxy             # MCP server CORS proxy
+--jinja                    # Jinja templates (client function calling)
 --metrics                  # Enable metrics endpoint
 --host 127.0.0.1           # Default loopback address (LLAMA_SERVER_HOST)
 --port 11434               # Default TCP port (LLAMA_SERVER_PORT)
@@ -284,9 +282,7 @@ Applied automatically when you click "Start Server":
 | `--threads 8` | Number of CPU threads. Set to your P-core count (not total cores). |
 | `--cache-type-k/v q8_0` | Quantizes KV cache to 8-bit. Halves KV cache RAM with negligible quality loss. Requires Flash Attention. Allowed values: `f16`, `q8_0`, `q4_0`, `q4_1`, `q5_0`, `q5_1`, `iq4_nl`. |
 | `-fa auto` | Enables Metal Flash Attention. Faster prefill, smaller memory per token. **Required** for KV cache quantization to work. |
-| `--tools all` | Enables built-in server-side tools: read_file, write_file, exec_shell, grep_search, file_glob_search, edit_file, apply_diff, get_datetime. |
-| `--jinja` | Enables Jinja template engine. Required for modern model chat templates and function calling. |
-| `--ui-mcp-proxy` | Proxies MCP server connections through llama-server. Fixes CORS errors when connecting MCP servers from the web UI. |
+| `--jinja` | Enables modern chat templates and client-side function calling. It does not enable built-in server tools. |
 | `--metrics` | Enables the `/metrics` endpoint for live performance monitoring. |
 | `--mlock` | Pins model and KV cache in physical RAM. Prevents macOS from paging to disk. Safe if model uses <70% of RAM. OFF by default. |
 | `--prio 2` | Higher scheduling priority. Reduces chance of inference threads being interrupted. OFF by default. |
@@ -373,12 +369,27 @@ llama status             # Check health and CLI child details
 
 - `LLAMA_SERVER_BIN`: an optional executable file path. An invalid override is an error; with no override, lookup checks `PATH`, then `/opt/homebrew/bin` and `/usr/local/bin`.
 - `LLAMA_MODELS_DIR`: an optional model directory used by the app, `llama start`, and `models` (including list, download, and delete). Defaults to `$HOME/.models`, or the account home when `HOME` is unset. Relative overrides are resolved from the working directory; quote values containing spaces.
-- `LLAMA_SERVER_HOST`: unset defaults to `127.0.0.1`. Use a dotted-decimal IPv4 loopback literal (`127.x.x.x`) or IPv6 `::1` (unbracketed in the setting). `localhost` means `127.0.0.1` without DNS. Blank values, wildcards, non-loopback addresses, other hostnames and Unix sockets are rejected. Remote mode is unavailable.
+- `LLAMA_SERVER_HOST`: unset defaults to `127.0.0.1`. Use a dotted-decimal IPv4 loopback literal (`127.x.x.x`) or IPv6 `::1` (unbracketed in the setting). `localhost` means `127.0.0.1` without DNS. Blank values, wildcards, non-loopback addresses, other hostnames and Unix sockets are rejected in all modes.
 - `LLAMA_SERVER_PORT`: unset defaults to `11434`. Explicit values must be ASCII decimal digits representing `1`–`65535`; blanks, signs and whitespace are invalid.
 - The GUI reads its own environment, which need not match an interactive shell. These settings apply to the GUI, `llama start` / `llama restart` (including `spec`) and `models serve`. For example, `LLAMA_SERVER_HOST=::1 LLAMA_SERVER_PORT=18080 llama start` uses `http://[::1]:18080` for clients.
-- Custom Flags start with the generated GUI arguments. A nonempty edit replaces the other flags, and quotes group tokens without shell expansion. Use at most one `--host ADDRESS` and `--port PORT` pair to override those fields; omitted fields use the configured values. Duplicate, alternate and `--flag=value` bind forms are rejected. Known built-in presets that override the port (such as `--embd-gemma-default`) are also rejected; use `-m` and explicit options instead. Native `LLAMA_ARG_HOST` and `LLAMA_ARG_PORT` are not endpoint settings for these launches.
+- Custom Flags are for local mode only. A nonempty edit replaces the generated arguments and must include a single local model path (`-m` or `--model`). Quotes group tokens without shell expansion. Use at most one `--host ADDRESS` and `--port PORT` pair; omitted fields use the configured values. Duplicate, alternate and `--flag=value` bind forms are rejected. So are native API-key settings, server tools, MCP settings, native config/router paths and presets that can change launch policy, and native tunneling flags. Use a local GGUF and explicit inference options instead.
+- The child intentionally does not inherit native `LLAMA_ARG_*`, `LLAMA_API_KEY`, `LLAMA_SERVER_ROUTER_PORT`, `LLAMA_SERVER_CHILD_ROLE` or Vertex AI `AIP_*` settings. They can change the endpoint, authentication, logging or enabled features behind the launcher's back. Use the launch settings above instead.
 
-All generated launches include `--metrics`; with Custom Flags, include it yourself if wanted. The GUI uses the selected batch size; `llama start` (including `spec`) sets 512; `models serve` leaves it to llama-server. Only the GUI and `models serve` enable the MCP proxy by default.
+Generated launches keep Jinja for client function calling, without built-in server tools or the MCP proxy. They include `--metrics`; with local Custom Flags, include it yourself if wanted. The GUI uses the selected batch size; `llama start` (including `spec`) sets 512; `models serve` leaves it to llama-server.
+
+### Authenticated loopback backend for a private HTTPS gateway
+
+`LLAMA_SERVER_ALLOW_REMOTE=1` opts a generated GUI or CLI launch into backend authentication. Unset or `0` keeps ordinary unauthenticated loopback mode; anything else refuses launch. **The opt-in does not expose a service.** The backend still binds only to loopback. llama-menu does not start a gateway or tunnel, change networking settings, or adopt an existing listener.
+
+If you configure a separate private gateway, terminate HTTPS and enforce client authentication on **every forwarded route**, including health, UI assets and all methods. Forward only to the explicitly launched, authenticated loopback instance; never publish or reuse an unauthenticated local listener. Use the managed key as the gateway's backend `Authorization: Bearer` credential; do not send it over a remote plaintext HTTP connection. Direct non-loopback binds are refused even with the opt-in: upstream [native authentication](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/server-http.cpp) exempts `/health` and `/v1/health`, some versions also exempt embedded UI assets (including `/`), and upstream can handle CORS `OPTIONS` before authentication. Exact exceptions are version-specific; the gateway must not rely on native auth alone.
+
+**Provisioning and rotation:**
+
+1. In Keychain Access, select the **login** keychain and choose **File → New Password Item**. Set **Keychain Item Name** (service) to `com.llama-menu.backend` and **Account Name** to `llama-server`. Use a unique, randomly generated password of 32–256 ASCII letters, digits, hyphens or underscores. Keep one matching generic password entry; don't put the value in shell commands, environment settings or Custom Flags.
+2. Set the opt-in in the launching GUI process's environment or on the CLI command (for example, `LLAMA_SERVER_ALLOW_REMOTE=1 llama start`). Use a trusted llama.cpp build that supports `LLAMA_API_KEY`. Approve access for the rebuilt app and/or `llama-launch` if Keychain prompts; do not grant access to all applications. A missing, malformed or inaccessible item blocks launch before a running child is stopped. Authenticated launches use generated settings only.
+3. To rotate, pause gateway forwarding, edit the entry's password in Keychain Access and update the gateway's backend secret. Restart the owned backend with the opt-in still set. Before restoring forwarding, verify the intended backend rejects missing and wrong credentials and accepts the new one on a protected route; `/health` alone does not test authentication.
+
+The launcher reads the Keychain item using macOS Security. The CLI supervisor reads it independently before approving replacement. The managed key is injected into `LLAMA_API_KEY` only when spawning the server. It is not in argv, preferences or owner files; both child output streams are discarded in authenticated mode, and generated launches do not enable file logging. Same-user process inspection or debugging may still reveal a child environment or memory. Discovery, health and launch preflight do not send keys or follow redirects; the menu sends the Bearer only to the observed, uniquely owned listener at the planned endpoint for `/metrics`. Listener identity is checked around sampling, not cryptographically authenticated. Readiness and CLI status use public health; the auth label records how the child was launched, not a test of upstream enforcement.
 
 ## Building from Source
 
@@ -388,9 +399,9 @@ bash models list                 # wrappers in the checkout use .build/llama-lau
 bash tests/check.sh              # temporary build, core, HTTP, menu and shell regressions
 ```
 
-`bash setup.sh` builds both Swift executables for macOS 14+ and installs the newly built app to `/Applications/llama-menu.app` and `llama`, `models`, and their sibling `llama-launch` to `/usr/local/bin`. The installed CLI does not need Swift build tools. The tracked app binary is not used for the source install. Setup, the rebuilt app and both wrappers leave the legacy launch agent untouched.
+`bash setup.sh` builds both Swift executables for macOS 14+ and installs the newly built app to `/Applications/llama-menu.app` and `llama`, `models`, and their sibling `llama-launch` to `/usr/local/bin`. The installed CLI does not need Swift build tools. The source bundle contains only assets; the stale standalone executable is no longer distributed. Setup, the rebuilt app and both wrappers leave any existing legacy launch agent untouched; the sample plist is not an authenticated launch path.
 
-Tests use macOS `sandbox-exec`, system Python 3 and temporary files under `TMPDIR`. The discovery fixtures run independent executables on ephemeral loopback ports; test helpers restrict inspection to fixture PIDs and their own children. Menu tests exercise menu items and fake children without launching the app. No model or live server is required.
+Tests use macOS `sandbox-exec`, system Python 3 and temporary files under `TMPDIR`. Discovery and auth fixtures use ephemeral loopback ports; test helpers restrict inspection to fixture PIDs and their own children. Menu tests exercise menu items and fake children without launching the app. The auth fixture uses injected credentials and verifies launch and HTTP probe plumbing, not real Keychain access, upstream enforcement or gateway interoperability. No model or live llama-server is required.
 
 ### llama.cpp response assumptions
 
@@ -424,9 +435,6 @@ bash setup-wired-memory.sh
 ### Model loading hangs at ~75%
 Enable `--no-mmap` in Advanced Settings (workaround for a known Apple Silicon bug).
 
-### MCP servers won't connect from web UI
-Make sure `--ui-mcp-proxy` is enabled (it is by default).
-
 ### Server is slow
 - Make sure `-ngl 99` is set (GPU offload)
 - Make sure `-fa auto` is set (Flash Attention)
@@ -439,7 +447,7 @@ Make sure `--ui-mcp-proxy` is enabled (it is by default).
 
 ### Metrics not showing
 - Make sure the server is started with `--metrics` flag (enabled by default)
-- Check the running endpoint's `/metrics` route (default: `curl http://127.0.0.1:11434/metrics`).
+- In local mode, check the running endpoint's `/metrics` route (default: `curl http://127.0.0.1:11434/metrics`). In authenticated mode, an unauthenticated metrics request is expected to be refused.
 
 ## References
 

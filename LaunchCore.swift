@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 struct LaunchFailure: LocalizedError {
     let message: String
@@ -30,11 +31,82 @@ struct Bind: Hashable, Codable, Sendable, CustomStringConvertible {
     }
 }
 
+enum BackendMode: String {
+    case local, authenticated
+}
+
+struct BackendKey: Sendable {
+    private static let service = "com.llama-menu.backend"
+    private static let account = "llama-server"
+    private static let unreadable = LaunchFailure("Cannot read the llama-menu backend key from Keychain. Check that the item exists and access is allowed.")
+    let value: String
+
+    static func keychainData() throws -> Data {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data else {
+            throw unreadable
+        }
+        return data
+    }
+
+    init(read: () throws -> Data) throws {
+        let bytes: Data
+        do { bytes = try read() }
+        catch { throw Self.unreadable }
+        // One unambiguous Bearer token and one upstream key (not a CSV list).
+        guard (32...256).contains(bytes.count), bytes.allSatisfy({
+            switch $0 {
+            case 45, 48...57, 65...90, 95, 97...122: return true
+            default: return false
+            }
+        }) else {
+            throw LaunchFailure("Invalid llama-menu backend key in Keychain. Use 32–256 ASCII letters, digits, hyphens or underscores.")
+        }
+        value = String(decoding: bytes, as: UTF8.self)
+    }
+}
+
+enum NativeServerEnvironment {
+    // Accept either an environ entry or a bare name from ProcessInfo.
+    static func excludes(_ entry: UnsafePointer<CChar>) -> Bool {
+        func starts(_ prefix: StaticString) -> Bool {
+            strncmp(entry, UnsafeRawPointer(prefix.utf8Start).assumingMemoryBound(to: CChar.self), prefix.utf8CodeUnitCount) == 0
+        }
+        func named(_ name: StaticString) -> Bool {
+            starts(name) && (entry[name.utf8CodeUnitCount] == 0 || entry[name.utf8CodeUnitCount] == 61)
+        }
+        // Native argument defaults, router child mode, and Vertex AI route/port overrides.
+        return starts("LLAMA_ARG_") || starts("AIP_") || named("LLAMA_API_KEY") ||
+            named("LLAMA_SERVER_ROUTER_PORT") || named("LLAMA_SERVER_CHILD_ROLE")
+    }
+}
+
 struct LaunchEnvironment {
     var env: [String: String] = ProcessInfo.processInfo.environment
     var home: String = NSHomeDirectory()
     var cwd: String = FileManager.default.currentDirectoryPath
     var homebrewPrefixes = ["/opt/homebrew", "/usr/local"]
+    var readBackendKey: () throws -> Data = BackendKey.keychainData
+
+    func backendMode() throws -> BackendMode {
+        switch env["LLAMA_SERVER_ALLOW_REMOTE"] {
+        case nil, "0": return .local
+        case "1": return .authenticated
+        default: throw LaunchFailure("LLAMA_SERVER_ALLOW_REMOTE must be unset, 0 or 1.")
+        }
+    }
+
+    func credential(for mode: BackendMode) throws -> BackendKey? {
+        guard mode == .authenticated else { return nil }
+        return try BackendKey(read: readBackendKey)
+    }
 
     var modelsDirectory: String {
         if let override = env["LLAMA_MODELS_DIR"], !override.isEmpty { return absolute(override) }
@@ -154,6 +226,16 @@ struct LaunchPlan {
     let executable: String
     let arguments: [String]
     let endpoint: Bind
+    let credential: BackendKey?
+
+    init(executable: String, arguments: [String], endpoint: Bind, credential: BackendKey? = nil) {
+        self.executable = executable
+        self.arguments = arguments
+        self.endpoint = endpoint
+        self.credential = credential
+    }
+
+    var mode: BackendMode { credential == nil ? .local : .authenticated }
 }
 
 enum LaunchCore {
@@ -165,55 +247,73 @@ enum LaunchCore {
     static func plan(_ profile: LaunchProfile, model: String, draft: String? = nil, custom: [String] = [],
                      environment: LaunchEnvironment = LaunchEnvironment()) throws -> LaunchPlan {
         let configured = try environment.endpoint()
+        let mode = try environment.backendMode()
         if case .gui = profile, !custom.isEmpty {
-            // The override supplies its own -m and does not depend on the selected model.
-            let (endpoint, host, port) = try endpointOptions(custom, defaultingTo: configured)
-            // Put the validated pairs first so a preceding custom option cannot consume them as values.
-            let arguments = endpoint.arguments + custom.indices.compactMap { i in
-                if i == host || i - 1 == host || i == port || i - 1 == port { return nil }
+            let (endpoint, model, host, port) = try customOptions(custom, defaultingTo: configured, mode: mode)
+            // Put validated pairs first so they cannot be consumed as values. The
+            // explicit model also keeps llama-server out of implicit router mode.
+            let arguments = endpoint.arguments + custom[model...model + 1] + custom.indices.compactMap { i in
+                if i == model || i - 1 == model || i == host || i - 1 == host || i == port || i - 1 == port { return nil }
                 return custom[i]
             }
             return LaunchPlan(executable: try environment.serverExecutable(), arguments: arguments, endpoint: endpoint)
         }
         let modelPath = environment.modelPath(model)
         guard isRegularFile(modelPath) else { throw LaunchFailure("Model not found: \(modelPath)") }
-        let draftPath = draft.map(environment.modelPath)
-        if case .gui(let settings) = profile {
-            return LaunchPlan(executable: try environment.serverExecutable(),
-                              arguments: guiArguments(settings, modelPath: modelPath, draftPath: draftPath, endpoint: configured),
-                              endpoint: configured)
-        }
-        if case .llama = profile, let draftPath, !isRegularFile(draftPath) {
-            throw LaunchFailure("Draft model not found: \(draftPath). Download the draft GGUF into \(environment.modelsDirectory) first.")
+        var draftPath = draft.map(environment.modelPath)
+        if let path = draftPath, !isRegularFile(path) {
+            if case .llama = profile {
+                throw LaunchFailure("Draft model not found: \(path). Download the draft GGUF into \(environment.modelsDirectory) first.")
+            }
+            draftPath = nil
         }
         return LaunchPlan(executable: try environment.serverExecutable(),
                           arguments: arguments(profile, modelPath: modelPath, draftPath: draftPath, endpoint: configured),
-                          endpoint: configured)
+                          endpoint: configured, credential: try environment.credential(for: mode))
     }
 
-    // The supervisor recovers the exact effective endpoint from the forwarded argv.
-    static func supervisedPlan(executable: String, arguments: [String]) throws -> LaunchPlan {
-        let (endpoint, host, port) = try endpointOptions(arguments, defaultingTo: .standard)
-        guard arguments.first == "-m", host == 2, port == 4,
-              arguments[3] == endpoint.host, arguments[5] == String(endpoint.port) else {
-            throw LaunchFailure("Invalid supervisor endpoint")
+    // The supervisor accepts only a generated CLI profile, including in auth mode.
+    static func supervisedPlan(executable: String, arguments args: [String], mode: BackendMode,
+                               environment: LaunchEnvironment) throws -> LaunchPlan {
+        guard args.count >= 6, args[0] == "-m", !args[1].isEmpty, args[2] == "--host", args[4] == "--port" else {
+            throw LaunchFailure("Invalid supervisor launch arguments")
         }
-        return LaunchPlan(executable: executable, arguments: arguments, endpoint: endpoint)
+        let endpoint = try Bind(host: Bind.loopbackHost(args[3], setting: "Supervisor host"),
+                                port: Bind.tcpPort(args[5], setting: "Supervisor port"))
+        let draft = args.count > 7 && args[6] == "--spec-draft-model" ? args[7] : nil
+        guard args == arguments(.llama, modelPath: args[1], draftPath: draft, endpoint: endpoint) ||
+            args == arguments(.modelsServe, modelPath: args[1], draftPath: nil, endpoint: endpoint) else {
+            throw LaunchFailure("Invalid supervisor launch arguments")
+        }
+        return LaunchPlan(executable: executable, arguments: args, endpoint: endpoint,
+                          credential: try environment.credential(for: mode))
     }
 
     static func customEndpoint(_ arguments: [String], environment: LaunchEnvironment) throws -> Bind {
-        try endpointOptions(arguments, defaultingTo: environment.endpoint()).0
+        let endpoint = try environment.endpoint()
+        let mode = try environment.backendMode()
+        return arguments.isEmpty ? endpoint : try customOptions(arguments, defaultingTo: endpoint, mode: mode).0
     }
 
-    private static func endpointOptions(_ args: [String], defaultingTo fallback: Bind) throws -> (Bind, Int?, Int?) {
+    private static func customOptions(_ args: [String], defaultingTo fallback: Bind, mode: BackendMode) throws -> (Bind, Int, Int?, Int?) {
+        guard mode == .local else {
+            throw LaunchFailure("Custom Flags are unavailable with an authenticated loopback backend. Use generated settings instead.")
+        }
         guard !args.contains(where: { $0.utf8.contains(0) }) else {
             throw LaunchFailure("Custom Flags cannot contain NUL bytes.")
         }
-        var host: Int?, port: Int?
+        var model: Int?, host: Int?, port: Int?
         var address = fallback.host, number = fallback.port
         var i = 0
         while i < args.count {
             let token = args[i]
+            if token == "-m" || token == "--model" {
+                guard model == nil, i + 1 < args.count, !args[i + 1].isEmpty,
+                      !["-m", "--model", "--host", "--port"].contains(args[i + 1]) else {
+                    throw LaunchFailure("Custom Flags require exactly one -m or --model with a local model path.")
+                }
+                model = i
+            }
             if token == "--host" || token == "--port" {
                 let setting = "Custom Flags \(token)"
                 guard !(token == "--host" ? host != nil : port != nil), i + 1 < args.count else {
@@ -233,19 +333,31 @@ enum LaunchCore {
                 let name = token.prefix(while: { $0 != "=" }).replacingOccurrences(of: "_", with: "-")
                 switch name {
                 case "--host", "-host", "--port", "-port", "--unix-socket", "--socket", "--service-sock":
-                    throw LaunchFailure("Custom Flags: use only --host ADDRESS and --port PORT for a loopback TCP endpoint (not \(name)).")
+                    throw LaunchFailure("Custom Flags: use only --host ADDRESS and --port PORT for a loopback TCP endpoint.")
+                case "--api-key", "--api-key-file", "--api-keys", "--api-keys-file",
+                     "--tools", "--server-tools", "--builtin-tools", "--enable-tools", "--tools-runtime",
+                     "-ag", "--agent", "--ui-agent", "--allow-unauthenticated-tools",
+                     "--mcp-proxy", "--ui-mcp-proxy", "--webui-mcp-proxy",
+                     "--mcp-proxy-allow-private-urls", "--ui-mcp-proxy-allow-private-urls", "--webui-mcp-proxy-allow-private-urls",
+                     "--mcp-servers-config", "--mcp-servers-json",
+                     "--ui-config", "--webui-config", "--ui-config-file", "--webui-config-file",
+                     "--config", "--config-file", "--preset", "--models-dir", "--models-preset", "--path",
+                     "-hf", "-hfr", "--hf-repo", "-mu", "--model-url", "-dr", "--docker-repo",
+                     "--connect", "--connect-code":
+                    throw LaunchFailure("Custom Flags cannot set authentication, server tools, MCP, or unmanaged server configuration.")
                 case "--embd-gemma-default",
                      "--fim-qwen-1.5b-default", "--fim-qwen-3b-default", "--fim-qwen-7b-default",
                      "--fim-qwen-7b-spec", "--fim-qwen-14b-spec", "--fim-qwen-30b-default",
                      "--gpt-oss-20b-default", "--gpt-oss-120b-default",
                      "--vision-gemma-4b-default", "--vision-gemma-12b-default":
-                    throw LaunchFailure("Custom Flags: \(token) overrides the port. Remove the preset, specify the model with -m and set the port with --port PORT.")
+                    throw LaunchFailure("Custom Flags cannot use port-changing presets. Specify the model with -m and set the port with --port PORT.")
                 default: break
                 }
             }
             i += 1
         }
-        return (Bind(host: address, port: number), host, port)
+        guard let model else { throw LaunchFailure("Custom Flags require a local model path (-m or --model).") }
+        return (Bind(host: address, port: number), model, host, port)
     }
 
     // Also used to seed the editor, which need not have a main model or server yet.
@@ -274,9 +386,7 @@ enum LaunchCore {
         else if isLlama { args += ["--batch-size", "512"] }
         args += ["--threads", "8", "--cache-type-k", cache, "--cache-type-v", cache]
         if gui == nil { args += ["-fa", "auto"] }
-        args += ["--tools", "all", "--jinja"]
-        if !isLlama { args += ["--ui-mcp-proxy"] }
-        args += ["--metrics", "--sleep-idle-seconds", "180"]
+        args += ["--jinja", "--metrics", "--sleep-idle-seconds", "180"]
         if let gui {
             if gui.useFlashAttn { args += ["-fa", "auto"] }
             if gui.useMlock { args += ["--mlock"] }

@@ -78,10 +78,10 @@ struct LaunchCoreTests {
         let gui = LaunchProfile.gui(GUISettings())
         let shared = ["-ngl", "99", "--ctx-size", "16384"]
         let cache = ["--threads", "8", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0"]
-        let tools = ["--tools", "all", "--jinja"]
+        let templates = ["--jinja"]
         let idle = ["--sleep-idle-seconds", "180"]
         let base = ["-m", mainPath, "--host", "127.0.0.1", "--port", "11434"]
-        let guiTail = cache + tools + ["--ui-mcp-proxy", "--metrics"] + idle + ["-fa", "auto"]
+        let guiTail = cache + templates + ["--metrics"] + idle + ["-fa", "auto"]
         let guiArgs = base + shared + ["--batch-size", "2048"] + guiTail
         equal(try LaunchCore.plan(gui, model: name, environment: environment).arguments, guiArgs, "GUI default argv")
         equal(try LaunchCore.plan(gui, model: name, draft: draft, environment: environment).arguments, guiArgs, "GUI missing optional draft")
@@ -121,19 +121,19 @@ struct LaunchCoreTests {
               editorArgs + spec, "GUI editor seed includes existing draft without requiring a main model")
         equal(try LaunchCore.plan(gui, model: name, draft: draft, environment: environment).arguments,
               guiArgs + spec, "GUI launch includes existing draft")
-        let llamaArgs = shared + ["--batch-size", "512"] + cache + ["-fa", "auto"] + tools + ["--metrics"] + idle
+        let llamaArgs = shared + ["--batch-size", "512"] + cache + ["-fa", "auto"] + templates + ["--metrics"] + idle
         equal(try LaunchCore.plan(.llama, model: name, environment: environment).arguments, base + llamaArgs, "llama default argv")
         equal(try LaunchCore.plan(.llama, model: name, draft: draft, environment: environment).arguments, base + spec + llamaArgs, "llama spec argv")
         let serve = try LaunchCore.plan(.modelsServe, model: name, environment: environment)
         equal(serve.executable, second, "plan resolves the executable")
-        equal(serve.arguments, base + shared + cache + ["-fa", "auto"] + tools + ["--ui-mcp-proxy", "--metrics"] + idle, "models serve argv")
+        equal(serve.arguments, base + shared + cache + ["-fa", "auto"] + templates + ["--metrics"] + idle, "models serve argv")
 
         var settings = GUISettings(contextSize: 4096, kvCacheType: "f16", useMlock: true,
                                    useHighPrio: true, useFlashAttn: false, sampling: .creative)
         let tuned = base + ["-ngl", "99", "--ctx-size", "4096", "--batch-size", "2048", "--threads", "8", "--cache-type-k", "f16", "--cache-type-v", "f16"]
         let creative = ["--temp", "0.80", "--top-p", "0.95", "--top-k", "40", "--min-p", "0.02", "--repeat-penalty", "1.15",
                         "--dry-multiplier", "0.80", "--dry-base", "1.75", "--dry-allowed-length", "2", "--xtc-probability", "0.50", "--xtc-threshold", "0.10"]
-        let tunedBase = tuned + tools + ["--ui-mcp-proxy", "--metrics"] + idle + ["--mlock", "--prio", "2"]
+        let tunedBase = tuned + templates + ["--metrics"] + idle + ["--mlock", "--prio", "2"]
         equal(try LaunchCore.plan(.gui(settings), model: name, draft: draft, environment: environment).arguments,
               tunedBase + spec + creative, "GUI toggles, draft and creative preset")
         settings.sampling = .reasoning
@@ -201,8 +201,48 @@ struct LaunchCoreTests {
 
         // A built-in preset can overwrite the port even after the validated endpoint prefix.
         let acceptedPresets = ["--embd-gemma-default", "--embd_gemma_default"].filter { preset in
-            (try? LaunchCore.plan(gui, model: "", custom: [preset], environment: environment)) != nil
+            (try? LaunchCore.plan(gui, model: "", custom: custom + [preset], environment: environment)) != nil
         }
         equal(acceptedPresets, [], "custom launch must reject port-changing presets")
+
+        let sensitive = ["--api-key", "--api_key_file", "--tools", "--tools-runtime", "--server-tools",
+                         "-ag", "--agent", "--ui-agent", "--webui-mcp-proxy", "--ui-mcp-proxy",
+                         "--ui_mcp_proxy_allow_private_urls", "--mcp-servers-config", "--mcp-servers-json",
+                         "--allow-unauthenticated-tools", "--webui-config-file", "--ui-config",
+                         "--models-preset", "--models-dir", "--config", "--hf-repo", "--connect-code"]
+        let privateValue = "do-not-echo-custom-value"
+        for flag in sensitive {
+            for spelling in [[flag, privateValue], ["\(flag)=\(privateValue)"]] {
+                do {
+                    _ = try LaunchCore.plan(gui, model: "", custom: custom + spelling, environment: environment)
+                    fail("accepted restricted Custom Flags option \(flag)")
+                } catch {
+                    equal(error.localizedDescription.contains(privateValue), false, "Custom Flags diagnostic must not echo input")
+                }
+            }
+        }
+        equal(try LaunchCore.plan(gui, model: "", custom: custom + ["--temp", "0.8", "--jinja"], environment: environment).arguments,
+              ordinary.endpoint.arguments + custom + ["--temp", "0.8", "--jinja"], "ordinary inference flags stay usable")
+
+        for optIn in ["", "true", "01", " 1", "2"] {
+            environment.env["LLAMA_SERVER_ALLOW_REMOTE"] = optIn
+            rejects("LLAMA_SERVER_ALLOW_REMOTE") { _ = try LaunchCore.plan(.llama, model: name, environment: environment) }
+        }
+        environment.env["LLAMA_SERVER_ALLOW_REMOTE"] = "1"
+        environment.env["LLAMA_SERVER_HOST"] = "192.0.2.1"
+        for profile in [gui, .llama, .modelsServe] {
+            rejects("LLAMA_SERVER_HOST") { _ = try LaunchCore.plan(profile, model: name, environment: environment) }
+        }
+        environment.env["LLAMA_SERVER_HOST"] = "::1"
+        rejects("Custom Flags") { _ = try LaunchCore.plan(gui, model: name, custom: custom, environment: environment) }
+        let fixtureKey = "fixture_key_with_32_or_more_characters"
+        environment.readBackendKey = { Data(fixtureKey.utf8) }
+        let secured = try LaunchCore.plan(gui, model: name, environment: environment)
+        equal(secured.credential?.value == fixtureKey, true, "generated GUI auth uses the provisioned key")
+        equal(secured.arguments.contains(where: { $0.contains(fixtureKey) }), false, "GUI argv never contains the key")
+        equal(secured.endpoint, Bind(host: "::1", port: 23456), "GUI auth stays on IPv6 loopback")
+        environment.readBackendKey = { fail("local mode tried to read Keychain") }
+        environment.env["LLAMA_SERVER_ALLOW_REMOTE"] = "0"
+        equal(try LaunchCore.plan(.llama, model: name, environment: environment).credential == nil, true, "explicit local mode")
     }
 }

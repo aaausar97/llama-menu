@@ -66,6 +66,12 @@ private struct Snapshot: Codable {
     let authenticated: Bool?
     var megabytes: UInt64?
 
+    func sameLaunch(as other: Snapshot?) -> Bool {
+        guard let other else { return false }
+        return pid == other.pid && runtime == other.runtime && endpoint == other.endpoint &&
+            authenticated == other.authenticated && path == other.path && speculative == other.speculative
+    }
+
     mutating func publish(initial: Bool) {
         var task = proc_taskinfo()
         let size = Int32(MemoryLayout.size(ofValue: task))
@@ -140,15 +146,31 @@ private func report(_ command: String, environment: LaunchEnvironment) async {
         let ram = snapshot.megabytes.map { "\($0) MB" } ?? "unavailable"
         let mode = snapshot.speculative ? "speculative decoding" : "standard"
         let owner = snapshot.runtime
-        let authEndpoint = snapshot.authenticated == true ? snapshot.endpoint : nil
-        let health = inventory.preferred(owner, at: authEndpoint)?.health?.message ?? "unknown"
+        let authenticated = snapshot.authenticated == true
+        let authRow = snapshot.endpoint.flatMap { inventory.preferred(owner, at: $0) }
+        var verified = false
+        if command != "current", authenticated, snapshot.sameLaunch(as: initial),
+           let owner, let endpoint = snapshot.endpoint, let authRow, authRow.health == .ready,
+           Inventory.matchesOwnedSocket(authRow.observation, owner: owner, endpoint: endpoint),
+           let key = try? BackendKey(read: environment.readBackendKey) {
+            verified = await Inventory.proveAuthentication(for: authRow.observation, owner: owner,
+                                                           endpoint: endpoint, key: key) {
+                snapshot.sameLaunch(as: try? Snapshot.read())
+            } == .verified
+            guard snapshot.sameLaunch(as: try? Snapshot.read()) else {
+                path = ""
+                throw SnapshotBusy()
+            }
+        }
+        let authHealth: Health = verified ? .ready : .failed(.backendAuthenticationNotVerified)
+        let health = authenticated ? authHealth.message : inventory.preferred(owner)?.health?.message ?? "unknown"
         if command == "current" {
             lines.append(model)
         } else {
             lines.append("CLI server (\(health))\nPID: \(snapshot.pid)  RAM: \(ram)\nMode: \(mode)\nModel: \(model)")
-            if snapshot.authenticated == true { lines.append("Auth: authenticated loopback backend") }
+            if verified { lines.append("Auth: authenticated loopback backend") }
             for row in inventory.rows where row.observation.runtime == owner {
-                let health = authEndpoint == nil || row.observation.isBound(to: authEndpoint) ? row.health : nil
+                let health = authenticated ? (row.observation == authRow?.observation ? authHealth : nil) : row.health
                 lines.append("\(row.observation.address) — \(health?.message ?? "unknown")")
             }
             lines += inventory.externalTitles(excluding: owner)
@@ -266,6 +288,26 @@ private func startSupervisor(_ plan: LaunchPlan, directory: Int32, name: String,
     return FileHandle(fileDescriptor: current, closeOnDealloc: true)
 }
 
+private func stopAndReap(_ fd: Int32) throws {
+    try State.stop.write(fd)
+    let deadline = DispatchTime.now() + 3
+    while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+        guard errno == EWOULDBLOCK, DispatchTime.now() < deadline else {
+            throw LaunchFailure("Stop timed out; not replacing server")
+        }
+        usleep(25_000)
+    }
+    guard try Reap.read(fd) == .requested else { throw unavailable }
+}
+
+private func confirmChildRunning(_ fd: Int32) throws {
+    // Require a fresh waitpid after the probe, not a cached live byte.
+    try State.check.write(fd)
+    let deadline = DispatchTime.now() + 2
+    while try live(fd) == .check && DispatchTime.now() < deadline { usleep(25_000) }
+    guard try live(fd) == .running else { throw unavailable }
+}
+
 private func control(_ plan: LaunchPlan?, quiet: Bool = false, restart: Bool = false) async throws {
     let directory = try openDirectory(create: plan != nil && !restart, exclusive: true)
     defer { close(directory) }
@@ -309,15 +351,7 @@ private func control(_ plan: LaunchPlan?, quiet: Bool = false, restart: Bool = f
                 try prepare(plan)
                 guard try live(previous) == .running else { throw unavailable }
             }
-            try State.stop.write(previous)
-            let deadline = DispatchTime.now() + 3
-            while flock(previous, LOCK_EX | LOCK_NB) != 0 {
-                guard errno == EWOULDBLOCK, DispatchTime.now() < deadline else {
-                    throw LaunchFailure("Stop timed out; not replacing server")
-                }
-                usleep(25_000)
-            }
-            guard try Reap.read(previous) == .requested else { throw unavailable }
+            try stopAndReap(previous)
             print("Stopped")
         }
         guard unlinkat(directory, "owner", 0) == 0 else { throw unavailable }
@@ -342,7 +376,8 @@ private func control(_ plan: LaunchPlan?, quiet: Bool = false, restart: Bool = f
     while try [.booting, .launch].contains(live(current)) && DispatchTime.now() < deadline { usleep(25_000) }
     guard try live(current) == .running else { throw unavailable }
     #if !SHELL_TEST
-    let ownerID = (try? Snapshot.read(current))?.runtime
+    let launched = try? Snapshot.read(current)
+    let ownerID = launched?.runtime
     #endif
     let attempts = quiet ? 20 : 15
     for attempt in 1...attempts {
@@ -356,15 +391,40 @@ private func control(_ plan: LaunchPlan?, quiet: Bool = false, restart: Bool = f
         let health = row?.health
         let address = row?.observation.destination?.description
         #endif
-        let ready = health == .ready
-        guard try live(current) == .running else { throw unavailable }
-        if ready || attempt == attempts {
-            // Require a fresh waitpid after the probe, not a cached live byte.
-            try State.check.write(current)
-            let limit = DispatchTime.now() + 2
-            while try live(current) == .check && DispatchTime.now() < limit { usleep(25_000) }
-            guard try live(current) == .running else { throw unavailable }
-            if ready, let endpoint = address {
+        if plan.mode == .authenticated {
+            let failure = ProbeError.backendAuthenticationNotVerified.message
+            guard (try? live(current)) == .running else { throw LaunchFailure(failure) }
+            #if !SHELL_TEST
+            if health == .ready, let ownerID, let row, let key = plan.credential, let launched {
+                func stillOwned() -> Bool { launched.sameLaunch(as: try? Snapshot.read(current)) }
+                let proof = await Inventory.proveAuthentication(for: row.observation, owner: ownerID,
+                                                               endpoint: plan.endpoint, key: key, stillOwned: stillOwned)
+                if proof == .unverified {
+                    // We still hold the directory lock and the newly published mailbox.
+                    if stillOwned() {
+                        do {
+                            try stopAndReap(current)
+                            guard unlinkat(directory, "owner", 0) == 0 else { throw unavailable }
+                        } catch { throw LaunchFailure("\(failure); \(error.localizedDescription)") }
+                    }
+                    throw LaunchFailure(failure)
+                }
+                if proof == .verified {
+                    do { try confirmChildRunning(current) }
+                    catch { throw LaunchFailure(failure) }
+                    if stillOwned(), Inventory.matchesOwnedSocket(row.observation, owner: ownerID, endpoint: plan.endpoint) {
+                        print("Server ready on http://\(plan.endpoint)")
+                        return
+                    }
+                }
+            }
+            #endif
+            if attempt == attempts { throw LaunchFailure(failure) }
+        } else if try live(current) != .running {
+            throw unavailable
+        } else if health == .ready || attempt == attempts {
+            try confirmChildRunning(current)
+            if health == .ready, let endpoint = address {
                 print("Server ready on http://\(endpoint)")
             } else {
                 print("Server still loading (\(health?.message ?? "unknown"))")

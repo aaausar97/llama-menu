@@ -37,7 +37,7 @@ struct AuthLaunchTests {
     private static func wire(url: URL, pid: pid_t) async throws {
         for bearer in [nil, "incorrect-key"] as [String?] {
             let probe = ProbeClient(baseURL: url, bearer: bearer)
-            do { _ = try await probe.models(); fatalError("unauthorized models request accepted") }
+            do { _ = try await probe.props(); fatalError("unauthorized props request accepted") }
             catch ProbeError.authentication {}
             do { _ = try await probe.metrics(); fatalError("unauthorized metrics request accepted") }
             catch ProbeError.authentication {}
@@ -59,6 +59,6 @@ struct AuthLaunchTests {
         precondition(!wrongSocket.valid && !replaced.valid, "credential used for a mismatched listener")
         let authorized = try await ProbeClient(baseURL: url, bearer: key.value).models()
         precondition(authorized == ["fixture"])
-        print("PASS: missing/wrong key is rejected; correct Bearer authorizes owned metrics and models")
+        print("PASS: missing/wrong key is rejected for props and metrics; correct Bearer authorizes owned metrics")
     }
 }

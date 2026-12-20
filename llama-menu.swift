@@ -132,7 +132,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 statusTitle = "● \(currentModel)\(idleStr)"
             }
         } else if isRunning {
-            statusTitle = "● \(currentModel) \(lastHealth?.message ?? "status unknown")..."
+            let status = lastHealth?.message ??
+                (ownedCredential == nil ? "status unknown" : ProbeError.backendAuthenticationNotVerified.message)
+            statusTitle = "● \(currentModel) \(status)..."
         } else if let lastHealth, lastHealth.endpoint == .uncertain {
             statusTitle = "Endpoint status unknown: \(lastHealth.message)"
         } else if lastHealth == nil && polling != nil {
@@ -142,7 +144,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         menu.addItem(NSMenuItem(title: statusTitle, action: nil, keyEquivalent: ""))
         menu.items.first?.isEnabled = false
-        if ownedCredential != nil {
+        if ownedCredential != nil && modelLoaded {
             menu.addItem(withTitle: "Auth: authenticated loopback backend", action: nil, keyEquivalent: "").isEnabled = false
         }
         for title in endpointRows where title != statusTitle {
@@ -485,6 +487,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         await Inventory.poll(childPID: childPID, target: fallbackTarget)
     }
 
+    func proveAuthentication(for observation: Observation, owner: RuntimeID, endpoint: Bind,
+                             key: BackendKey) async -> Inventory.AuthenticationProof {
+        await Inventory.proveAuthentication(for: observation, owner: owner, endpoint: endpoint, key: key)
+    }
+
     func fetchMetrics(for observation: Observation) async -> (valid: Bool, sample: Metrics?) {
         if let key = ownedCredential {
             guard let endpoint = ownedEndpoint, let child, let owner = RuntimeID.read(child.pid) else { return (false, nil) }
@@ -525,26 +532,50 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     return
                 }
                 guard child.running else { clearChild(); return }
-                let authEndpoint = ownedCredential == nil ? nil : ownedEndpoint
+                let key = ownedCredential
+                let authEndpoint = key == nil ? nil : ownedEndpoint
                 let row = report.preferred(owner, at: authEndpoint)
-                let result = row?.health
-                titles += report.rows.filter { $0.observation.runtime == owner }.map {
-                    let health = authEndpoint == nil || $0.observation.isBound(to: authEndpoint) ? $0.health : nil
-                    return "This app  \(Inventory.Row(observation: $0.observation, health: health).title)"
+                let notVerified = Health.failed(.backendAuthenticationNotVerified)
+                @MainActor func publish(_ result: Health?) {
+                    let rendered = titles + report.rows.filter { $0.observation.runtime == owner }.map {
+                        let health = key == nil ? $0.health :
+                            ($0.observation == row?.observation ? result : nil)
+                        return "This app  \(Inventory.Row(observation: $0.observation, health: health).title)"
+                    }
+                    let listener = key == nil || result == .ready ? row?.observation : nil
+                    if lastHealth != result || endpointRows != rendered || sampledListener != listener {
+                        if result != .ready || sampledListener != listener { metrics = nil }
+                        sampledListener = listener
+                        endpointRows = rendered
+                        lastHealth = result
+                        updateMenu()
+                    }
                 }
-                if lastHealth != result || endpointRows != titles || sampledListener != row?.observation {
-                    if result != .ready || sampledListener != row?.observation { metrics = nil }
-                    sampledListener = row?.observation
-                    endpointRows = titles
-                    lastHealth = result
-                    updateMenu()
+
+                var result = row?.health
+                if let key {
+                    result = notVerified
+                    if let owner, let authEndpoint, let row, row.health == .ready {
+                        // Keep the last proof and sample visible only while rechecking that same listener.
+                        if sampledListener != row.observation { publish(notVerified) }
+                        let proof = await proveAuthentication(for: row.observation, owner: owner,
+                                                              endpoint: authEndpoint, key: key)
+                        guard !Task.isCancelled, self.child === child else { return }
+                        guard child.running else { clearChild(); return }
+                        if proof == .verified { result = .ready }
+                        if proof == .unverified {
+                            publish(notVerified)
+                            return // Keep Stop available; retry on the next periodic poll.
+                        }
+                    }
                 }
+                publish(result)
                 if let row, result == .ready {
                     let (valid, sample) = await fetchMetrics(for: row.observation)
                     guard !Task.isCancelled, self.child === child else { return }
                     guard child.running else { clearChild(); return }
                     if !valid {
-                        lastHealth = nil
+                        lastHealth = key == nil ? nil : notVerified
                         sampledListener = nil
                         endpointRows = report.externalTitles(excluding: owner)
                         if let fallbackTarget, let fallback = report.fallbackTitle(at: fallbackTarget) { endpointRows.append(fallback) }

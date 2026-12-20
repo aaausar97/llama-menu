@@ -2,14 +2,25 @@ import Foundation
 
 private final class Wire: URLProtocol {
     static var reply = ("", 200, "")
+    typealias Step = (path: String, bearer: String?, code: Int, body: String)
+    static var steps: [Step]?
+    static var baseURL: URL!
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
     override func startLoading() {
-        let (path, code, body) = Self.reply
+        let step: Step
+        if Self.steps != nil {
+            precondition(!Self.steps!.isEmpty, "unexpected request")
+            step = Self.steps!.removeFirst()
+        } else {
+            let (path, code, body) = Self.reply
+            step = (path, "test-token", code, body)
+        }
+        let (path, bearer, code, body) = step
         let url = request.url!
-        precondition(url.path == "/api/" + path && request.httpMethod == "GET")
-        precondition(request.value(forHTTPHeaderField: "Authorization") == "Bearer test-token")
+        precondition(url == Self.baseURL.appending(path: path) && request.httpMethod == "GET")
+        precondition(request.value(forHTTPHeaderField: "Authorization") == bearer.map { "Bearer \($0)" })
         precondition(request.value(forHTTPHeaderField: "Cookie") == nil)
         if code == 0 {
             client!.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
@@ -28,8 +39,10 @@ struct ProbeTests {
     static func main() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [Wire.self]
-        let url = URL(string: ProcessInfo.processInfo.environment["PROBE_URL"]!)!
-        let probe = ProbeClient(baseURL: url.appending(path: "api"), bearer: "test-token", configuration: config)
+        let offline = CommandLine.arguments.dropFirst().first == "--offline"
+        let url = URL(string: offline ? "http://127.0.0.1:1" : ProcessInfo.processInfo.environment["PROBE_URL"]!)!
+        Wire.baseURL = url.appending(path: "api")
+        let probe = ProbeClient(baseURL: Wire.baseURL, bearer: "test-token", configuration: config)
         func health(_ code: Int, _ body: String, _ expected: Health, _ presence: Endpoint = .occupied) async {
             Wire.reply = ("health", code, body)
             let actual = await probe.health()
@@ -79,6 +92,32 @@ struct ProbeTests {
             do { _ = try await probe.metrics(); fatalError() } catch ProbeError.invalidPayload {}
         }
         print("PASS: health vs occupancy, errors, request paths, bearer, models, props, slots and metrics")
+
+        let key = try BackendKey { Data("fixture_only_Llama_Backend_0123456789".utf8) }
+        let proof = ProbeClient(baseURL: url.appending(path: "api"), configuration: config)
+        let propsBody = #"{"total_slots":1,"model_path":"fixture.gguf"}"#
+        let publicHealth: Wire.Step = ("health", nil, 200, #"{"status":"ok"}"#)
+        let denied: [Wire.Step] = [("props", nil, 401, ""), ("props", "invalid", 403, "")]
+        func verify(_ steps: [Wire.Step], expected: Bool = false, maySendKey: Bool = true) async {
+            Wire.steps = [publicHealth] + steps
+            let health = await proof.health()
+            let verified = await proof.verifiesBackendKey(key) { maySendKey }
+            precondition(health == .ready && verified == expected && Wire.steps!.isEmpty)
+        }
+        await verify(denied + [("props", key.value, 200, propsBody)], expected: true)
+        await verify([("props", nil, 200, propsBody)]) // Missing key ignored; don't send any Bearer.
+        await verify([denied[0], ("props", "invalid", 200, propsBody)]) // Wrong key ignored; don't send real key.
+        await verify(denied + [("props", key.value, 403, "")])
+        await verify([("props", nil, 404, "")])
+        await verify([("props", nil, 302, "")])
+        await verify([("props", nil, 0, "")])
+        for body in ["{}", #"{"error":{"message":"not props"}}"#, #"{"total_slots":"invalid"}"#, "<html>no</html>"] {
+            await verify(denied + [("props", key.value, 200, body)])
+        }
+        await verify(denied, maySendKey: false) // The association disappeared before the real key.
+        Wire.steps = nil
+        print("PASS: /props proof requires both denials and valid keyed success; no real key after failed controls or lost association")
+        if offline { return }
 
         func exists(_ file: String) -> Bool { FileManager.default.fileExists(atPath: CommandLine.arguments[1] + "/" + file) }
         func waitFor(_ file: String) async throws {

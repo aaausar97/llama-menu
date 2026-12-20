@@ -4,7 +4,7 @@ enum Endpoint: Sendable { case occupied, unavailable, uncertain }
 
 enum ProbeError: Error, Equatable, Sendable {
     case cancelled, timeout, refused, offline, occupied, bindFailed(Int32)
-    case authentication, unsupported, http(Int), invalidPayload
+    case authentication, backendAuthenticationNotVerified, unsupported, http(Int), invalidPayload
 
     var message: String {
         switch self {
@@ -15,6 +15,7 @@ enum ProbeError: Error, Equatable, Sendable {
         case .occupied: return "TCP address in use"
         case .bindFailed(let code): return String(cString: strerror(code))
         case .authentication: return "authentication required"
+        case .backendAuthenticationNotVerified: return "backend authentication not verified"
         case .unsupported: return "unsupported endpoint"
         case .http(let code): return "HTTP \(code)"
         case .invalidPayload: return "invalid response"
@@ -175,6 +176,11 @@ final class ProbeClient: Sendable {
     }
 
     private func get(_ path: String) async throws -> Data {
+        try await get(path, bearer: bearer)
+    }
+
+    private func get(_ path: String, bearer: String?) async throws -> Data {
+        guard !Task.isCancelled else { throw ProbeError.cancelled }
         var request = URLRequest(url: baseURL.appending(path: path))
         if let bearer { request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization") }
         let data: Data, response: URLResponse
@@ -229,6 +235,23 @@ final class ProbeClient: Sendable {
             let data: [Model]
         }
         return try decode(List.self, from: await get("v1/models")).data.map(\.id)
+    }
+
+    // Health is public, and some builds exempt model listing too. Only send the
+    // real key after /props denies both negative controls and ownership is fresh.
+    func verifiesBackendKey(_ key: BackendKey, maySendKey: () -> Bool) async -> Bool {
+        for token in [nil, "invalid"] as [String?] { // Shorter than any validated BackendKey.
+            do {
+                _ = try await get("props", bearer: token)
+                return false
+            } catch ProbeError.authentication { continue }
+            catch { return false }
+        }
+        guard !Task.isCancelled, maySendKey(),
+              let props = try? decode(ServerProps.self, from: await get("props", bearer: key.value)) else { return false }
+        // The general decoder has optional fields; {} or an error object isn't props.
+        return (props.totalSlots ?? 0) > 0 || (props.defaultGenerationSettings?.nCtx ?? 0) > 0 ||
+            props.modelPath?.isEmpty == false
     }
 
     func props() async throws -> ServerProps { try decode(ServerProps.self, from: await get("props")) }

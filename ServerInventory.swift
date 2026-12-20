@@ -262,15 +262,36 @@ struct Inventory: Sendable {
         return reconcile(samples, current: after, fallback: occupancy, target: target)
     }
 
+    enum AuthenticationProof { case verified, unverified, changed }
+
+    static func matchesOwnedSocket(_ observation: Observation, owner: RuntimeID, endpoint: Bind) -> Bool {
+        guard !Task.isCancelled, observation.runtime == owner, observation.isBound(to: endpoint),
+              observation.sockets.count == 1 else { return false }
+        return unique(Snapshot.capture(owner: owner).observations).contains(observation)
+    }
+
+    static func proveAuthentication(for observation: Observation, owner: RuntimeID, endpoint: Bind,
+                                    key: BackendKey, stillOwned: () -> Bool = { true }) async -> AuthenticationProof {
+        func matches() -> Bool {
+            matchesOwnedSocket(observation, owner: owner, endpoint: endpoint) && stillOwned()
+        }
+        guard let url = endpoint.url, matches() else { return .changed }
+        var allowed = true
+        let verified = await ProbeClient(baseURL: url).verifiesBackendKey(key) {
+            allowed = matches()
+            return allowed
+        }
+        guard allowed, matches() else { return .changed }
+        return verified ? .verified : .unverified
+    }
+
     static func metrics(for observation: Observation, authentication: (owner: RuntimeID, endpoint: Bind, key: BackendKey)? = nil)
         async -> (valid: Bool, sample: Metrics?) {
-        if let authentication {
-            guard observation.runtime == authentication.owner, observation.isBound(to: authentication.endpoint) else {
-                return (false, nil)
-            }
-        }
         func stillUnique() -> Bool {
-            !Task.isCancelled && unique(Snapshot.capture(owner: observation.runtime).observations).contains(observation)
+            if let authentication {
+                return matchesOwnedSocket(observation, owner: authentication.owner, endpoint: authentication.endpoint)
+            }
+            return !Task.isCancelled && unique(Snapshot.capture(owner: observation.runtime).observations).contains(observation)
         }
         guard let url = observation.destination?.url, stillUnique() else { return (false, nil) }
         let sample = try? await ProbeClient(baseURL: url, bearer: authentication?.key.value).metrics()

@@ -3,7 +3,14 @@ import Cocoa
 @MainActor
 private final class Menu: AppDelegate {
     var rendered: NSMenu?
-    override func updateMenu() { rendered = makeMenu() }
+    var presentedReady = false
+    override func updateMenu() {
+        let visible = makeMenu()
+        rendered = visible
+        presentedReady = presentedReady || modelLoaded || visible.items.contains {
+            $0.title.hasPrefix("This app  ") && $0.title.hasSuffix(" — ready")
+        }
+    }
     var alert = ""
     override func sa(_ t: String, _ m: String) { alert = "\(t) \(m)"; print(alert) }
     // Deliberately ignore cancellation to deliver old generations out of order.
@@ -31,6 +38,14 @@ private final class Menu: AppDelegate {
         let observation = Observation(runtime: owner, destination: observed, sockets: [listener])
         return (owner, Inventory(rows: [.init(observation: observation, health: result)]))
     }
+    var gateProof = false
+    var authRequests: [CheckedContinuation<Inventory.AuthenticationProof, Never>] = []
+    override func proveAuthentication(for observation: Observation, owner: RuntimeID, endpoint: Bind,
+                                      key: BackendKey) async -> Inventory.AuthenticationProof {
+        if gateProof { return await withCheckedContinuation { authRequests.append($0) } }
+        return await super.proveAuthentication(for: observation, owner: owner, endpoint: endpoint, key: key)
+    }
+
     override func fetchMetrics(for observation: Observation) async -> (valid: Bool, sample: Metrics?) {
         let sample = try? await withCheckedThrowingContinuation { metricsRequests.append($0) }
         return (true, sample)
@@ -233,6 +248,68 @@ struct MenuTests {
         tick()
         precondition(!menu.isRunning && history().hasSuffix("start\nstop\n"), "quit allowed a late launch")
         print("PASS: GUI unavailable/stale metrics, validation before switch, restart and quit")
+
+        let beforeAuth = history()
+        menu.presentedReady = false
+        menu.observed = try menu.launchEnvironment.endpoint()
+        menu.launchEnvironment.env["LLAMA_SERVER_ALLOW_REMOTE"] = "1"
+        menu.launchEnvironment.readBackendKey = { Data("fixture_only_Llama_Backend_0123456789".utf8) }
+        menu.switchModel(newModel)
+        respond(.failed(.refused))
+        require(history() == beforeAuth + "start\n" && menu.healthRequests.count == 1,
+                "authenticated GUI fake child did not reach its first inventory poll")
+        require(menu.checkedEndpoint == menu.observed && menu.observedOwner != nil,
+                "missing exact owned listener observation for the authenticated GUI child")
+        // Inventory supplies an exact owned listener, but only synthetic public health.
+        // Wait for a retry, a stop, or the readiness/metrics behavior that regressed.
+        respond(.ready)
+        require(menu.healthRequests.count == 1 || !menu.isRunning || menu.presentedReady || !menu.metricsRequests.isEmpty,
+                "authenticated GUI did not handle the public health result")
+        require(!menu.presentedReady && !menu.modelLoaded && menu.metricsRequests.isEmpty
+                && menu.title.contains("backend authentication not verified"),
+                "public health alone marked the authenticated GUI child ready or fetched metrics")
+
+        menu.gateProof = true
+        respond(.ready)
+        require(menu.authRequests.count == 1 && menu.title.contains("backend authentication not verified"),
+                "pending authentication proof was not indicated")
+        precondition(!menu.modelLoaded && menu.metricsRequests.isEmpty)
+        menu.authRequests.removeFirst().resume(returning: .verified)
+        require(menu.modelLoaded && menu.metricsRequests.count == 1, "verified GUI child did not become ready")
+        menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 51))
+        require(menu.title.contains("51 tok/s"), "verified GUI metrics missing")
+
+        menu.checkHealth()
+        respond(.ready)
+        require(menu.authRequests.count == 1, "the same listener was not rechecked")
+        precondition(menu.modelLoaded && menu.title.contains("51 tok/s") && menu.metricsRequests.isEmpty,
+                     "pending same-socket proof cleared readiness or metrics")
+        menu.authRequests.removeFirst().resume(returning: .unverified)
+        require(!menu.modelLoaded && menu.title.contains("backend authentication not verified")
+                && menu.metricTitles.contains("Gen: unavailable"), "failed proof did not clear the verified state")
+
+        menu.checkHealth()
+        respond(.ready)
+        require(menu.authRequests.count == 1, "failed proof prevented retry")
+        menu.authRequests.removeFirst().resume(returning: .verified)
+        require(menu.modelLoaded && menu.metricsRequests.count == 1, "successful retry did not restore readiness")
+        menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 52))
+        require(menu.title.contains("52 tok/s"), "successful retry did not restore metrics")
+
+        menu.generation += 1
+        menu.checkHealth()
+        respond(.ready)
+        require(menu.authRequests.count == 1, "a rebound listener did not require a new proof")
+        precondition(!menu.modelLoaded && menu.title.contains("backend authentication not verified")
+                     && menu.metricsRequests.isEmpty && menu.metricTitles.contains("Gen: unavailable")
+                     && !menu.rendered!.items.contains { $0.title.hasSuffix(" — ready") })
+        let oldProof = menu.authRequests.removeFirst()
+        menu.stopServer()
+        require(!menu.isRunning && history() == beforeAuth + "start\nstop\n", "authenticated GUI fake child was not stopped")
+        oldProof.resume(returning: .verified)
+        tick()
+        precondition(!menu.modelLoaded && menu.metricsRequests.isEmpty)
+        print("PASS: GUI preserves readiness during same-socket rechecks, clears it on failure or rebind, and ignores cancelled proof")
 
         setenv("LLAMA_SERVER_HOST", "::1", 1)
         setenv("LLAMA_SERVER_PORT", "23456", 1)

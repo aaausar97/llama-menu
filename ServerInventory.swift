@@ -36,7 +36,11 @@ extension Bind {
 
     var url: URL? {
         let target = destination
-        guard target.host == "::1" || target.host.hasPrefix("127.") else { return nil }
+        if target.host != "::1" {
+            var address = in_addr()
+            guard target.host.hasPrefix("127."), inet_pton(AF_INET, target.host, &address) == 1 else { return nil }
+        }
+        guard target.port != 0 else { return nil }
         return URL(string: "http://\(target)")
     }
 }
@@ -133,6 +137,7 @@ struct Inventory: Sendable {
         var title: String {
             "PID: \(observation.runtime.pid)  \(observation.address) — \(health?.message ?? "unknown")"
         }
+        var externalTitle: String { "External (read-only)  \(title)" }
     }
     var rows: [Row] = []
     var fallback: Health?
@@ -143,7 +148,7 @@ struct Inventory: Sendable {
     }
 
     func externalTitles(excluding owner: RuntimeID?) -> [String] {
-        rows.compactMap { $0.observation.runtime == owner ? nil : "External (read-only)  \($0.title)" }
+        rows.compactMap { $0.observation.runtime == owner ? nil : $0.externalTitle }
     }
 
     func fallbackTitle(at target: Bind) -> String? {
@@ -300,7 +305,7 @@ enum ObservationChoice: Equatable, Sendable {
     init(_ rows: [Observation], owner: RuntimeID?, ownedEndpoint: Bind?) {
         let candidates = rows.filter {
             if let ownedEndpoint { return $0.runtime == owner && $0.destination == ownedEndpoint }
-            return $0.destination != nil
+            return $0.destination?.url != nil
         }
         guard let row = candidates.first else { self = .none; return }
         guard candidates.count == 1, row.sockets.count == 1, !row.contested,
@@ -324,12 +329,13 @@ struct ObservationSelection: Equatable, Sendable {
     struct Details: Sendable {
         let metrics: Result<Metrics, ProbeError>
         let modelID: String?
+        var modelRequiresAuthentication = false
     }
 
-    private func matchesInventory() -> Bool {
+    private func matchesInventory(_ observations: ((RuntimeID?) -> [Observation])? = nil) -> Bool {
         guard !Task.isCancelled else { return false }
         let owner = ownedEndpoint.map { _ in observation.runtime }
-        let rows = Inventory.Snapshot.capture(owner: owner).observations
+        let rows = observations?(owner) ?? Inventory.Snapshot.capture(owner: owner).observations
         return ObservationChoice(rows, owner: owner, ownedEndpoint: ownedEndpoint) == .selected(self)
     }
 
@@ -338,19 +344,21 @@ struct ObservationSelection: Equatable, Sendable {
     func isCurrent() async -> Bool { matchesInventory() }
 
     // The caller supplies the key only after proof for this exact launch socket.
-    func details(key: BackendKey?) async -> Details? {
+    func details(key: BackendKey?, configuration: URLSessionConfiguration? = nil,
+                 observations: ((RuntimeID?) -> [Observation])? = nil) async -> Details? {
         guard key == nil || observation.isBound(to: ownedEndpoint),
-              let url = observation.destination?.url, matchesInventory() else { return nil }
-        let probe = ProbeClient(baseURL: url, bearer: key?.value)
-        async let metrics = Self.readMetrics(probe)
-        async let models = try? probe.models()
-        let (sample, ids) = await (metrics, models)
-        guard matchesInventory() else { return nil }
-        return Details(metrics: sample, modelID: ids.flatMap { ProbeClient.singleModelID($0) })
+              let url = observation.destination?.url, matchesInventory(observations) else { return nil }
+        let probe = ProbeClient(baseURL: url, bearer: key?.value, configuration: configuration ?? .ephemeral)
+        async let metrics = Self.read { try await probe.metrics() }
+        async let models = Self.read { ProbeClient.singleModelID(try await probe.models()) }
+        let (sample, model) = await (metrics, models)
+        guard matchesInventory(observations) else { return nil }
+        return Details(metrics: sample, modelID: try? model.get(),
+                       modelRequiresAuthentication: model == .failure(.authentication))
     }
 
-    private static func readMetrics(_ probe: ProbeClient) async -> Result<Metrics, ProbeError> {
-        do { return .success(try await probe.metrics()) }
+    private static func read<Value: Sendable>(_ get: () async throws -> Value) async -> Result<Value, ProbeError> {
+        do { return .success(try await get()) }
         catch let error as ProbeError { return .failure(error) }
         catch { return .failure(.offline) }
     }

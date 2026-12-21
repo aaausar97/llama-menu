@@ -2,7 +2,7 @@ import Foundation
 
 struct MenuObservation: Equatable {
     enum Readout: Equatable {
-        case checking, unavailable, ambiguous, unsupported, stale
+        case checking, unavailable, ambiguous, unsupported, stale, authentication, notReported
         case live(Metrics, reset: Bool)
 
         var live: Metrics? { if case .live(let sample, _) = self { return sample }; return nil }
@@ -13,18 +13,21 @@ struct MenuObservation: Equatable {
             case .unavailable: return "unavailable"
             case .unsupported: return "not supported"
             case .stale: return "stale"
-            case .live: return "not reported"
+            case .authentication: return "authentication required"
+            case .notReported, .live: return "not reported"
             }
         }
     }
 
     private(set) var choice: ObservationChoice = .none
+    private(set) var health: Health?
     private var readout: Readout = .checking
     private var lastDetails: ContinuousClock.Instant?
     private var hadMetrics = false
     private var counts = Metrics()
     private static let totals: [WritableKeyPath<Metrics, Int?>] = [\.generated, \.promptTokens, \.decodes]
     private var model: String?
+    private var protectedModel = false
 
     func metrics(at now: ContinuousClock.Instant = .now) -> Readout {
         if readout.live != nil && !fresh(at: now) { return .stale }
@@ -36,14 +39,21 @@ struct MenuObservation: Equatable {
     }
 
     var modelID: String? { fresh() ? model : nil }
+    var modelRequiresAuthentication: Bool { fresh() && protectedModel }
+    var canCopy: Bool { health == .ready && fresh() }
 
     mutating func observe(_ choice: ObservationChoice, health: Health?, starting: Bool) {
         if choice != self.choice {
             self = MenuObservation()
             self.choice = choice
         }
+        self.health = health
         if choice == .ambiguous {
             readout = .ambiguous
+        } else if let selection = choice.selection, selection.ownedEndpoint == nil {
+            // A verified external socket can advertise public details without
+            // being ready. Health still gates the existing copy actions.
+            if lastDetails == nil { readout = .checking }
         } else if health == .ready && lastDetails == nil && !hadMetrics {
             readout = .checking
         } else if health != .ready {
@@ -56,7 +66,11 @@ struct MenuObservation: Equatable {
     mutating func receive(_ details: ObservationSelection.Details, at now: ContinuousClock.Instant = .now) {
         lastDetails = now
         model = details.modelID
+        protectedModel = details.modelRequiresAuthentication
+        let external = choice.selection.map { $0.ownedEndpoint == nil } ?? false
         switch details.metrics {
+        case .success(let sample) where external && sample == Metrics(): readout = .notReported
+        case .failure(.authentication) where external: readout = .authentication
         case .success(var sample):
             // llama.cpp's throughput gauges can still reflect the previous
             // counter epoch in the first sample after a reset.

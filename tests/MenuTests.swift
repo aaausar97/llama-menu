@@ -2,6 +2,42 @@ import Cocoa
 
 private struct ListenerChanged: Error {}
 
+private final class ExternalWire: URLProtocol {
+    typealias Reply = (Int, String)
+    private static let lock = NSLock()
+    private static var base: URL?
+    private static var replies: [String: Reply] = [:]
+
+    static func expect(at base: URL, metrics: Reply, models: Reply) {
+        lock.withLock {
+            precondition(replies.isEmpty, "previous external GETs were not made")
+            self.base = base
+            replies = ["metrics": metrics, "v1/models": models]
+        }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        let url = request.url!
+        let (code, body) = Self.lock.withLock {
+            guard let path = Self.replies.keys.first(where: { Self.base?.appending(path: $0) == url }),
+                  let reply = Self.replies.removeValue(forKey: path) else {
+                fatalError("unexpected external GET: \(url)")
+            }
+            return reply
+        }
+        precondition(request.httpMethod == "GET" && request.value(forHTTPHeaderField: "Authorization") == nil
+                     && request.value(forHTTPHeaderField: "Cookie") == nil, "external probe was not an anonymous GET")
+        let response = HTTPURLResponse(url: url, statusCode: code, httpVersion: nil,
+                                       headerFields: ["Set-Cookie": "fixture=1"])!
+        client!.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client!.urlProtocol(self, didLoad: Data(body.utf8))
+        client!.urlProtocolDidFinishLoading(self)
+    }
+}
+
 @MainActor
 private final class Menu: AppDelegate {
     var rendered: NSMenu?
@@ -55,9 +91,24 @@ private final class Menu: AppDelegate {
 
     var detailsKey: BackendKey?
     var detailsListener: Observation?
+    var useExternalWire = false
+    var rebindDuringDetails: Observation?
     override func fetchDetails(for selection: ObservationSelection, key: BackendKey?) async -> ObservationSelection.Details? {
         detailsKey = key
         detailsListener = selection.observation
+        if useExternalWire {
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [ExternalWire.self]
+            let observed = injected!.observations
+            let rebound = rebindDuringDetails
+            var before = true
+            return await selection.details(key: key, configuration: config) { owner in
+                precondition(owner == nil)
+                defer { before = false }
+                if !before, let rebound { return [rebound] }
+                return observed
+            }
+        }
         do {
             let sample = try await withCheckedThrowingContinuation { metricsRequests.append($0) }
             return .init(metrics: .success(sample), modelID: "fake-advertised-model")
@@ -70,6 +121,7 @@ private final class Menu: AppDelegate {
         }
     }
     var title: String { rendered?.items.first?.title ?? "" }
+    var primaryTitles: [String] { rendered?.items.map(\.title) ?? [] }
     var metricTitles: [String] {
         let advanced = rendered?.item(withTitle: "Advanced Settings")?.submenu
         return advanced?.items.first { $0.title.hasSuffix("Metrics") }?.submenu?.items.map(\.title) ?? []
@@ -109,7 +161,12 @@ struct MenuTests {
         precondition(state.metrics(at: resetAt + .seconds(2)) == .unsupported)
         state.receive(.init(metrics: .failure(.offline), modelID: nil), at: resetAt + .seconds(3))
         precondition(state.metrics(at: resetAt + .seconds(3)) == .stale)
-        print("PASS: monotonic sample expiry, prompt reset, zero values, unsupported and stale metrics")
+        let external = ObservationChoice([source], owner: nil, ownedEndpoint: nil)
+        state.observe(external, health: .ready, starting: false)
+        state.receive(.init(metrics: .success(before), modelID: "old-external"), at: .now - .seconds(12))
+        precondition(state.metrics() == .stale && state.modelID == nil && !state.canCopy,
+                     "expired external metrics or model ID remained visible or copyable")
+        print("PASS: monotonic sample and model expiry, prompt reset, zero values, unsupported and stale metrics")
     }
 
     @MainActor static func main() throws {
@@ -181,7 +238,8 @@ struct MenuTests {
         require(menu.title.contains("402") && menu.title.contains("127.0.0.1:11434"), "missing identified endpoint")
         let rows = menu.rendered!.items.filter { $0.title.contains("read-only") }
         precondition(rows.count == 3 && rows.allSatisfy { !$0.isEnabled && $0.action == nil })
-        precondition(menu.metricTitles.contains("Gen: ambiguous listener"))
+        let ambiguity = "Telemetry: ambiguous listeners (multiple or overlapping sockets)"
+        precondition(menu.primaryTitles.contains(ambiguity))
         precondition(menu.rendered?.item(withTitle: "Copy API Endpoint (/v1)")?.isEnabled == false &&
                      menu.rendered?.item(withTitle: "Copy Advertised Model ID")?.isEnabled == false)
         precondition(rows[1].title.contains("403") && rows[1].title.contains("unknown"))
@@ -515,6 +573,10 @@ struct MenuTests {
         precondition(!menu.modelLoaded && menu.metricsRequests.isEmpty)
         print("PASS: GUI preserves readiness during same-socket rechecks, clears it on failure or rebind, and ignores cancelled proof")
 
+        var modelReadoutFailures: [String] = []
+        func checkModelReadout(_ condition: Bool, _ message: String) {
+            if !condition { modelReadoutFailures.append(message) }
+        }
         guard let scratch = realpath(CommandLine.arguments[1], nil) else {
             fatalError("Could not canonicalize menu gateway fixture scratch parent: \(String(cString: strerror(errno)))")
         }
@@ -570,9 +632,18 @@ struct MenuTests {
         require(menu.metricsRequests.count == 1, "read-only listener was not sampled after the authenticated child stopped")
         precondition(menu.detailsListener == endpoint && menu.detailsKey == nil && menu.authRequests.isEmpty,
                      "read-only listener inherited the authenticated child's credential")
-        menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 1))
-        require(menu.metricTitles.contains("Gen: 1 tok/s"), "anonymous read-only observation did not render")
-        precondition(menu.title.contains("External (read-only)") && !menu.isRunning)
+        menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 1, promptRate: 27, generated: 35,
+                                                                      promptTokens: 81, decodes: 12, processing: 0))
+        let expectedReadout: Set<String> = ["Model: fake-advertised-model", "Gen: 1 tok/s", "Prompt: 27 tok/s",
+                                            "Generated: 35 tokens", "Prompt total: 81 tokens", "Processing: 0",
+                                            "Queued: not reported", "Decodes: 12"]
+        require(expectedReadout.isSubset(of: menu.rendered!.items.map(\.title)),
+                "verified ready external listener did not show model and measurements in the primary menu")
+        precondition(menu.title.contains("External (read-only)") && menu.title.hasSuffix(" — ready")
+                     && !menu.isRunning && !menu.modelLoaded)
+        for title in ["Stop Server", "Restart Server", "Unload Model"] {
+            precondition(menu.rendered?.item(withTitle: title)?.isEnabled == false)
+        }
         let loopback = "http://127.0.0.1:11434/v1"
         let expectedGateway = "https://node.example.ts.net:8443/v1"
         func apiItem() -> NSMenuItem { menu.rendered!.item(withTitle: apiTitle)! }
@@ -581,13 +652,27 @@ struct MenuTests {
         serveJSON = mapping
         let active = try advance(&forwarding)
         precondition(active == .forwarding && forwarding.lease.forwards)
+        menu.useExternalWire = true
+        ExternalWire.expect(at: socket.bind.url!, metrics: (401, ""), models: (200, #"{"data":[{"id":"current-public-model"}]}"#))
         menu.checkHealth()
-        require(menu.metricsRequests.count == 1, "protected external listener was not sampled anonymously")
+        let requiredAuth = "Metrics: authentication required (no key reused)"
+        require(menu.primaryTitles.contains(requiredAuth) && menu.title.hasSuffix(" — ready"),
+                "public health or gateway publication hid metrics authentication")
         precondition(menu.detailsKey == nil && menu.authRequests.isEmpty)
-        menu.metricsRequests.removeFirst().resume(throwing: ProbeError.authentication)
-        require(menu.metricTitles.contains("Gen: stale"), "gateway publication changed external readiness or metrics")
         expectCopy(apiItem(), expectedGateway)
         expectCopy(modelItem(), advertisedID)
+        checkModelReadout(menu.primaryTitles.contains("Model: current-public-model") &&
+                          !menu.primaryTitles.contains("Model: fixture/org-model:β"),
+                          "gateway snapshot replaced the current public model readout")
+
+        ExternalWire.expect(at: socket.bind.url!, metrics: (200, "llamacpp:requests_processing 2"), models: (403, ""))
+        menu.checkHealth()
+        require(menu.primaryTitles.contains("Processing: 2"), "gateway fixture did not refresh after models denied access")
+        let modelAuth = "Model ID: authentication required (no key reused)"
+        checkModelReadout(menu.primaryTitles.contains(modelAuth) && !menu.primaryTitles.contains { $0.hasPrefix("Model: ") },
+                          "gateway snapshot hid the public model endpoint's authentication status")
+        expectCopy(modelItem(), advertisedID)
+        menu.useExternalWire = false
 
         let oldGateway = apiItem(), oldGatewayModel = modelItem()
         gatewayNow += 400_000_000
@@ -614,8 +699,11 @@ struct MenuTests {
         menu.injected = Inventory(rows: [.init(observation: replacement, health: .ready)])
         menu.checkHealth()
         require(menu.metricsRequests.count == 1, "replacement listener was not sampled")
+        precondition(menu.primaryTitles.contains("Metrics: checking") &&
+                     !menu.primaryTitles.contains { $0.hasPrefix("Model: ") || $0.hasPrefix("Gen: ") },
+                     "replacement inherited the former listener's sample")
         menu.metricsRequests.removeFirst().resume(throwing: ProbeError.authentication)
-        require(menu.metricTitles.contains("Gen: unavailable"), "replacement inherited the former listener's sample")
+        require(menu.primaryTitles.contains(requiredAuth), "replacement did not report its own metrics status")
         rejectCopies(reboundAPI, reboundModel)
         expectCopy(apiItem(), loopback)
         precondition(!modelItem().isEnabled)
@@ -651,7 +739,9 @@ struct MenuTests {
 
         setenv("LLAMA_SERVER_HOST", "::1", 1)
         setenv("LLAMA_SERVER_PORT", "23456", 1)
-        let configured = Menu(preferences: defaults, clipboard: { _ in fatalError("unexpected copy") })
+        var configuredCopies: [String] = []
+        let configured = Menu(preferences: defaults, clipboard: { configuredCopies.append($0) })
+        configured.copyListenerIsCurrent = { $0.observation == endpoint }
         require(configured.serverURL == "http://[::1]:23456", "idle web chat ignored configured IPv6 address")
         let seed = try configured.editorArguments()
         let seeded = try LaunchCore.plan(.gui(configured.settings), model: "", custom: seed, environment: configured.launchEnvironment)
@@ -661,10 +751,164 @@ struct MenuTests {
         configured.checkHealth()
         require(configured.title.contains("[::1]:23456"), "fallback status ignored configured IPv6 address")
         require(configured.rendered?.item(withTitle: "Start Server")?.isEnabled == false, "occupied configured endpoint allowed start")
-        configured.injected = Inventory(rows: [.init(observation: endpoint, health: .loading)], fallback: .failed(.refused))
+        let unverified = "Telemetry: no verified loopback listener"
+        precondition(configured.primaryTitles.contains(unverified) && configured.detailsListener == nil)
+        configured.injected = Inventory(rows: [.init(observation: idle, health: nil)])
         configured.checkHealth()
-        require(configured.rendered?.item(withTitle: "Start Server")?.isEnabled == true, "different external endpoint blocked start")
-        require(configured.title.contains("127.0.0.1:11434"), "external inventory lost its actual endpoint")
-        print("PASS: GUI chat target, configured fallback status and independent external inventory")
+        require(configured.title.contains("no observed listener") && configured.primaryTitles.contains(unverified),
+                "process-only observation had no explanation")
+        precondition(configured.detailsListener == nil)
+        let distinct = Observation(runtime: idle.runtime, destination: separateBind, sockets: separate.sockets)
+        configured.injected = Inventory(rows: [.init(observation: endpoint, health: .ready),
+                                               .init(observation: distinct, health: .loading)])
+        configured.checkHealth()
+        require(configured.primaryTitles.contains(ambiguity), "distinct runtimes did not report ambiguity")
+        precondition(configured.detailsListener == nil)
+        var contested = endpoint
+        contested.contested = true
+        configured.injected = Inventory(rows: [.init(observation: contested, health: nil)])
+        configured.checkHealth()
+        require(configured.primaryTitles.contains(ambiguity), "a contested socket was eligible")
+        precondition(configured.detailsListener == nil)
+        let mapped = Bind(host: "::ffff:127.0.0.1", port: socket.bind.port)
+        let overlap = Observation(runtime: other, destination: mapped, sockets: [Listener(bind: mapped, generation: 8)])
+        configured.injected = Inventory(rows: [.init(observation: endpoint, health: .ready),
+                                               .init(observation: overlap, health: nil)])
+        configured.checkHealth()
+        require(configured.primaryTitles.contains(ambiguity), "an overlapping non-probeable socket did not veto")
+        precondition(configured.detailsListener == nil)
+
+        let remoteBind = Bind(host: "192.0.2.1", port: socket.bind.port)
+        let remote = Observation(runtime: other, destination: remoteBind, sockets: [Listener(bind: remoteBind, generation: 9)])
+        let wildcard = Bind(host: "0.0.0.0", port: socket.bind.port)
+        let wildcardEndpoint = Observation(runtime: other, destination: wildcard.destination,
+                                           sockets: [Listener(bind: wildcard, generation: 10)])
+        precondition(Bind(host: "127.example", port: 1234).url == nil)
+        func externalReport(_ source: Observation, _ health: Health) -> Inventory {
+            // The wildcard overlaps the remote bind on its own port, so use a
+            // different port for the non-probeable socket in that fixture.
+            let different = Bind(host: remoteBind.host, port: remoteBind.port + 1)
+            let nonProbeable = source == wildcardEndpoint
+                ? Observation(runtime: other, destination: different, sockets: [Listener(bind: different, generation: 11)])
+                : remote
+            return Inventory(rows: [.init(observation: nonProbeable, health: nil), .init(observation: source, health: health)],
+                             fallback: .failed(.refused))
+        }
+        configured.injected = externalReport(wildcardEndpoint, .loading)
+        configured.checkHealth()
+        require(configured.metricsRequests.count == 1 && configured.primaryTitles.contains("Metrics: checking"),
+                "a distinct non-probeable listener suppressed the verified wildcard or hid loading")
+        precondition(configured.detailsListener == wildcardEndpoint && configured.detailsKey == nil)
+        precondition(configured.primaryTitles.contains { $0.contains("0.0.0.0:11434") && $0.hasSuffix(" — loading") })
+        precondition(configured.rendered?.item(withTitle: "Start Server")?.isEnabled == true,
+                     "different external endpoint blocked start")
+        configured.metricsRequests.removeFirst().resume(throwing: ProbeError.http(503))
+        let unavailable = "Metrics: unavailable (request failed or response invalid)"
+        require(configured.primaryTitles.contains(unavailable), "loading hid a temporary metrics failure")
+
+        configured.useExternalWire = true
+        let models: ExternalWire.Reply = (200, #"{"data":[{"id":" public/fixture:β "}]}"#)
+        let modelRow = "Model: public/fixture:β"
+        let noMetrics = "Metrics: /metrics disabled or missing (use --metrics on your next manual launch)"
+        func pollWire(_ metrics: ExternalWire.Reply, _ models: ExternalWire.Reply, health: Health = .ready) {
+            configured.injected = externalReport(endpoint, health)
+            ExternalWire.expect(at: endpoint.destination!.url!, metrics: metrics, models: models)
+            configured.checkHealth()
+        }
+        pollWire((404, ""), models)
+        require(configured.primaryTitles.contains(noMetrics) && configured.primaryTitles.contains(modelRow),
+                "missing /metrics hid the independently public model ID")
+        precondition(configured.rendered?.item(withTitle: modelTitle)?.isEnabled == true)
+        for code in [401, 403] {
+            pollWire((code, ""), models)
+            require(configured.primaryTitles.contains(requiredAuth) && configured.primaryTitles.contains(modelRow),
+                    "public health obscured metrics authentication or public metadata")
+            precondition(!configured.primaryTitles.contains(noMetrics))
+            // Move to a different readout before the next poll so each status is observed.
+            pollWire((500, #"{"error":{"type":"not_supported_error"}}"#), models)
+            require(configured.primaryTitles.contains(noMetrics), "disabled /metrics did not suggest --metrics")
+        }
+        pollWire((200, "process_cpu_seconds_total 9"), models)
+        require(configured.primaryTitles.contains("Metrics: no llama.cpp measurements reported"),
+                "unrelated Prometheus data looked like a llama.cpp sample")
+        pollWire((200, "invalid metrics"), models)
+        require(configured.primaryTitles.contains(unavailable), "invalid metrics did not report unavailable")
+
+        let live: ExternalWire.Reply = (200, """
+            llamacpp:predicted_tokens_seconds 31
+            llamacpp:prompt_tokens_seconds 47
+            llamacpp:tokens_predicted_total 59
+            llamacpp:prompt_tokens_total 71
+            llamacpp:n_decode_total 83
+            llamacpp:requests_processing 0
+            llamacpp:requests_deferred 2
+            """)
+        pollWire(live, (403, ""), health: .failed(.authentication))
+        let liveTitles: Set<String> = ["Gen: 31 tok/s", "Prompt: 47 tok/s", "Generated: 59 tokens", "Prompt total: 71 tokens",
+                                      "Decodes: 83", "Processing: 0", "Queued: 2", modelAuth]
+        require(liveTitles.isSubset(of: configured.primaryTitles), "protected health or models hid public metrics")
+        precondition(!configured.primaryTitles.contains { $0.hasSuffix(" — ready") || $0 == modelRow })
+        precondition(configured.rendered?.item(withTitle: apiTitle)?.isEnabled == false && !configured.modelLoaded)
+        pollWire((503, ""), models, health: .loading)
+        require(configured.primaryTitles.contains("Metrics: stale") && configured.primaryTitles.contains(modelRow),
+                "temporary metrics failure retained rates or hid public model while loading")
+        precondition(!configured.primaryTitles.contains("Gen: 31 tok/s") &&
+                     configured.rendered?.item(withTitle: modelTitle)?.isEnabled == false)
+
+        pollWire(live, (200, #"{"data":[{"id":"unsafe\u202Etext"}]}"#))
+        require(configured.primaryTitles.contains("Gen: 31 tok/s"), "metrics never recovered")
+        precondition(!configured.primaryTitles.contains { $0.hasPrefix("Model: ") },
+                     "an unsafe advertised ID was rendered")
+        let prefix = String(repeating: "a", count: 76)
+        let longID = " \(prefix)e\u{301}-tail "
+        let largeGrapheme = "model-e" + String(repeating: "\u{301}", count: 200)
+        let exactLimit = prefix + "🐱"
+        for (rate, id, preview) in [(33, longID, prefix + "…"), (34, largeGrapheme, "model-…"), (35, exactLimit, exactLimit)] {
+            let data = try JSONEncoder().encode(["data": [["id": id]]])
+            pollWire((200, "llamacpp:predicted_tokens_seconds \(rate)"), (200, String(decoding: data, as: UTF8.self)))
+            require(configured.primaryTitles.contains("Gen: \(rate) tok/s"), "long ID fixture did not finish polling")
+            checkModelReadout(configured.primaryTitles.contains("Model: \(preview)"),
+                              "missing bounded model ID preview at a grapheme boundary (rate \(rate))")
+            invoke(configured.rendered!.item(withTitle: modelTitle)!)
+            require(configuredCopies.last?.utf8.elementsEqual(id.utf8) == true, "copy did not preserve the full advertised ID")
+        }
+        pollWire((200, "llamacpp:predicted_tokens_seconds 36"), (200, #"{"data":[{"id":"\#(longID)\n\u202E"}]}"#))
+        require(configured.primaryTitles.contains("Gen: 36 tok/s"), "unsafe long ID fixture did not finish polling")
+        checkModelReadout(!configured.primaryTitles.contains { $0.hasPrefix("Model: ") },
+                          "an unsafe long model ID was rendered")
+        pollWire((200, "llamacpp:predicted_tokens_seconds 32"), (200, #"{"data":[{"id":"a"},{"id":"b"}]}"#))
+        require(configured.primaryTitles.contains("Gen: 32 tok/s"), "partial metrics did not recover")
+        precondition(configured.primaryTitles.contains("Generated: not reported") &&
+                     !configured.primaryTitles.contains { $0.hasPrefix("Model: ") } &&
+                     configured.rendered?.item(withTitle: modelTitle)?.isEnabled == false)
+        configured.rebindDuringDetails = replacement
+        pollWire(live, models)
+        require(configured.primaryTitles.contains(unverified), "socket rebind during the GETs kept the old selection")
+        precondition(!configured.primaryTitles.contains { $0.hasSuffix(" — ready") || $0.hasPrefix("Gen: ") || $0 == modelRow })
+        precondition(configured.rendered?.item(withTitle: apiTitle)?.isEnabled == false)
+        configured.rebindDuringDetails = nil
+        configured.useExternalWire = false
+        configured.injected = externalReport(replacement, .ready)
+        configured.checkHealth()
+        require(configured.metricsRequests.count == 1, "replacement external poll did not start")
+        let cancelled = configured.metricsRequests.removeFirst()
+        precondition(configured.prepareToQuit { _ in exit(1) } == .terminateNow)
+        configured.injected = externalReport(endpoint, .ready)
+        configured.checkHealth()
+        require(configured.metricsRequests.count == 1, "cancelled external poll blocked its successor")
+        cancelled.resume(returning: Metrics(generationRate: 999))
+        tick()
+        configured.checkHealth()
+        tick()
+        precondition(configured.metricsRequests.count == 1 && configured.primaryTitles.contains("Metrics: checking") &&
+                     !configured.primaryTitles.contains { $0.hasPrefix("Model: ") || $0.hasPrefix("Gen: ") },
+                     "late external response escaped cancellation or released the successor poll")
+        configured.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 55))
+        require(configured.primaryTitles.contains("Gen: 55 tok/s"), "current external poll did not complete")
+        if !modelReadoutFailures.isEmpty {
+            for failure in modelReadoutFailures { print("FAIL: \(failure)") }
+            exit(1)
+        }
+        print("PASS: external selection, loading and partial public data, anonymous GETs, metrics failures, recovery and exact rebind/cancellation")
     }
 }

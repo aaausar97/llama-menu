@@ -33,7 +33,7 @@ Running local LLMs on macOS shouldn't be complicated. **llama-menu** gives you t
 - 🤖 Menu bar icon with live status: model name, generation speed, idle time
 - **Zero-config model management** — just drop `.gguf` files into `~/.models/`
 - **One-click model switching** — click any model in the menu to load it
-- **Live performance metrics** — real-time token throughput in status line + detailed metrics submenu
+- **Live performance metrics** — token throughput and counts for the app’s server or one verified external listener
 - **Seamless agent integration** — Pi, Claude Code, and other agents keep working when you swap models (inspired by llama-swap)
 - **Context Size** picker (4K–128K) — pop-out submenu
 - **KV Cache Type** picker (F16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL) — pop-out submenu
@@ -199,16 +199,18 @@ llama-menu displays the latest performance data from the selected listener:
 - `● ModelName loading...` — server starting
 - `○ Stopped` — no server
 
-**Metrics submenu** (Advanced → 📊 Metrics):
+**Metrics readout** (in Advanced → 📊 Metrics for the app’s server, next to the **External (read-only)** row for an external server):
 - `Gen: 33 tok/s` — generation throughput
 - `Prompt: 120 tok/s` — prompt processing throughput
 - `Prompt total` and `Generated` — prompt and generated token totals since the server's last reset
 - `Processing` and `Queued` — active processing and deferred requests, when reported
 - `Decodes` — total decode iterations, when reported
 
-The menu checks readiness every 5 seconds (more often during app startup). Rows show **This app** or **External (read-only)**, with PID, observed address and readiness. Metrics and copy actions use the app's launched listener, or the single identified external listener when the app isn't running a server. With multiple external listeners, you can still see their rows, but the menu does not guess which one to sample.
+The menu checks readiness every 5 seconds (more often during app startup). Rows show **This app** or **External (read-only)**, with PID, observed address and readiness. If the app has no running server, it samples one verified numeric loopback listener, including a wildcard that covers loopback. It does not sample process-only or unverified endpoints, or choose between multiple eligible or overlapping listeners. The app never takes control of an external server.
 
-Checks don't overlap. Metrics distinguish **checking**, **not supported**, **not reported**, **unavailable**, and **stale**. A reported zero is shown as zero. Stale numbers are hidden, including the rate in the menu status line. After a counter reset, new totals appear immediately and rates resume with the next valid sample.
+External telemetry uses anonymous, read-only GETs without redirects. The menu can show a single printable ID from the current public `/v1/models` response and any public measurements even if readiness or another route is unavailable. Long IDs are shortened with an ellipsis in the menu, not when copied. A gateway's authenticated startup snapshot is used only for its copy action, not for the live readout. Copy still requires a ready listener and rechecks its identity. If `/metrics` is disabled or missing, add `--metrics` the next time you launch the server manually. If it requires authentication, `--metrics` is not a substitute for credentials, and the menu does not reuse a key.
+
+Checks don't overlap. Missing measurements are not zero, but a reported zero is shown as zero. An unrelated Prometheus response doesn't supply llama.cpp measurements. Stale numbers are hidden, including the rate in the menu status line. After a counter reset, new totals appear immediately and rates resume with the next valid sample. Process-only observations show identity, not CPU, memory, uptime, or estimated token counts.
 
 ## Menu Bar App Usage
 
@@ -366,7 +368,7 @@ llama tailnet status     # Detect Tailscale; does not start exposure
 - `llama` and `models serve` share one CLI owner per user and home directory. Either launch command can replace that owner's server. `llama stop` and `llama restart` require a live CLI owner, even if `LLAMA_SERVER_BIN` has since changed. A small `llama-launch` supervisor runs only for the lifetime of the CLI child; it isn't an installed service.
 - `llama status` and `models list` show other local servers as **read-only**, alongside the CLI-owned PID, mode and RAM when available. `models current` prints just the model filename while the CLI owns a server; otherwise it reports endpoint status. Only the CLI supervisor supplies a local model filename or running marker.
 - The menu and CLI look for observable processes belonging to your user whose executable is named exactly `llama-server`. They show PIDs and actual TCP listeners, including non-default ports. Each controller also recognizes its own child under another executable name. A server controlled by the other interface is never adopted.
-- Health checks use numeric loopback only. Wildcard binds use `127.0.0.1` or `::1` in the same address family. Other binds, processes without visible listeners, and shared or changing endpoints can show **unknown**. A listener alone doesn't mean the server is ready. Metrics and copy actions require a ready, unambiguous listener, and copy actions recheck listener identity before writing.
+- Health checks use numeric loopback only. Wildcard binds use `127.0.0.1` or `::1` in the same address family. Other binds, processes without visible listeners, and shared or changing endpoints can show **unknown**. A listener alone doesn't mean the server is ready. External telemetry needs a verified, unambiguous listener; copy actions also require readiness and recheck listener identity before writing.
 - If no identified listener accounts for the configured loopback endpoint, an HTTP response there is **external/unverified**. Launch preflight checks the endpoint in the actual launch arguments, including Custom Flags: an occupied TCP port (even without HTTP) or an inconclusive check prevents starting. Health checks don't follow redirects or send credentials.
 - Replacements validate the launch plan first. If the endpoint changes, the new target is checked before stopping the owned child; a conflict leaves it running. The controller waits for the child to exit and checks the target again before launch. A busy controller, lost ownership or a three-second stop timeout blocks replacement; there's no forced kill. An interrupted stop can still finish, but won't start a replacement.
 - Once the supervisor confirms the child exited, use `llama start` or `models serve` again, even after a late stop.
@@ -508,7 +510,7 @@ Enable `--no-mmap` in Advanced Settings (workaround for a known Apple Silicon bu
 - Unload model when not in use (auto-unloads after 3 min idle)
 
 ### Metrics not showing
-- Make sure the server is started with `--metrics` flag (enabled by default)
+- If `/metrics` is disabled or missing, include `--metrics` on your next manual launch (the app’s generated launches already include it). This does not fix an authentication error.
 - In local mode, check the running endpoint's `/metrics` route (default: `curl http://127.0.0.1:11434/metrics`). In authenticated mode, an unauthenticated metrics request is expected to be refused.
 
 ## References

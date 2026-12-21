@@ -15,7 +15,8 @@ private final class FixtureMenu: AppDelegate {
 
     var titles: [String] { rendered?.items.map(\.title) ?? [] }
     var measurements: [String] {
-        rendered?.item(withTitle: "Advanced Settings")?.submenu?.item(withTitle: "📊 Metrics")?.submenu?.items.map(\.title) ?? []
+        if !isRunning { return titles }
+        return rendered?.item(withTitle: "Advanced Settings")?.submenu?.item(withTitle: "📊 Metrics")?.submenu?.items.map(\.title) ?? []
     }
 }
 
@@ -141,7 +142,7 @@ struct MenuObservability {
         try write(#"{"data":[{"id":"a"},{"id":"b"}]}"#, to: "MODELS_FILE")
         menu.checkHealth()
         try wait("stale metrics and disabled ambiguous model ID") {
-            menu.measurements.contains("Gen: stale") && !item(model).isEnabled
+            menu.measurements.contains(gui ? "Gen: stale" : "Metrics: stale") && !item(model).isEnabled
         }
         guard !menu.titles[0].contains("tok/s") else { throw Failure(message: "stale badge still live") }
         try verifyNoCopy(oldModel, item(model))
@@ -151,7 +152,8 @@ struct MenuObservability {
         try write(#"{"data":[{"id":false}]}"#, to: "MODELS_FILE")
         menu.checkHealth()
         try wait("unsupported metrics and malformed model payload") {
-            menu.measurements.contains("Gen: not supported") && !item(model).isEnabled
+            menu.measurements.contains(gui ? "Gen: not supported" :
+                "Metrics: /metrics disabled or missing (use --metrics on your next manual launch)") && !item(model).isEnabled
         }
         try verifyNoCopy(item(model))
 

@@ -2,6 +2,12 @@
 
 Keep the newest five dated entries here. See [README.md](README.md) for setup and checks.
 
+## 2026-12-20 — t_0d314793
+
+- A verified external listener now shows its public model ID and measurements next to its read-only row. The menu distinguishes ambiguous or unverified listeners, disabled metrics, authentication, and failed or stale samples. Public details do not establish readiness or confer control.
+- RSS, CPU and uptime remain out of scope: process-only rows show identity without additional cross-process sampling or implied token measurements.
+- The bounded offline menu tracer failed on the missing primary-menu readout before production changes (exit 1) and passed after the readout was added (exit 0).
+
 ## 2026-12-20 — t_479030b4 + t_2c33aac5 (observability integration)
 
 - The menu shows live metrics from one verified listener and copies its sanitized API URL or single advertised model ID. Ambiguity, stale data or listener replacement cannot supply an old copy value. For its authenticated child, the menu proves `/props` before sampling metrics and models with the launch key.
@@ -35,9 +41,3 @@ Keep the newest five dated entries here. See [README.md](README.md) for setup an
 - Readiness rework offline RED: exact `7c3907d` with the retained test-only GUI regression exited 1: `public health alone marked the authenticated GUI child ready or fetched metrics`.
 - Offline GREEN with network and Mach lookup denied: `LaunchCore`, `OwnedChild`, `ProbeTests --offline` (missing and wrong keys denied, correct key accepted, no key sent after ownership loss), `MenuTests` (same-socket reproof, failed proof, rebind and stale cancellation), and `build.sh` for both macOS 14 targets (`vtool` reported `minos 14.0`) passed.
 - The updated CLI auth integration fixture compiled and its Python parsed, but it was not run because no isolated macOS loopback namespace was available. Real Keychain, llama.cpp and the gateway were not exercised.
-
-## 2026-12-19 — t_b8b4516b
-
-- The GUI, `llama` and `models serve` share the validated loopback launch endpoint. A conflicting new target no longer stops the current child. See README for the environment and Custom Flags rules.
-- RED: core tests found missing Custom Flags endpoint pairs; wrapper tests showed default instead of configured IPv6 argv; the raw TCP collision allowed startup; the menu stopped its child before checking the new address. GREEN: `bash tests/check.sh` passed in a loopback-only sandbox on a disposable copy, including both builds, menu/editor endpoints, raw TCP collision rejection and preservation of the owned child.
-- Rework GREEN: focused sandboxed core and menu checks passed; both preset spellings are rejected, ordinary custom argv is preserved, and the running fake child is not stopped.

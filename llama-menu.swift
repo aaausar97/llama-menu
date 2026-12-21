@@ -162,13 +162,25 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if ownedCredential != nil && modelLoaded {
             menu.addItem(withTitle: "Auth: authenticated loopback backend", action: nil, keyEquivalent: "").isEnabled = false
         }
-        for title in endpointRows where title != statusTitle {
-            menu.addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
+        let showingExternal = child == nil && !changing && !endpointRows.isEmpty
+        let selectedRow = showingExternal ? observation.choice.selection.map {
+            Inventory.Row(observation: $0.observation, health: observation.health).externalTitle
+        } : nil
+        for title in endpointRows {
+            if title != statusTitle {
+                menu.addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
+            }
+            if title == selectedRow { addExternalTelemetry(metrics, to: menu) }
         }
         if let child, !endpointRows.contains(where: { $0.hasPrefix("This app  ") }), let ownedEndpoint {
             let status = child.stopping ? "stopping" : "checking readiness"
             menu.addItem(withTitle: "This app  PID: \(child.pid)  \(ownedEndpoint) — \(status)",
                          action: nil, keyEquivalent: "").isEnabled = false
+        }
+        if showingExternal && selectedRow == nil {
+            let reason = observation.choice == .ambiguous
+                ? "ambiguous listeners (multiple or overlapping sockets)" : "no verified loopback listener"
+            menu.addItem(withTitle: "Telemetry: \(reason)", action: nil, keyEquivalent: "").isEnabled = false
         }
         menu.addItem(NSMenuItem.separator())
 
@@ -252,26 +264,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let samplingItem = NSMenuItem(title: samplingTitle, action: nil, keyEquivalent: "")
         samplingItem.submenu = samplingMenu; adv.addItem(samplingItem)
 
-        // Metrics submenu
-        let metricsMenu = NSMenu(title: "Metrics")
-        if let selected = observation.choice.selection {
-            let source = selected.observation
-            metricsMenu.addItem(withTitle: "PID: \(source.runtime.pid)  \(source.address)", action: nil, keyEquivalent: "")
+        if !showingExternal {
+            let metricsMenu = NSMenu(title: "Metrics")
+            if let selected = observation.choice.selection {
+                let source = selected.observation
+                metricsMenu.addItem(withTitle: "PID: \(source.runtime.pid)  \(source.address)", action: nil, keyEquivalent: "")
+            }
+            addMeasurements(metrics, to: metricsMenu)
+            let metricsItem = NSMenuItem(title: "📊 Metrics", action: nil, keyEquivalent: "")
+            metricsItem.submenu = metricsMenu; adv.addItem(metricsItem)
         }
-        func measurement(_ label: String, _ value: String?, empty: String? = nil) {
-            metricsMenu.addItem(withTitle: "\(label): \(value ?? empty ?? metrics.emptyLabel)", action: nil, keyEquivalent: "")
-        }
-        let rateStatus: String?
-        if case .live(_, reset: true) = metrics { rateStatus = "checking after reset" } else { rateStatus = nil }
-        measurement("Gen", metrics.live?.generationRate.map { String(format: "%.0f tok/s", $0) }, empty: rateStatus)
-        measurement("Prompt", metrics.live?.promptRate.map { String(format: "%.0f tok/s", $0) }, empty: rateStatus)
-        measurement("Generated", metrics.live?.generated.map { "\($0) tokens" })
-        measurement("Prompt total", metrics.live?.promptTokens.map { "\($0) tokens" })
-        measurement("Processing", metrics.live?.processing.map(String.init))
-        measurement("Queued", metrics.live?.deferred.map(String.init))
-        measurement("Decodes", metrics.live?.decodes.map(String.init))
-        let metricsItem = NSMenuItem(title: "📊 Metrics", action: nil, keyEquivalent: "")
-        metricsItem.submenu = metricsMenu; adv.addItem(metricsItem)
 
         adv.addItem(NSMenuItem.separator())
         let cf = NSMenuItem(title: "Custom Flags...", action: #selector(customCmd), keyEquivalent: "e"); cf.target = self; adv.addItem(cf)
@@ -529,7 +531,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // Only a read-only listener can have a CLI association. Neither this
     // lookup nor the resulting URL is ever used by launch or probe code.
     private func copyAssociation() -> GatewayAssociation? {
-        guard !changing, child == nil, observation.fresh(),
+        guard !changing, child == nil, observation.canCopy,
               let source = observation.choice.selection, source.ownedEndpoint == nil else { return nil }
         return GatewayPublication.association(for: source.observation, home: launchEnvironment.env["HOME"] ?? launchEnvironment.home,
                                               now: gatewayClock)
@@ -554,7 +556,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func copyValue(_ kind: CopyKind, gateway: GatewayAssociation?) -> CopyValue? {
-        guard !changing, child?.stopping != true, observation.fresh(),
+        guard !changing, child?.stopping != true, observation.canCopy,
               let source = observation.choice.selection else { return nil }
         let text: String?
         switch kind {
@@ -566,6 +568,65 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             else { text = observation.modelID }
         }
         return text.map { CopyValue(kind: kind, source: source, gateway: gateway, text: $0) }
+    }
+
+    private func modelPreview(_ id: String) -> String? {
+        guard id.unicodeScalars.allSatisfy({
+            switch $0.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator: return false
+            default: return true
+            }
+        }) else { return nil }
+
+        let text = id.trimmingCharacters(in: .whitespaces)
+        let limit = 80
+        guard text.utf8.prefix(limit + 1).count > limit else { return text }
+        let ellipsis = "…"
+        let cutoff = text.utf8.index(text.utf8.startIndex, offsetBy: limit - ellipsis.utf8.count)
+        var end = text.startIndex
+        for boundary in text.indices {
+            guard boundary <= cutoff else { break }
+            end = boundary
+        }
+        return text[..<end] + ellipsis
+    }
+
+    private func addExternalTelemetry(_ metrics: MenuObservation.Readout, to menu: NSMenu) {
+        if let preview = observation.modelID.flatMap(modelPreview) {
+            menu.addItem(withTitle: "Model: \(preview)",
+                         action: nil, keyEquivalent: "").isEnabled = false
+        } else if observation.modelRequiresAuthentication {
+            menu.addItem(withTitle: "Model ID: authentication required (no key reused)",
+                         action: nil, keyEquivalent: "").isEnabled = false
+        }
+        let status: String
+        switch metrics {
+        case .live:
+            addMeasurements(metrics, to: menu)
+            return
+        case .unsupported: status = "/metrics disabled or missing (use --metrics on your next manual launch)"
+        case .authentication: status = "authentication required (no key reused)"
+        case .notReported: status = "no llama.cpp measurements reported"
+        case .unavailable: status = "unavailable (request failed or response invalid)"
+        default: status = metrics.emptyLabel
+        }
+        menu.addItem(withTitle: "Metrics: \(status)", action: nil, keyEquivalent: "").isEnabled = false
+    }
+
+    private func addMeasurements(_ metrics: MenuObservation.Readout, to menu: NSMenu) {
+        func measurement(_ label: String, _ value: String?, empty: String? = nil) {
+            menu.addItem(withTitle: "\(label): \(value ?? empty ?? metrics.emptyLabel)",
+                         action: nil, keyEquivalent: "").isEnabled = false
+        }
+        let rateStatus: String?
+        if case .live(_, reset: true) = metrics { rateStatus = "checking after reset" } else { rateStatus = nil }
+        measurement("Gen", metrics.live?.generationRate.map { String(format: "%.0f tok/s", $0) }, empty: rateStatus)
+        measurement("Prompt", metrics.live?.promptRate.map { String(format: "%.0f tok/s", $0) }, empty: rateStatus)
+        measurement("Generated", metrics.live?.generated.map { "\($0) tokens" })
+        measurement("Prompt total", metrics.live?.promptTokens.map { "\($0) tokens" })
+        measurement("Processing", metrics.live?.processing.map(String.init))
+        measurement("Queued", metrics.live?.deferred.map(String.init))
+        measurement("Decodes", metrics.live?.decodes.map(String.init))
     }
 
     private func addCopyItem(_ kind: CopyKind, gateway: GatewayAssociation?, to menu: NSMenu) {
@@ -665,7 +726,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
                 publish(result)
-                if let selection, result == .ready {
+                if let selection, child == nil || result == .ready {
                     let details = await fetchDetails(for: selection, key: key)
                     guard !Task.isCancelled, self.child === child else { return }
                     if child?.running == false { clearChild(); return }
@@ -675,8 +736,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         // Identity changed during the probes; neither readiness nor copy
                         // may inherit the result for the old listener.
                         observation.observe(.none, health: nil, starting: true)
+                        if child == nil, let row, let index = titles.firstIndex(of: row.externalTitle) {
+                            titles[index] = Inventory.Row(observation: row.observation, health: nil).externalTitle
+                        }
                         endpointRows = titles
-                        lastHealth = key == nil ? nil : notVerified
+                        lastHealth = child == nil ? report.fallback : (key == nil ? nil : notVerified)
                     }
                     updateMenu()
                     if details != nil || key != nil || attempt == attempts { return }

@@ -28,6 +28,9 @@ struct MenuObservation: Equatable {
     private static let totals: [WritableKeyPath<Metrics, Int?>] = [\.generated, \.promptTokens, \.decodes]
     private var model: String?
     private var protectedModel = false
+    // Public details can arrive while a listener is loading. Only details accepted
+    // in the current continuous ready phase may supply a local model copy value.
+    private var readyDetails = false
 
     func metrics(at now: ContinuousClock.Instant = .now) -> Readout {
         if readout.live != nil && !fresh(at: now) { return .stale }
@@ -41,6 +44,7 @@ struct MenuObservation: Equatable {
     var modelID: String? { fresh() ? model : nil }
     var modelRequiresAuthentication: Bool { fresh() && protectedModel }
     var canCopy: Bool { health == .ready && fresh() }
+    var copyableModelID: String? { readyDetails ? modelID : nil }
 
     mutating func observe(_ choice: ObservationChoice, health: Health?, starting: Bool) {
         if choice != self.choice {
@@ -48,6 +52,7 @@ struct MenuObservation: Equatable {
             self.choice = choice
         }
         self.health = health
+        if health != .ready { readyDetails = false }
         if choice == .ambiguous {
             readout = .ambiguous
         } else if let selection = choice.selection, selection.ownedEndpoint == nil {
@@ -65,6 +70,7 @@ struct MenuObservation: Equatable {
 
     mutating func receive(_ details: ObservationSelection.Details, at now: ContinuousClock.Instant = .now) {
         lastDetails = now
+        readyDetails = health == .ready
         model = details.modelID
         protectedModel = details.modelRequiresAuthentication
         let external = choice.selection.map { $0.ownedEndpoint == nil } ?? false

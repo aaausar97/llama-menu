@@ -5,6 +5,7 @@ Keep the newest five dated entries here. See [README.md](README.md) for setup an
 ## 2026-12-20 — t_0d314793
 
 - A verified external listener now shows its public model ID and measurements next to its read-only row. The menu distinguishes ambiguous or unverified listeners, disabled metrics, authentication, and failed or stale samples. Public details do not establish readiness or confer control.
+- A model ID advertised while a listener was loading stays visible but is not copyable. Local model copy needs details fetched and accepted under ready health in the current continuous ready phase; leaving ready or changing identity clears that gate, independent of the readout. Gateway copy and endpoint copy availability are unchanged. The headless menu fixture holds the ready details batch and, with the loading model and metrics still shown, checks the copy stays disabled and writes nothing until release. Before the fix it failed `loading model ID was copyable while ready details were held` (exit 133, trap); afterwards `tests/check.sh --offline` and `tests/tailnet.sh --gateway` exited 0.
 - RSS, CPU and uptime remain out of scope: process-only rows show identity without additional cross-process sampling or implied token measurements.
 - The bounded offline menu tracer failed on the missing primary-menu readout before production changes (exit 1) and passed after the readout was added (exit 0).
 

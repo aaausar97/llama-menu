@@ -89,6 +89,7 @@ private final class Menu: AppDelegate {
         return await super.proveAuthentication(for: observation, owner: owner, endpoint: endpoint, key: key)
     }
 
+    var advertisedModel = "fake-advertised-model"
     var detailsKey: BackendKey?
     var detailsListener: Observation?
     var useExternalWire = false
@@ -111,7 +112,7 @@ private final class Menu: AppDelegate {
         }
         do {
             let sample = try await withCheckedThrowingContinuation { metricsRequests.append($0) }
-            return .init(metrics: .success(sample), modelID: "fake-advertised-model")
+            return .init(metrics: .success(sample), modelID: advertisedModel)
         } catch is ListenerChanged {
             return nil
         } catch let error as ProbeError {
@@ -736,6 +737,47 @@ struct MenuTests {
         expectCopy(apiItem(), loopback)
         precondition(!modelItem().isEnabled)
         print("PASS: exact foreground Serve publishes credential-free HTTPS and one authenticated advertised ID; waiting, expiry, listener change, session replacement and lost ownership fail closed")
+
+        // A model advertised while the same socket was loading is public readout only. It
+        // becomes copyable after details fetched in the current ready phase are accepted.
+        func rejectUnavailableModel(_ message: String) {
+            let item = modelItem()
+            precondition(!item.isEnabled && item.representedObject == nil, message)
+            let before = copied
+            _ = (item.target as! NSObject).perform(item.action!, with: item)
+            tick()
+            precondition(copied == before && copyChecks.isEmpty, message)
+        }
+        func advertiseWhileLoading(_ id: String, rate: Int) {
+            menu.advertisedModel = id
+            menu.injected = Inventory(rows: [.init(observation: replacement, health: .loading)])
+            menu.checkHealth()
+            require(menu.metricsRequests.count == 1, "loading details fetch did not start")
+            menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: Double(rate)))
+            require(menu.primaryTitles.contains("Model: \(id)") && menu.primaryTitles.contains("Gen: \(rate) tok/s"),
+                    "loading model and metrics were not visible")
+            rejectUnavailableModel("loading model ID was copyable")
+        }
+        func holdReady(_ loading: String, _ loadingRate: Int, then ready: String, _ readyRate: Int) {
+            menu.injected = Inventory(rows: [.init(observation: replacement, health: .ready)])
+            menu.checkHealth()
+            // The held fetch is suspended inside the ready batch: health is already published.
+            require(menu.metricsRequests.count == 1, "held ready details fetch did not start")
+            precondition(menu.primaryTitles.contains { $0.hasPrefix("External (read-only)") && $0.hasSuffix(" — ready") })
+            precondition(menu.primaryTitles.contains("Model: \(loading)") && menu.primaryTitles.contains("Gen: \(loadingRate) tok/s"),
+                         "loading model or metrics disappeared while ready details were held")
+            rejectUnavailableModel("loading model ID was copyable while ready details were held")
+            menu.advertisedModel = ready
+            menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: Double(readyRate)))
+            require(menu.primaryTitles.contains("Model: \(ready)") && menu.primaryTitles.contains("Gen: \(readyRate) tok/s")
+                    && modelItem().isEnabled, "released ready details did not become copyable")
+            expectCopy(modelItem(), ready)
+        }
+        advertiseWhileLoading("loading-model", rate: 11)
+        holdReady("loading-model", 11, then: "ready-model", 22)
+        advertiseWhileLoading("reloading-model", rate: 33)
+        holdReady("reloading-model", 33, then: "latest-ready-model", 44)
+        print("PASS: external model copy waits for details fetched in the current ready phase while loading readout stays visible")
 
         setenv("LLAMA_SERVER_HOST", "::1", 1)
         setenv("LLAMA_SERVER_PORT", "23456", 1)

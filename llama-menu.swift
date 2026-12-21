@@ -565,7 +565,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             else { text = source.observation.destination?.url?.appending(path: "v1").absoluteString }
         case .modelID:
             if let gateway { text = gateway.modelID }
-            else { text = observation.modelID }
+            else { text = observation.copyableModelID }
         }
         return text.map { CopyValue(kind: kind, source: source, gateway: gateway, text: $0) }
     }

@@ -208,15 +208,61 @@ enum SamplingPreset: String, CaseIterable {
     private func decimal(_ value: Double) -> String { String(format: "%.2f", value) }
 }
 
+struct ModelTuning: Equatable {
+    static let contextSizes = [4096, 8192, 16384, 32768, 65536, 131072]
+    static let kvCacheTypes = ["f16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "iq4_nl"]
+    static let parallelChoices = [1, 2, 4]
+
+    var contextSize: Int
+    var batchSize: Int
+    var kvCacheType: String
+    var parallelSlots: Int?
+
+    static let fallback = ModelTuning(contextSize: LaunchCore.contextSize, batchSize: 2048,
+                                      kvCacheType: LaunchCore.kvCacheType, parallelSlots: nil)
+
+    var validated: ModelTuning? {
+        guard Self.contextSizes.contains(contextSize),
+              GUISettings.batchSizes.contains(batchSize),
+              Self.kvCacheTypes.contains(kvCacheType) else { return nil }
+        if let parallelSlots, !Self.parallelChoices.contains(parallelSlots) { return nil }
+        return self
+    }
+
+    var parallelLabel: String { parallelSlots.map(String.init) ?? "automatic" }
+}
+
+enum WorkloadPreset: String, CaseIterable {
+    case singleRequest, concurrentRequests
+
+    var tuning: ModelTuning {
+        switch self {
+        case .singleRequest:
+            return ModelTuning(contextSize: 16384, batchSize: 2048, kvCacheType: "q8_0", parallelSlots: 1)
+        case .concurrentRequests:
+            return ModelTuning(contextSize: 32768, batchSize: 2048, kvCacheType: "q8_0", parallelSlots: 2)
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .singleRequest: return "Single Request (16K, 2048, Q8_0, 1 slot)"
+        case .concurrentRequests: return "Concurrent Requests (32K, 2048, Q8_0, 2 slots)"
+        }
+    }
+}
+
 struct GUISettings {
     static let batchSizes = [512, 1024, 2048, 4096]
     private static let batchKey = "batchSize"
     private static let portKey = "serverPort"
+    private static let tuningProfilesKey = "modelTuningProfiles"
 
     private(set) var batchSize = 2048
     private(set) var serverPort = Bind.standard.port
     var contextSize = LaunchCore.contextSize
     var kvCacheType = LaunchCore.kvCacheType
+    var parallelSlots: Int?
     var useMlock = false
     var useHighPrio = false
     var useFlashAttn = true
@@ -232,6 +278,81 @@ struct GUISettings {
             settings.serverPort = port
         }
         return settings
+    }
+
+    static func load(for modelPath: String, defaults: UserDefaults = .standard) -> GUISettings {
+        var settings = load(from: defaults)
+        let path = normalizedModelPath(modelPath)
+        guard !path.isEmpty, let raw = profiles(from: defaults)[path] else { return settings }
+        guard let tuning = decodeProfile(raw)?.validated else {
+            settings.applyModelTuning(ModelTuning.fallback)
+            return settings
+        }
+        settings.applyModelTuning(tuning)
+        return settings
+    }
+
+    static func saveModelTuning(_ tuning: ModelTuning, for modelPath: String,
+                                defaults: UserDefaults = .standard) {
+        guard let tuning = tuning.validated else { return }
+        let path = normalizedModelPath(modelPath)
+        guard !path.isEmpty else { return }
+        var profiles = profiles(from: defaults)
+        profiles[path] = [
+            "contextSize": tuning.contextSize,
+            "batchSize": tuning.batchSize,
+            "kvCacheType": tuning.kvCacheType,
+            "parallelSlots": tuning.parallelSlots.map(String.init) ?? "automatic"
+        ]
+        defaults.set(profiles, forKey: tuningProfilesKey)
+    }
+
+    static func removeModelTuning(for modelPath: String, defaults: UserDefaults = .standard) {
+        let path = normalizedModelPath(modelPath)
+        guard !path.isEmpty else { return }
+        var profiles = profiles(from: defaults)
+        profiles.removeValue(forKey: path)
+        if profiles.isEmpty { defaults.removeObject(forKey: tuningProfilesKey) }
+        else { defaults.set(profiles, forKey: tuningProfilesKey) }
+    }
+
+    private static func normalizedModelPath(_ path: String) -> String {
+        guard !path.isEmpty else { return "" }
+        let expanded = (path as NSString).expandingTildeInPath
+        return URL(fileURLWithPath: expanded).standardizedFileURL.path
+    }
+
+    private static func profiles(from defaults: UserDefaults) -> [String: Any] {
+        defaults.object(forKey: tuningProfilesKey) as? [String: Any] ?? [:]
+    }
+
+    private static func decodeProfile(_ raw: Any) -> ModelTuning? {
+        guard let record = raw as? [String: Any],
+              let context = record["contextSize"] as? Int,
+              let batch = record["batchSize"] as? Int,
+              let cache = record["kvCacheType"] as? String else { return nil }
+        let parallel: Int?
+        if let value = record["parallelSlots"] as? String {
+            if value == "automatic" { parallel = nil }
+            else if let parsed = Int(value) { parallel = parsed }
+            else { return nil }
+        } else if let value = record["parallelSlots"] as? Int {
+            parallel = value
+        } else {
+            return nil
+        }
+        return ModelTuning(contextSize: context, batchSize: batch, kvCacheType: cache, parallelSlots: parallel)
+    }
+
+    mutating func applyModelTuning(_ tuning: ModelTuning) {
+        contextSize = tuning.contextSize
+        batchSize = tuning.batchSize
+        kvCacheType = tuning.kvCacheType
+        parallelSlots = tuning.parallelSlots
+    }
+
+    func modelTuning() -> ModelTuning {
+        ModelTuning(contextSize: contextSize, batchSize: batchSize, kvCacheType: kvCacheType, parallelSlots: parallelSlots)
     }
 
     mutating func selectBatchSize(_ size: Int, defaults: UserDefaults = .standard) {
@@ -254,6 +375,7 @@ struct GUISettings {
     mutating func reset(defaults: UserDefaults = .standard) {
         resetServerPort(defaults: defaults)
         defaults.removeObject(forKey: Self.batchKey)
+        defaults.removeObject(forKey: Self.tuningProfilesKey)
         self = GUISettings()
     }
 }
@@ -446,8 +568,10 @@ enum LaunchCore {
         if isLlama, let draftPath { args += draftArguments(draftPath) }
         let cache = gui?.kvCacheType ?? kvCacheType
         args += ["-ngl", "99", "--ctx-size", String(gui?.contextSize ?? contextSize)]
-        if let gui { args += ["--batch-size", String(gui.batchSize)] }
-        else if isLlama { args += ["--batch-size", "512"] }
+        if let gui {
+            args += ["--batch-size", String(gui.batchSize)]
+            if let slots = gui.parallelSlots { args += ["--parallel", String(slots)] }
+        } else if isLlama { args += ["--batch-size", "512"] }
         args += ["--threads", "8", "--cache-type-k", cache, "--cache-type-v", cache]
         if gui == nil { args += ["-fa", "auto"] }
         args += ["--jinja", "--metrics", "--sleep-idle-seconds", "180"]

@@ -21,7 +21,75 @@ struct LaunchCoreTests {
 
     static func main() throws {
         try checkResolversAndPlans(in: CommandLine.arguments[1])
+        try checkModelTuningProfiles(in: CommandLine.arguments[1])
         print("PASS: core profiles, GUI settings, draft and custom argv, quoting, resolver precedence and errors")
+    }
+
+    static func checkModelTuningProfiles(in root: String) throws {
+        let fm = FileManager.default
+        let suite = "LaunchCoreModelTuningTests.\(UUID().uuidString)"
+        let store = UserDefaults(suiteName: suite)!
+        defer { store.removePersistentDomain(forName: suite) }
+        let modelsA = root + "/models-a", modelsB = root + "/models-b"
+        try fm.createDirectory(atPath: modelsA, withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: modelsB, withIntermediateDirectories: true)
+        let name = "same.gguf"
+        for path in [modelsA + "/" + name, modelsB + "/" + name] {
+            try Data().write(to: URL(fileURLWithPath: path))
+        }
+        let environmentA = LaunchEnvironment(env: ["LLAMA_MODELS_DIR": modelsA, "LLAMA_SERVER_BIN": root + "/llama-server"],
+                                             home: root, cwd: root)
+        let environmentB = LaunchEnvironment(env: ["LLAMA_MODELS_DIR": modelsB, "LLAMA_SERVER_BIN": root + "/llama-server"],
+                                             home: root, cwd: root)
+        let tuningA = ModelTuning(contextSize: 4096, batchSize: 1024, kvCacheType: "f16", parallelSlots: 1)
+        let tuningB = ModelTuning(contextSize: 32768, batchSize: 2048, kvCacheType: "q4_0", parallelSlots: 4)
+        GUISettings.saveModelTuning(tuningA, for: environmentA.modelPath(name), defaults: store)
+        GUISettings.saveModelTuning(tuningB, for: environmentB.modelPath(name), defaults: store)
+
+        func argv(_ environment: LaunchEnvironment) throws -> [String] {
+            let settings = GUISettings.load(for: environment.modelPath(name), defaults: store)
+            return try LaunchCore.plan(.gui(settings), model: name, environment: environment).arguments
+        }
+        func values(_ args: [String]) -> [String] {
+            ["--ctx-size", "--batch-size", "--cache-type-k", "--cache-type-v", "--parallel"].map { flag in
+                guard let index = args.firstIndex(of: flag) else { return "automatic" }
+                return args[index + 1]
+            }
+        }
+        equal(values(try argv(environmentA)), ["4096", "1024", "f16", "f16", "1"], "model A generated tuning")
+        equal(values(try argv(environmentB)), ["32768", "2048", "q4_0", "q4_0", "4"], "model B generated tuning")
+        equal(values(try argv(environmentA)), ["4096", "1024", "f16", "f16", "1"], "model A restored after B")
+        let recreated = GUISettings.load(for: environmentA.modelPath(name), defaults: store)
+        equal(recreated.parallelSlots, 1, "recreated settings restore model A")
+        let cli = try LaunchCore.plan(.llama, model: name, environment: environmentA).arguments
+        equal(cli.contains("--parallel"), false, "CLI argv remains unchanged")
+        store.set(1024, forKey: "batchSize")
+        let unsaved = GUISettings.load(for: root + "/unprofiled.gguf", defaults: store)
+        equal(unsaved.batchSize, 1024, "legacy global batch is the untuned model fallback")
+        equal(unsaved.parallelSlots == nil, true, "untuned model keeps native automatic parallelism")
+        let normalized = URL(fileURLWithPath: modelsA + "/sub/../" + name).path
+        GUISettings.saveModelTuning(tuningA, for: normalized, defaults: store)
+        equal(GUISettings.load(for: modelsA + "/" + name, defaults: store).contextSize, 4096,
+              "profile keys use normalized absolute model paths")
+        let profilesKey = "modelTuningProfiles"
+        store.set([
+            URL(fileURLWithPath: modelsA + "/" + name).standardized.path: [
+                "contextSize": "bad", "batchSize": 1024, "kvCacheType": "f16", "parallelSlots": "1"
+            ],
+            URL(fileURLWithPath: modelsB + "/" + name).standardized.path: [
+                "contextSize": tuningB.contextSize, "batchSize": tuningB.batchSize,
+                "kvCacheType": tuningB.kvCacheType, "parallelSlots": "4"
+            ]
+        ], forKey: profilesKey)
+        let malformed = GUISettings.load(for: modelsA + "/" + name, defaults: store)
+        equal(malformed.modelTuning(), ModelTuning.fallback, "malformed tuning uses safe defaults")
+        equal(GUISettings.load(for: modelsB + "/" + name, defaults: store).contextSize, 32768,
+              "malformed profile does not discard unrelated valid profile")
+        var reset = GUISettings.load(from: store)
+        reset.reset(defaults: store)
+        equal(store.object(forKey: profilesKey) == nil && store.object(forKey: "batchSize") == nil,
+              true, "global reset clears profiles and legacy batch")
+        print("PASS: per-model tuning profiles distinguish model roots and restore after reload")
     }
 
     static func checkGUIPort(store: UserDefaults, model: String, environment: LaunchEnvironment) throws {

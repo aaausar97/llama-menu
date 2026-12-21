@@ -96,6 +96,28 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func ctx(_ v: Int) -> String { v >= 1024 ? "\(v/1024)K" : "\(v)" }
 
+    private var modelTuningEditable: Bool { !currentModel.isEmpty && customFlags.isEmpty }
+
+    private func loadedModelTuning(for model: String) -> ModelTuning {
+        GUISettings.load(for: launchEnvironment.modelPath(model), defaults: preferences).modelTuning()
+    }
+
+    private func displayedModelTuning() -> ModelTuning {
+        guard modelTuningEditable else { return settings.modelTuning() }
+        return loadedModelTuning(for: currentModel)
+    }
+
+    private func saveModelTuning(_ tuning: ModelTuning) {
+        guard modelTuningEditable, let tuning = tuning.validated else { return }
+        GUISettings.saveModelTuning(tuning, for: launchEnvironment.modelPath(currentModel), defaults: preferences)
+        settings.applyModelTuning(tuning)
+        updateMenu()
+    }
+
+    private func modelTuningSummary(_ tuning: ModelTuning) -> String {
+        return "Model tuning: Context \(ctx(tuning.contextSize)), Batch \(tuning.batchSize), KV \(tuning.kvCacheType.uppercased()), Parallel \(tuning.parallelLabel) — saved for next generated launch/restart"
+    }
+
     // ─── LIFECYCLE ───────────────────────────────────────────────────────────────
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -127,6 +149,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let next = try? configured.get()
         let canLaunch = self.canLaunch(to: next?.endpoint)
         let canSwitchModel = self.canLaunch(to: try? LaunchCore.guiEndpoint(settings, environment: launchEnvironment).endpoint)
+        let displayedTuning = displayedModelTuning()
         let metrics = observation.metrics()
         var endpointRows = self.endpointRows
         if !isRunning, let idleFallback, idleFallback.target == next?.endpoint,
@@ -205,6 +228,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Advanced submenu
         let adv = NSMenu(title: "Advanced Settings")
+        adv.autoenablesItems = false
         adv.addItem(toggleItem("Memory Lock", on: settings.useMlock, action: #selector(tMlock)))
         adv.addItem(toggleItem("High Priority", on: settings.useHighPrio, action: #selector(tPrio)))
         adv.addItem(toggleItem("Flash Attention", on: settings.useFlashAttn, action: #selector(tFA)))
@@ -212,30 +236,79 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Context Size submenu
         let ctxMenu = NSMenu(title: "Context Size")
-        for (label,val) in [("4K",4096),("8K",8192),("16K",16384),("32K",32768),("64K",65536),("128K",131072)] {
-            let item = NSMenuItem(title: label + (settings.contextSize == val ? " ✓" : ""), action: #selector(setCtx(_:)), keyEquivalent: "")
-            item.target = self; item.representedObject = val; ctxMenu.addItem(item)
+        ctxMenu.autoenablesItems = false
+        for val in ModelTuning.contextSizes {
+            let item = NSMenuItem(title: "\(ctx(val))" + (displayedTuning.contextSize == val ? " ✓" : ""),
+                                  action: #selector(setCtx(_:)), keyEquivalent: "")
+            item.target = self; item.representedObject = val; item.isEnabled = modelTuningEditable
+            ctxMenu.addItem(item)
         }
-        let ctxItem = NSMenuItem(title: "Context: \(ctx(settings.contextSize))", action: nil, keyEquivalent: "")
-        ctxItem.submenu = ctxMenu; adv.addItem(ctxItem)
+        let ctxItem = NSMenuItem(title: "Context: \(ctx(displayedTuning.contextSize))", action: nil, keyEquivalent: "")
+        ctxItem.submenu = ctxMenu; ctxItem.isEnabled = modelTuningEditable; adv.addItem(ctxItem)
 
-        // KV Cache submenu
+        // KV Cache
         let kvMenu = NSMenu(title: "KV Cache")
-        for (label,val) in [("F16","f16"),("Q8_0","q8_0"),("Q4_0","q4_0"),("Q4_1","q4_1"),("Q5_0","q5_0"),("Q5_1","q5_1"),("IQ4_NL","iq4_nl")] {
-            let item = NSMenuItem(title: label + (settings.kvCacheType == val ? " ✓" : ""), action: #selector(setKV(_:)), keyEquivalent: "")
-            item.target = self; item.representedObject = val; kvMenu.addItem(item)
+        kvMenu.autoenablesItems = false
+        for val in ModelTuning.kvCacheTypes {
+            let item = NSMenuItem(title: val.uppercased() + (displayedTuning.kvCacheType == val ? " ✓" : ""),
+                                  action: #selector(setKV(_:)), keyEquivalent: "")
+            item.target = self; item.representedObject = val; item.isEnabled = modelTuningEditable
+            kvMenu.addItem(item)
         }
-        let kvItem = NSMenuItem(title: "KV Cache: \(settings.kvCacheType)", action: nil, keyEquivalent: "")
-        kvItem.submenu = kvMenu; adv.addItem(kvItem)
+        let kvItem = NSMenuItem(title: "KV Cache: \(displayedTuning.kvCacheType.uppercased())", action: nil, keyEquivalent: "")
+        kvItem.submenu = kvMenu; kvItem.isEnabled = modelTuningEditable; adv.addItem(kvItem)
 
-        // Batch Size submenu
+        // Batch Size
         let batchMenu = NSMenu(title: "Batch Size")
+        batchMenu.autoenablesItems = false
         for val in GUISettings.batchSizes {
-            let item = NSMenuItem(title: "\(val)" + (settings.batchSize == val ? " ✓" : ""), action: #selector(setBatch(_:)), keyEquivalent: "")
-            item.target = self; item.representedObject = val; batchMenu.addItem(item)
+            let item = NSMenuItem(title: "\(val)" + (displayedTuning.batchSize == val ? " ✓" : ""),
+                                  action: #selector(setBatch(_:)), keyEquivalent: "")
+            item.target = self; item.representedObject = val; item.isEnabled = modelTuningEditable
+            batchMenu.addItem(item)
         }
-        let batchItem = NSMenuItem(title: "Batch Size: \(settings.batchSize)", action: nil, keyEquivalent: "")
-        batchItem.submenu = batchMenu; adv.addItem(batchItem)
+        let batchItem = NSMenuItem(title: "Batch Size: \(displayedTuning.batchSize)", action: nil, keyEquivalent: "")
+        batchItem.submenu = batchMenu; batchItem.isEnabled = modelTuningEditable; adv.addItem(batchItem)
+
+        // Parallel slots preserve llama-server's automatic default unless explicitly set.
+        let parallelMenu = NSMenu(title: "Parallel Slots")
+        parallelMenu.autoenablesItems = false
+        let automatic = NSMenuItem(title: "Automatic (native)" + (displayedTuning.parallelSlots == nil ? " ✓" : ""),
+                                   action: #selector(setParallel(_:)), keyEquivalent: "")
+        automatic.target = self; automatic.representedObject = "automatic"; automatic.isEnabled = modelTuningEditable
+        parallelMenu.addItem(automatic)
+        for slots in ModelTuning.parallelChoices {
+            let item = NSMenuItem(title: "\(slots) slot\(slots == 1 ? "" : "s")" +
+                                  (displayedTuning.parallelSlots == slots ? " ✓" : ""),
+                                  action: #selector(setParallel(_:)), keyEquivalent: "")
+            item.target = self; item.representedObject = slots; item.isEnabled = modelTuningEditable
+            parallelMenu.addItem(item)
+        }
+        let parallelItem = NSMenuItem(title: "Parallel: \(displayedTuning.parallelSlots.map { "\($0)" } ?? "Automatic (native)")",
+                                      action: nil, keyEquivalent: "")
+        parallelItem.submenu = parallelMenu; parallelItem.isEnabled = modelTuningEditable; adv.addItem(parallelItem)
+
+        if modelTuningEditable {
+            adv.addItem(withTitle: modelTuningSummary(displayedTuning), action: nil, keyEquivalent: "").isEnabled = false
+        } else {
+            let hint = !customFlags.isEmpty ? "Custom Flags supersede generated model tuning" :
+                "Choose a model before editing model tuning"
+            adv.addItem(withTitle: "Model tuning unavailable — \(hint)", action: nil, keyEquivalent: "").isEnabled = false
+        }
+
+        let workloadMenu = NSMenu(title: "Workload Presets")
+        workloadMenu.autoenablesItems = false
+        for preset in WorkloadPreset.allCases {
+            let item = NSMenuItem(title: preset.title, action: #selector(setWorkloadPreset(_:)), keyEquivalent: "")
+            item.target = self; item.representedObject = preset.rawValue; item.isEnabled = modelTuningEditable
+            workloadMenu.addItem(item)
+        }
+        let workloadItem = NSMenuItem(title: "Workload Presets", action: nil, keyEquivalent: "")
+        workloadItem.submenu = workloadMenu; workloadItem.isEnabled = modelTuningEditable
+        adv.addItem(workloadItem)
+        let revert = NSMenuItem(title: "Revert Model Tuning to Fallback", action: #selector(revertModelTuning), keyEquivalent: "")
+        revert.target = self; revert.isEnabled = modelTuningEditable
+        adv.addItem(revert)
 
         let portMenu = NSMenu(title: "Server Port")
         portMenu.autoenablesItems = false
@@ -347,11 +420,35 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func tFA() { settings.useFlashAttn.toggle(); if isRunning { restartServer() } else { updateMenu() } }
     @objc func toggleSpec() { useSpeculative.toggle(); if isRunning { restartServer() } else { updateMenu() } }
     @objc func pickDraft(_ s: NSMenuItem) { if let f = s.representedObject as? String { draftModel = f; updateMenu() } }
-    @objc func setCtx(_ s: NSMenuItem) { if let v = s.representedObject as? Int { settings.contextSize = v }; if isRunning { restartServer() } else { updateMenu() } }
-    @objc func setKV(_ s: NSMenuItem) { if let v = s.representedObject as? String { settings.kvCacheType = v }; if isRunning { restartServer() } else { updateMenu() } }
+    @objc func setCtx(_ s: NSMenuItem) {
+        guard let value = s.representedObject as? Int else { return }
+        var tuning = displayedModelTuning(); tuning.contextSize = value; saveModelTuning(tuning)
+    }
+    @objc func setKV(_ s: NSMenuItem) {
+        guard let value = s.representedObject as? String else { return }
+        var tuning = displayedModelTuning(); tuning.kvCacheType = value; saveModelTuning(tuning)
+    }
     @objc func setBatch(_ s: NSMenuItem) {
-        if let size = s.representedObject as? Int { settings.selectBatchSize(size, defaults: preferences) }
-        if isRunning { restartServer() } else { updateMenu() }
+        guard let value = s.representedObject as? Int else { return }
+        var tuning = displayedModelTuning(); tuning.batchSize = value; saveModelTuning(tuning)
+    }
+    @objc func setParallel(_ s: NSMenuItem) {
+        guard modelTuningEditable else { return }
+        var tuning = displayedModelTuning()
+        if let value = s.representedObject as? Int { tuning.parallelSlots = value }
+        else if (s.representedObject as? String) == "automatic" { tuning.parallelSlots = nil }
+        saveModelTuning(tuning)
+    }
+    @objc func setWorkloadPreset(_ s: NSMenuItem) {
+        guard let raw = s.representedObject as? String, let preset = WorkloadPreset(rawValue: raw) else { return }
+        saveModelTuning(preset.tuning)
+    }
+    @objc func revertModelTuning() {
+        guard modelTuningEditable else { return }
+        let modelPath = launchEnvironment.modelPath(currentModel)
+        GUISettings.removeModelTuning(for: modelPath, defaults: preferences)
+        settings.applyModelTuning(GUISettings.load(for: modelPath, defaults: preferences).modelTuning())
+        updateMenu()
     }
     @objc func setSamplingPreset(_ s: NSMenuItem) {
         if let p = s.representedObject as? String, let preset = SamplingPreset(rawValue: p) { settings.sampling = preset }
@@ -390,9 +487,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func editorArguments() throws -> [String] {
-        try LaunchCore.guiArguments(settings, modelPath: launchEnvironment.modelPath(currentModel),
-                                    draftPath: selectedDraft.map(launchEnvironment.modelPath),
-                                    custom: customFlags, environment: launchEnvironment)
+        var seed = settings
+        if customFlags.isEmpty && !currentModel.isEmpty {
+            seed.applyModelTuning(loadedModelTuning(for: currentModel))
+        }
+        return try LaunchCore.guiArguments(seed, modelPath: launchEnvironment.modelPath(currentModel),
+                                           draftPath: selectedDraft.map(launchEnvironment.modelPath),
+                                           custom: customFlags, environment: launchEnvironment)
     }
 
     @objc func customCmd() {
@@ -435,7 +536,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func launch(model: String, flags: [String]) {
         guard canReplace else { return }
         do {
-            let plan = try LaunchCore.plan(.gui(settings), model: model, draft: selectedDraft,
+            let generated = flags.isEmpty && !model.isEmpty
+            var launchSettings = settings
+            if generated {
+                launchSettings.applyModelTuning(loadedModelTuning(for: model))
+            }
+            let plan = try LaunchCore.plan(.gui(launchSettings), model: model, draft: selectedDraft,
                                            custom: flags, environment: launchEnvironment)
             if plan.endpoint == ownedEndpoint {
                 replace(plan, model: model, flags: flags)
@@ -488,6 +594,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 ownedCredential = plan.credential
                 currentModel = model
                 customFlags = flags
+                if flags.isEmpty, !model.isEmpty { settings.applyModelTuning(loadedModelTuning(for: model)) }
                 lastActivity = Date()
                 updateMenu()
                 schedulePoll(attempts: 60)

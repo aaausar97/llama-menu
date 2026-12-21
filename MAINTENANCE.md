@@ -2,6 +2,12 @@
 
 Keep the newest five dated entries here. See [README.md](README.md) for setup and checks.
 
+## 2026-12-20 — t_4d48c8ba (per-model tuning fallback consistency)
+
+- Unified generated-launch tuning, menu edits, and Custom Flags editor seeding around the same persisted per-model tuning source. Revert now removes only the selected model profile, then reloads that model via `GUISettings.load(for:..., defaults:...)`, preserving the displayed legacy batch fallback.
+- Added a focused regression in `MenuTests` for: revert to fallback + legacy batch `512` + context-only edit must persist `512` (not hardcoded `2048`), and kept model-tuning unavailable messaging prioritized to the Custom Flags hint whenever Custom Flags are set.
+- Offline RED was `context-only edit after revert lost displayed legacy batch fallback`; final GREEN: `tests/check.sh --offline` and `tests/tailnet.sh --gateway` exited 0.
+
 ## 2026-12-20 — t_d3f4cffc
 
 - **Advanced Settings → Server Port** saves the next-launch port, with a port-only reset to `11434`. Explicit local Custom Flags take precedence over `LLAMA_SERVER_PORT`, then the saved port; invalid environment values still block launch. The CLI ignores GUI preferences. Changing the selection does not interrupt the active listener or change the copied URL; use **Restart Server** to apply it. A rejected preflight leaves the current child running.
@@ -28,23 +34,3 @@ Keep the newest five dated entries here. See [README.md](README.md) for setup an
 
 - Direct HTTPS fails closed unless Tailscale reports `TUN: true` and one IPv4 and one IPv6 node address, each uniquely present on the same active point-to-point `utun` interface with a matching nonzero index and no extra Tailscale node-range addresses. It binds only the selected IP and interface and rechecks the topology before binding and before renewing each short forwarding lease. See the [README direct HTTPS rules](README.md#optional-foreground-tailnet-gateway-cli-owned-backend-only).
 - Host verification before bookkeeping: bounded `tests/tailnet.sh --gateway` RED (exit 1) on `7720eea6` production code plus the regression at `TUN: false`, then RED (exit 1) on IPv4-only status after the TUN gate but before the interface work. The focused check and `TMPDIR=scratch bash tests/check.sh --offline` both went GREEN (exit 0), including both builds and compile-only integration helpers. No live Tailscale, Caddy, Keychain, TLS, interface binding, or socket integration was exercised. The orchestrator will rerun checks on the exact commit.
-
-## 2026-12-20 — t_e2a3e6f5
-
-- Added read-only Tailscale detection and Serve config validation, plus an explicit foreground gateway for an authenticated CLI-owned loopback backend. It uses an already installed Caddy for all-route Basic auth. Direct mode requires supplied TLS credentials and must meet the [current README rules for topology, binding, and renewal](README.md#optional-foreground-tailnet-gateway-cli-owned-backend-only). The GUI and default local workflow are unchanged.
-- Serve is operator-owned: the CLI does not activate, alter or remove mappings and does not fall back to direct. The read-only check is not an atomic reservation or a reachability test; use an isolated/exclusively managed node and never reuse a stale Serve target. See README for teardown and owner smoke steps.
-- Fixture RED: `/bin/bash tests/tailnet.sh` exited 1 before `Tailnet.swift` existed and later caught Darwin accepting an IPv6 scope suffix. `/bin/bash tests/tailnet.sh --gateway` exited 1 before the gateway/relay existed, then passed the injected status, proxy and ownership policy fixtures.
-- Offline GREEN: `/bin/bash tests/tailnet.sh --check` passed the sandboxed core, child, probe, menu and tailnet fixtures. Both release binaries reported `minos 14.0`; discovery, shell and auth integration helpers compiled but their socket fixtures were not run. No live services or Keychain used. Caddy, Tailscale, Darwin socket ownership and HTTPS interoperability still need the isolated owner smoke test.
-
-## 2026-12-19 — t_dc16ab19
-
-- Generated launches no longer enable built-in tools or the MCP proxy; client function calling remains available. Custom Flags and inherited native defaults cannot override the managed launch policy. The stale standalone app executable was removed; build and setup still use the app bundle assets.
-- The opt-in is an authenticated loopback backend only. See README for Keychain provisioning, rotation and private HTTPS gateway requirements. The CLI verifies supervisor access to the key before stopping its previous child. No direct non-loopback bind or managed exposure.
-- RED (bounded runner, exit 1 each): `tests/check.sh` failed at `GUI default argv` with tools and MCP present; `tests/shell-launch.sh` failed `argv mismatch` with tools present; `tests/auth-launch.sh` accepted `LLAMA_SERVER_ALLOW_REMOTE=true` (exit 0) and the dummy logged the inherited native key.
-- During verification, the new supervisor entry inherited a blocked SIGTERM on a Swift executor thread. The full check failed with `Stop timed out`; the focused fixture confirmed `SIGTERM was blocked in the managed child`. The supervisor now starts on the main thread.
-- Before the readiness rework, bounded `tests/auth-launch.sh` and full `tests/check.sh` passed, including both macOS 14 builds and real loopback fixtures for credential rejection, output suppression and Bearer-protected metrics. `git diff --check` and `plutil -lint` for both plists passed. Sandbox-denied toolchain cache writes were nonfatal.
-- Fixtures verify launch and probe plumbing only. They do not exercise real Keychain access, live llama.cpp enforcement or a gateway. Owned metrics use observed socket identity; public health does not prove authentication.
-- Authenticated readiness and CLI status require `/props` to reject missing and invalid credentials and accept the configured key on the unchanged, uniquely owned launch socket. Unverified backends aren't labeled ready or sampled for menu metrics. A failed CLI startup proof requests supervisor stop and reap of the new child; the app leaves its child under Stop control. The proof covers `/props` only; the gateway must authenticate every forwarded route.
-- Readiness rework offline RED: exact `7c3907d` with the retained test-only GUI regression exited 1: `public health alone marked the authenticated GUI child ready or fetched metrics`.
-- Offline GREEN with network and Mach lookup denied: `LaunchCore`, `OwnedChild`, `ProbeTests --offline` (missing and wrong keys denied, correct key accepted, no key sent after ownership loss), `MenuTests` (same-socket reproof, failed proof, rebind and stale cancellation), and `build.sh` for both macOS 14 targets (`vtool` reported `minos 14.0`) passed.
-- The updated CLI auth integration fixture compiled and its Python parsed, but it was not run because no isolated macOS loopback namespace was available. Real Keychain, llama.cpp and the gateway were not exercised.

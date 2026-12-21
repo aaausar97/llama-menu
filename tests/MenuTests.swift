@@ -392,9 +392,194 @@ struct MenuTests {
         print("PASS: menu port edit/correction and resets, active/next port, verified copy, conflict-safe restart and authenticated loopback")
     }
 
+    @MainActor private static func checkModelTuningMenu(in root: String) throws {
+        let suite = "llama-menu-model-tuning-tests.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let modelA = "tuning-a.gguf", modelB = "tuning-b.gguf"
+        let modelAPath = root + "/" + modelA
+        let modelBPath = root + "/" + modelB
+        let log = root + "/tuning-events", fake = root + "/tuning-server"
+        for path in [modelAPath, modelBPath] { try Data().write(to: URL(fileURLWithPath: path)) }
+        try Data("""
+            #!/bin/bash
+            trap 'echo stop >> "\(log)"; exit' TERM
+            echo start >> "\(log)"
+            printf '%s\\n' "$@" >> "\(log)"
+            echo args-end >> "\(log)"
+            for ((i=0;i<300;i++)); do /bin/sleep .05; done
+            """.utf8).write(to: URL(fileURLWithPath: fake))
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake)
+        let menu = Menu(preferences: defaults)
+        menu.launchEnvironment = LaunchEnvironment(env: ["LLAMA_MODELS_DIR": root, "LLAMA_SERVER_BIN": fake], home: root)
+        func require(_ condition: @autoclosure () -> Bool, _ message: String) {
+            let deadline = Date().addingTimeInterval(2)
+            while !condition() {
+                if Date() >= deadline { print("FAIL: \(message)"); exit(1) }
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+            }
+        }
+        func respond(_ result: Health) {
+            require(menu.healthRequests.count == 1, "missing tuning fixture health request")
+            menu.healthRequests.removeFirst().resume(returning: result)
+        }
+        func invoke(_ item: NSMenuItem) {
+            _ = (item.target as! NSObject).perform(item.action!, with: item)
+        }
+        func advanced(_ title: String) -> NSMenuItem {
+            menu.rendered!.item(withTitle: "Advanced Settings")!.submenu!.item(withTitle: title)!
+        }
+        func hasAdvancedTitle(_ title: String) -> Bool {
+            menu.rendered?.item(withTitle: "Advanced Settings")?.submenu?.items.contains(where: { $0.title == title }) == true
+        }
+        func modelItem(_ model: String) -> NSMenuItem {
+            menu.rendered!.items.first { $0.representedObject as? String == model }!
+        }
+        func history() -> String { (try? String(contentsOfFile: log, encoding: .utf8)) ?? "" }
+        func launches() -> [[String]] {
+            let lines = history().split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            var groups: [[String]] = []
+            var i = 0
+            while i < lines.count {
+                guard lines[i] == "start" else { i += 1; continue }
+                i += 1
+                var args: [String] = []
+                var complete = false
+                while i < lines.count {
+                    let line = lines[i]
+                    if line == "args-end" {
+                        complete = true
+                        i += 1
+                        break
+                    }
+                    if line == "start" || line == "stop" {
+                        break
+                    }
+                    args.append(line)
+                    i += 1
+                }
+                if complete { groups.append(args) }
+            }
+            return groups
+        }
+        func flagValue(_ flag: String, in args: [String]) -> String? {
+            guard let index = args.firstIndex(of: flag), index + 1 < args.count else { return nil }
+            return args[index + 1]
+        }
+        func flagCount(_ flag: String, in args: [String]) -> Int {
+            args.filter { $0 == flag }.count
+        }
+        func requireLaunch(_ args: [String], ctx: String, batch: String, cache: String, parallel: String?,
+                           modelPath: String, label: String) {
+            require(flagValue("-m", in: args) == modelPath, "\(label): missing model path")
+            require(flagValue("--host", in: args) == "127.0.0.1" && flagCount("--host", in: args) == 1,
+                    "\(label): missing or duplicated --host")
+            require(flagValue("--port", in: args) == "11434" && flagCount("--port", in: args) == 1,
+                    "\(label): missing or duplicated --port")
+            require(flagValue("--ctx-size", in: args) == ctx && flagCount("--ctx-size", in: args) == 1,
+                    "\(label): wrong --ctx-size")
+            require(flagValue("--batch-size", in: args) == batch && flagCount("--batch-size", in: args) == 1,
+                    "\(label): wrong --batch-size")
+            require(flagValue("--cache-type-k", in: args) == cache && flagCount("--cache-type-k", in: args) == 1,
+                    "\(label): wrong --cache-type-k")
+            require(flagValue("--cache-type-v", in: args) == cache && flagCount("--cache-type-v", in: args) == 1,
+                    "\(label): wrong --cache-type-v")
+            if let parallel {
+                require(flagValue("--parallel", in: args) == parallel && flagCount("--parallel", in: args) == 1,
+                        "\(label): wrong --parallel")
+            } else {
+                require(flagCount("--parallel", in: args) == 0, "\(label): unexpected --parallel")
+            }
+            require(menu.authRequests.isEmpty, "\(label): tuning flow unexpectedly requested remote auth proof")
+        }
+
+        menu.updateMenu()
+        require(hasAdvancedTitle("Model tuning unavailable — Choose a model before editing model tuning"),
+                "fresh menu did not explain unavailable model tuning")
+        menu.customFlags = ["-m", modelAPath]
+        menu.updateMenu()
+        require(hasAdvancedTitle("Model tuning unavailable — Custom Flags supersede generated model tuning"),
+                "custom flags hint did not take priority without a selected model")
+        menu.customFlags = []
+        menu.updateMenu()
+
+        invoke(modelItem(modelA))
+        respond(.failed(.refused))
+        respond(.ready)
+        require(menu.metricsRequests.count == 1, "model A did not reach details")
+        menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 1))
+        require(menu.isRunning && menu.modelLoaded, "model A did not become ready")
+        let ownerA = menu.observedOwner
+        let endpointA = menu.serverURL
+        let before = history()
+
+        let presetA = advanced("Workload Presets").submenu!.item(withTitle: WorkloadPreset.concurrentRequests.title)!
+        invoke(presetA)
+        require(menu.settings.modelTuning() == WorkloadPreset.concurrentRequests.tuning &&
+                menu.isRunning && menu.observedOwner == ownerA && menu.serverURL == endpointA &&
+                history() == before, "A preset changed lifecycle, PID or endpoint")
+        let contextA = advanced("Context: 32K").submenu!.items.first { $0.title.hasPrefix("16K") }!
+        invoke(contextA)
+        require(menu.settings.contextSize == 16384 && menu.observedOwner == ownerA && history() == before,
+                "A context edit changed lifecycle or PID")
+
+        menu.customFlags = ["-m", modelAPath]
+        menu.updateMenu()
+        require(hasAdvancedTitle("Model tuning unavailable — Custom Flags supersede generated model tuning"),
+                "custom flags did not explain that generated tuning is bypassed")
+        menu.customFlags = []
+        menu.updateMenu()
+
+        invoke(menu.rendered!.item(withTitle: "Restart Server")!)
+        respond(.failed(.refused))
+        respond(.ready)
+        require(menu.metricsRequests.count == 1, "A restart did not request tuning details")
+        menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 2))
+        require(launches().count == 2, "A restart did not produce exactly one replacement launch")
+        requireLaunch(launches().last!, ctx: "16384", batch: "2048", cache: "q8_0", parallel: "2",
+                      modelPath: modelAPath, label: "model A explicit restart")
+
+        invoke(modelItem(modelB))
+        respond(.failed(.refused))
+        respond(.ready)
+        require(menu.metricsRequests.count == 1, "model B switch did not request details")
+        menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 3))
+        require(launches().count == 3, "switch to B did not produce a launch")
+        requireLaunch(launches().last!, ctx: "16384", batch: "2048", cache: "q8_0", parallel: nil,
+                      modelPath: modelBPath, label: "model B initial launch")
+
+        let presetB = advanced("Workload Presets").submenu!.item(withTitle: WorkloadPreset.singleRequest.title)!
+        let beforeB = history()
+        invoke(presetB)
+        require(menu.settings.modelTuning() == WorkloadPreset.singleRequest.tuning && history() == beforeB,
+                "B preset changed lifecycle unexpectedly")
+
+        defaults.set(512, forKey: "batchSize")
+        invoke(advanced("Revert Model Tuning to Fallback"))
+        require(advanced("Batch Size: 512").isEnabled, "revert did not restore displayed legacy batch fallback")
+        let contextAfterRevert = advanced("Context: 16K").submenu!.items.first { $0.title.hasPrefix("32K") }!
+        invoke(contextAfterRevert)
+        let persistedB = GUISettings.load(for: modelBPath, defaults: defaults).modelTuning()
+        require(persistedB.batchSize == 512 && persistedB.contextSize == 32768,
+                "context-only edit after revert lost displayed legacy batch fallback")
+
+        invoke(modelItem(modelA))
+        respond(.failed(.refused))
+        respond(.ready)
+        require(menu.metricsRequests.count == 1, "switch back to A did not request details")
+        menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 4))
+        require(launches().count == 4, "switch back to A did not produce a launch")
+        requireLaunch(launches().last!, ctx: "16384", batch: "2048", cache: "q8_0", parallel: "2",
+                      modelPath: modelAPath, label: "model A restored launch")
+
+        menu.stopServer()
+        print("PASS: model tuning controls are save-only, explicit restart applies tuning, and generated launches restore A→B→A profiles")
+    }
+
     @MainActor static func main() throws {
         checkObservationTimeline()
         try checkServerPort(in: CommandLine.arguments[1])
+        try checkModelTuningMenu(in: CommandLine.arguments[1])
         let events = CommandLine.arguments[1] + "/events"
         let server = CommandLine.arguments[1] + "/fake-server"
         setenv("LLAMA_SERVER_BIN", server, 1)

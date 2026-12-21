@@ -32,18 +32,19 @@ Running local LLMs on macOS shouldn't be complicated. **llama-menu** gives you t
 
 - 🤖 Menu bar icon with live status: model name, generation speed, idle time
 - **Zero-config model management** — just drop `.gguf` files into `~/.models/`
-- **One-click model switching** — click any model in the menu to load it
+- **One-click model switching** — click any model in the menu to launch/switch immediately
 - **Live performance metrics** — token throughput and counts for the app’s server or one verified external listener
 - **Seamless agent integration** — Pi, Claude Code, and other agents keep working when you swap models (inspired by llama-swap)
 - **Context Size** picker (4K–128K) — pop-out submenu
 - **KV Cache Type** picker (F16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL) — pop-out submenu
-- **Batch Size** picker (512, 1024, 2048, 4096) — pop-out submenu
+- **Per-model tuning** — Context, KV Cache, Batch Size, and Parallel Slots are saved by model path for the next generated launch/restart; **Revert Model Tuning to Fallback** restores that model to legacy defaults (including legacy global Batch fallback when no profile exists)
+- **Workload Presets** — quick snapshots for Single Request and Concurrent Requests, then fine-tune individual values
 - **Server Port** — save a loopback port for the next launch without interrupting a running server
 - **Memory Lock** and **High Priority** toggles (OFF by default)
 - **Flash Attention** toggle (ON by default)
 - **Speculative Decoding** — submenu with draft model selection
 - **Sampling Presets** — Standard, Reasoning, Creative, Structured modes
-- **Custom Flags** — edit llama-server arguments while keeping the listener on loopback
+- **Custom Flags** — edit replacement llama-server arguments while keeping the listener on loopback (supersedes generated model tuning while set)
 - **Unload Model** — stops server, frees RAM
 - **Open Web Chat** — opens the running app-owned server, or the configured loopback endpoint if stopped
 - **Refresh** — re-scans `~/.models/` for new files
@@ -226,7 +227,11 @@ Checks don't overlap. Missing measurements are not zero, but a reported zero is 
 ### Quick Settings (always visible in Advanced)
 - **Context Size** — pick 4K, 8K, 16K (default), 32K, 64K, 128K
 - **KV Cache** — pick F16, Q8_0 (default), Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL
-- **Batch Size** — pick 512, 1024, 2048 (default), or 4096. The app remembers this choice across launches for all models. **Reset to Defaults** clears it.
+- **Batch Size** — pick 512, 1024, 2048 (default), or 4096 for the selected model.
+- **Parallel Slots** — keep **Automatic (native)** for llama-server defaults, or save an explicit 1, 2, or 4 slots for the selected model. Total context is shared across active slots.
+- **Workload Presets** — save a complete tuning snapshot per selected model (Single Request or Concurrent Requests), then override Context/KV/Batch/Parallel individually. **Revert Model Tuning to Fallback** removes only the selected model profile.
+- Model tuning edits are **save-only**. They never stop/restart the server, change endpoint/auth/tools/exposure/custom flags, or mutate the running child. They apply on the next explicit generated **Start Server** or **Restart Server**.
+- Selecting a model row is itself a launch action (or launch+switch when already running).
 - **Server Port** — **Edit Server Port…** starts with the saved port and accepts ASCII digits for ports `1`–`65535`. **Reset Server Port to 11434** clears only the port; **Reset to Defaults** also clears it along with other settings. The submenu shows overrides and, when a different port is pending, the active managed port.
 - **Memory Lock** — toggle --mlock on/off (OFF by default)
 - **High Priority** — toggle --prio 2 on/off (OFF by default)

@@ -5,8 +5,8 @@ private final class FixtureMenu: AppDelegate {
     var rendered: NSMenu?
     var failure: String?
     var ownedListener: Observation?
-    override func inventory(childPID: pid_t?) async -> (RuntimeID?, Inventory) {
-        let (owner, report) = await super.inventory(childPID: childPID)
+    override func inventory(childPID: pid_t?, target: Bind?) async -> (RuntimeID?, Inventory) {
+        let (owner, report) = await super.inventory(childPID: childPID, target: target)
         ownedListener = report.preferred(owner)?.observation
         return (owner, report)
     }

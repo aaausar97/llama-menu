@@ -138,10 +138,10 @@ struct LaunchEnvironment {
 
     func modelPath(_ filename: String) -> String { child(modelsDirectory, filename) }
 
-    func endpoint() throws -> Bind {
+    func endpoint(defaultPort: UInt16 = Bind.standard.port) throws -> Bind {
         let host = try env["LLAMA_SERVER_HOST"].map { try Bind.loopbackHost($0, setting: "LLAMA_SERVER_HOST") }
         let port = try env["LLAMA_SERVER_PORT"].map { try Bind.tcpPort($0, setting: "LLAMA_SERVER_PORT") }
-        return Bind(host: host ?? Bind.standard.host, port: port ?? Bind.standard.port)
+        return Bind(host: host ?? Bind.standard.host, port: port ?? defaultPort)
     }
 
     func serverExecutable() throws -> String {
@@ -211,8 +211,10 @@ enum SamplingPreset: String, CaseIterable {
 struct GUISettings {
     static let batchSizes = [512, 1024, 2048, 4096]
     private static let batchKey = "batchSize"
+    private static let portKey = "serverPort"
 
     private(set) var batchSize = 2048
+    private(set) var serverPort = Bind.standard.port
     var contextSize = LaunchCore.contextSize
     var kvCacheType = LaunchCore.kvCacheType
     var useMlock = false
@@ -225,6 +227,10 @@ struct GUISettings {
         if let size = defaults.object(forKey: batchKey) as? Int, batchSizes.contains(size) {
             settings.batchSize = size
         }
+        if let text = defaults.object(forKey: portKey) as? String,
+           let port = try? Bind.tcpPort(text, setting: "Server Port") {
+            settings.serverPort = port
+        }
         return settings
     }
 
@@ -234,7 +240,19 @@ struct GUISettings {
         defaults.set(size, forKey: Self.batchKey)
     }
 
+    mutating func selectServerPort(_ text: String, defaults: UserDefaults = .standard) throws {
+        let port = try Bind.tcpPort(text, setting: "Server Port")
+        serverPort = port
+        defaults.set(String(port), forKey: Self.portKey)
+    }
+
+    mutating func resetServerPort(defaults: UserDefaults = .standard) {
+        serverPort = Bind.standard.port
+        defaults.removeObject(forKey: Self.portKey)
+    }
+
     mutating func reset(defaults: UserDefaults = .standard) {
+        resetServerPort(defaults: defaults)
         defaults.removeObject(forKey: Self.batchKey)
         self = GUISettings()
     }
@@ -268,10 +286,9 @@ enum LaunchCore {
 
     static func plan(_ profile: LaunchProfile, model: String, draft: String? = nil, custom: [String] = [],
                      environment: LaunchEnvironment = LaunchEnvironment()) throws -> LaunchPlan {
-        let configured = try environment.endpoint()
-        let mode = try environment.backendMode()
-        if case .gui = profile, !custom.isEmpty {
-            let (endpoint, model, host, port) = try customOptions(custom, defaultingTo: configured, mode: mode)
+        let resolved = try resolveEndpoint(profile, custom: custom, environment: environment)
+        let endpoint = resolved.endpoint
+        if let (model, host, port) = resolved.custom {
             // Put validated pairs first so they cannot be consumed as values. The
             // explicit model also keeps llama-server out of implicit router mode.
             let arguments = endpoint.arguments + custom[model...model + 1] + custom.indices.compactMap { i in
@@ -290,8 +307,8 @@ enum LaunchCore {
             draftPath = nil
         }
         return LaunchPlan(executable: try environment.serverExecutable(),
-                          arguments: arguments(profile, modelPath: modelPath, draftPath: draftPath, endpoint: configured),
-                          endpoint: configured, credential: try environment.credential(for: mode))
+                          arguments: arguments(profile, modelPath: modelPath, draftPath: draftPath, endpoint: endpoint),
+                          endpoint: endpoint, credential: try environment.credential(for: resolved.mode))
     }
 
     // The supervisor accepts only a generated CLI profile, including in auth mode.
@@ -311,10 +328,31 @@ enum LaunchCore {
                           credential: try environment.credential(for: mode))
     }
 
-    static func customEndpoint(_ arguments: [String], environment: LaunchEnvironment) throws -> Bind {
-        let endpoint = try environment.endpoint()
+    enum PortSource: String {
+        case gui = "GUI setting", environment = "LLAMA_SERVER_PORT", custom = "Custom Flags"
+    }
+
+    private typealias CustomIndices = (model: Int, host: Int?, port: Int?)
+
+    private static func resolveEndpoint(_ profile: LaunchProfile, custom: [String], environment: LaunchEnvironment)
+        throws -> (endpoint: Bind, source: PortSource, mode: BackendMode, custom: CustomIndices?) {
+        let settings: GUISettings?
+        if case .gui(let gui) = profile { settings = gui } else { settings = nil }
+        // Validate environment even when Custom Flags override both fields.
+        let endpoint = try environment.endpoint(defaultPort: settings?.serverPort ?? Bind.standard.port)
         let mode = try environment.backendMode()
-        return arguments.isEmpty ? endpoint : try customOptions(arguments, defaultingTo: endpoint, mode: mode).0
+        let source: PortSource = environment.env["LLAMA_SERVER_PORT"] == nil ? .gui : .environment
+        if settings != nil, !custom.isEmpty {
+            let (resolved, model, host, port) = try customOptions(custom, defaultingTo: endpoint, mode: mode)
+            return (resolved, port == nil ? source : .custom, mode, (model, host, port))
+        }
+        return (endpoint, source, mode, nil)
+    }
+
+    static func guiEndpoint(_ settings: GUISettings, custom: [String] = [], environment: LaunchEnvironment)
+        throws -> (endpoint: Bind, source: PortSource) {
+        let resolved = try resolveEndpoint(.gui(settings), custom: custom, environment: environment)
+        return (resolved.endpoint, resolved.source)
     }
 
     private static func customOptions(_ args: [String], defaultingTo fallback: Bind, mode: BackendMode) throws -> (Bind, Int, Int?, Int?) {
@@ -384,9 +422,13 @@ enum LaunchCore {
 
     // Also used to seed the editor, which need not have a main model or server yet.
     static func guiArguments(_ settings: GUISettings, modelPath: String, draftPath: String? = nil,
-                             endpoint: Bind = .standard) -> [String] {
+                             custom: [String] = [], environment: LaunchEnvironment) throws -> [String] {
+        let resolved = try resolveEndpoint(.gui(settings), custom: custom, environment: environment)
+        guard resolved.mode == .local else {
+            throw LaunchFailure("Custom Flags are unavailable with an authenticated loopback backend. Use generated settings instead.")
+        }
         let existingDraft = draftPath.flatMap { isRegularFile($0) ? $0 : nil }
-        return arguments(.gui(settings), modelPath: modelPath, draftPath: existingDraft, endpoint: endpoint)
+        return arguments(.gui(settings), modelPath: modelPath, draftPath: existingDraft, endpoint: resolved.endpoint)
     }
 
     private static func arguments(_ profile: LaunchProfile, modelPath: String, draftPath: String?, endpoint: Bind) -> [String] {

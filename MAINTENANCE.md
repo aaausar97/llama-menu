@@ -2,6 +2,12 @@
 
 Keep the newest five dated entries here. See [README.md](README.md) for setup and checks.
 
+## 2026-12-20 — t_d3f4cffc
+
+- **Advanced Settings → Server Port** saves the next-launch port, with a port-only reset to `11434`. Explicit local Custom Flags take precedence over `LLAMA_SERVER_PORT`, then the saved port; invalid environment values still block launch. The CLI ignores GUI preferences. Changing the selection does not interrupt the active listener or change the copied URL; use **Restart Server** to apply it. A rejected preflight leaves the current child running.
+- Sandbox RED: `tests/check.sh --offline` exited 1 at “saved GUI port selected in generated launch” (`11434` instead of `8001`); the menu fixture then exited 1 at “Advanced Settings lacks editable Server Port and dedicated reset.” Final GREEN: `tests/check.sh --offline` and `tests/tailnet.sh --gateway` exited 0 with a physical scratch `TMPDIR`.
+- Headless fixtures drove edit/correction, resets, pending and active ports, and verified copy before and after an explicit restart from `11434` to `8001`. Injected availability and auth proofs covered collision refusal and an authenticated loopback launch with a dummy key. Both app/CLI builds and integration helpers compiled; no normal app launch, live Keychain or servers, or socket integration was exercised.
+
 ## 2026-12-20 — t_0d314793
 
 - A verified external listener now shows its public model ID and measurements next to its read-only row. The menu distinguishes ambiguous or unverified listeners, disabled metrics, authentication, and failed or stale samples. Public details do not establish readiness or confer control.

@@ -68,7 +68,9 @@ private final class Menu: AppDelegate {
     var contested = false
     var observed: Bind = .standard
     var observedOwner: RuntimeID?
-    override func inventory(childPID: pid_t?) async -> (RuntimeID?, Inventory) {
+    var inventoryTarget: Bind?
+    override func inventory(childPID: pid_t?, target: Bind?) async -> (RuntimeID?, Inventory) {
+        inventoryTarget = target
         if let injected { return (nil, injected) }
         let owner = childPID.flatMap(RuntimeID.read)
         observedOwner = owner
@@ -129,6 +131,28 @@ private final class Menu: AppDelegate {
     }
 }
 
+@MainActor
+private extension NSAlert {
+    static var portFixture: ((NSAlert) -> NSApplication.ModalResponse)?
+
+    @objc dynamic func runPortFixture() -> Int {
+        if let fixture = Self.portFixture { return fixture(self).rawValue }
+        return runPortFixture()
+    }
+
+    static func withPortFixture(_ response: @escaping (NSAlert) -> NSApplication.ModalResponse, run: () -> Void) {
+        let original = class_getInstanceMethod(NSAlert.self, #selector(NSAlert.runModal))!
+        let replacement = class_getInstanceMethod(NSAlert.self, #selector(runPortFixture))!
+        method_exchangeImplementations(original, replacement)
+        portFixture = response
+        defer {
+            portFixture = nil
+            method_exchangeImplementations(original, replacement)
+        }
+        run()
+    }
+}
+
 @main
 struct MenuTests {
     private static func checkObservationTimeline() {
@@ -170,8 +194,207 @@ struct MenuTests {
         print("PASS: monotonic sample and model expiry, prompt reset, zero values, unsupported and stale metrics")
     }
 
+    @MainActor private static func checkServerPort(in root: String) throws {
+        let suite = "llama-menu-port-tests.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(512, forKey: "batchSize")
+        let log = root + "/port-events", fake = root + "/port-server", model = "port-test.gguf"
+        let dummy = "fixture_only_Port_Backend_0123456789"
+        try Data("""
+            #!/bin/bash
+            trap 'echo stopped >> "\(log)"; exit' TERM
+            echo started >> "\(log)"
+            printf '%s\\n' "$@" >> "\(log)"
+            if [[ "$LLAMA_API_KEY" == "\(dummy)" ]]; then echo keyed >> "\(log)"; fi
+            for ((i=0;i<300;i++)); do /bin/sleep .05; done
+            """.utf8).write(to: URL(fileURLWithPath: fake))
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake)
+        try Data().write(to: URL(fileURLWithPath: root + "/" + model))
+
+        var copied: [String] = []
+        let menu = Menu(preferences: defaults, clipboard: { copied.append($0) })
+        menu.launchEnvironment = LaunchEnvironment(env: ["LLAMA_MODELS_DIR": root, "LLAMA_SERVER_BIN": fake], home: root)
+        menu.copyListenerIsCurrent = { $0.observation == menu.detailsListener }
+        defer { menu.copyListenerIsCurrent = { _ in false } }
+        let api = "Copy API Endpoint (/v1)"
+        func require(_ condition: @autoclosure () -> Bool, _ message: String) {
+            let deadline = Date().addingTimeInterval(2)
+            while !condition() {
+                if Date() >= deadline { print("FAIL: \(message)"); exit(1) }
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+            }
+        }
+        func invoke(_ item: NSMenuItem) {
+            _ = (item.target as! NSObject).perform(item.action!, with: item)
+        }
+        func advanced(_ title: String) -> NSMenuItem? {
+            menu.rendered?.item(withTitle: "Advanced Settings")?.submenu?.item(withTitle: title)
+        }
+        func portMenu() -> NSMenu? {
+            menu.rendered?.item(withTitle: "Advanced Settings")?.submenu?.items
+                .first(where: { $0.title.hasPrefix("Server Port:") })?.submenu
+        }
+        func respond(_ result: Health) {
+            require(menu.healthRequests.count == 1, "missing or stacked port fixture probe")
+            menu.healthRequests.removeFirst().resume(returning: result)
+        }
+        func sample(_ rate: Double) {
+            require(menu.metricsRequests.count == 1, "no metrics at launched port")
+            menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: rate))
+            require(menu.title.contains("\(Int(rate)) tok/s"), "missing port fixture metrics")
+        }
+        func copy(_ expected: String) {
+            let before = copied.count
+            let item = menu.rendered!.item(withTitle: api)!
+            require(item.isEnabled, "owned copy disabled")
+            invoke(item)
+            require(copied.count == before + 1 && copied.last == expected, "copy did not use the verified owned port")
+        }
+        func history() -> String { (try? String(contentsOfFile: log, encoding: .utf8)) ?? "" }
+
+        menu.updateMenu()
+        require(portMenu()?.item(withTitle: "Edit Server Port…")?.isEnabled == true &&
+                portMenu()?.item(withTitle: "Reset Server Port to 11434")?.isEnabled == true,
+                "Advanced Settings lacks editable Server Port and dedicated reset")
+        let modelItem = menu.rendered!.items.first { $0.representedObject as? String == model }!
+        invoke(modelItem)
+        respond(.failed(.refused))
+        respond(.ready)
+        sample(31)
+        let original = menu.observedOwner!
+        let before = history()
+        copy("http://127.0.0.1:11434/v1")
+
+        // Keep an existing details poll in flight while entering invalid and valid input.
+        menu.checkHealth()
+        respond(.ready)
+        require(menu.metricsRequests.count == 1, "missing in-flight owned details before port edit")
+        var entries = ["+8001", "8001"]
+        NSAlert.withPortFixture({ alert in
+            let field = alert.accessoryView as! NSTextField
+            if entries.count == 2 {
+                require(field.stringValue == "11434", "port dialog did not prefill the saved port")
+            } else {
+                require(alert.informativeText.contains("ASCII decimal port from 1 to 65535") &&
+                        field.stringValue == "+8001", "invalid edit did not explain the error and permit correction")
+                require(defaults.object(forKey: "serverPort") == nil && menu.serverURL == "http://127.0.0.1:11434" &&
+                        RuntimeID.read(original.pid) == original && history() == before, "invalid edit mutated settings or runtime")
+            }
+            field.stringValue = entries.removeFirst()
+            return .alertFirstButtonReturn
+        }, run: { invoke(portMenu()!.item(withTitle: "Edit Server Port…")!) })
+        require(entries.isEmpty && defaults.string(forKey: "serverPort") == "8001", "corrected port was not persisted")
+        require(menu.modelLoaded && menu.observedOwner == original && RuntimeID.read(original.pid) == original &&
+                menu.serverURL == "http://127.0.0.1:11434" && menu.inventoryTarget == .standard &&
+                history() == before && menu.healthRequests.isEmpty,
+                "saving changed the running child, health or endpoint")
+        require(portMenu()?.items.contains { $0.title.contains("Active managed port: 11434") && $0.title.contains("Restart Server") } == true,
+                "pending port did not distinguish the active port or give restart guidance")
+        sample(32)
+        copy("http://127.0.0.1:11434/v1")
+
+        let target = Bind(host: "127.0.0.1", port: 8001)
+        do {
+            // This scratch child never listens; an injected availability result
+            // represents its occupied TCP port without using sockets.
+            let occupant = try OwnedChild(.init(executable: "/bin/sleep", arguments: ["8"], endpoint: target))
+            let occupantPID = occupant.pid
+            invoke(menu.rendered!.item(withTitle: "Restart Server")!)
+            respond(.failed(.authentication))
+            require(menu.checkedEndpoint == target && menu.alert.contains("127.0.0.1:8001") && menu.alert.contains("occupied") &&
+                    menu.modelLoaded && RuntimeID.read(original.pid) == original && history() == before &&
+                    occupant.running && occupant.pid == occupantPID, "port conflict replaced or signalled a child")
+            copy("http://127.0.0.1:11434/v1")
+            try occupant.requestStop()
+            require(!occupant.running && occupant.reaped, "scratch occupant did not exit during fixture cleanup")
+        }
+
+        invoke(menu.rendered!.item(withTitle: "Restart Server")!)
+        respond(.failed(.refused))
+        respond(.failed(.refused))
+        menu.observed = target
+        respond(.ready)
+        sample(33)
+        require(menu.observedOwner != original && history().contains("stopped\nstarted\n") &&
+                history().contains("started\n-m\n\(root)/\(model)\n--host\n127.0.0.1\n--port\n8001\n"),
+                "explicit restart did not replace the child with generated argv at 8001")
+        copy("http://127.0.0.1:8001/v1")
+
+        menu.stopServer()
+        require(!menu.isRunning, "port fixture child did not stop")
+        require(menu.serverURL == "http://127.0.0.1:8001" &&
+                menu.rendered?.item(withTitle: api)?.isEnabled == false,
+                "idle fallback did not use saved port or made an unverified port copyable")
+        invoke(menu.rendered!.item(withTitle: "Refresh")!)
+        respond(.ready)
+        require(menu.title.contains("127.0.0.1:8001") && menu.inventoryTarget == target,
+                "refreshed fallback health did not use saved port")
+
+        let reloaded = Menu(preferences: UserDefaults(suiteName: suite)!, clipboard: { _ in })
+        reloaded.launchEnvironment = menu.launchEnvironment
+        require(reloaded.serverURL == "http://127.0.0.1:8001" && reloaded.settings.batchSize == 512, "port or batch lost on reload")
+
+        menu.launchEnvironment.env["LLAMA_SERVER_PORT"] = "8002"
+        menu.updateMenu()
+        require(portMenu()?.items.contains { $0.title.contains("8002") && $0.title.contains("LLAMA_SERVER_PORT") } == true &&
+                menu.serverURL == "http://127.0.0.1:8002" && !menu.title.contains("127.0.0.1:8001"),
+                "environment override not previewed or old fallback status remained")
+        menu.customFlags = ["-m", root + "/" + model, "--port", "8003"]
+        menu.updateMenu()
+        let seed = try menu.editorArguments()
+        require(portMenu()?.items.contains { $0.title.contains("8003") && $0.title.contains("Custom Flags") } == true &&
+                menu.serverURL == "http://127.0.0.1:8003" && seed.prefix(6).suffix(2) == ["--port", "8003"],
+                "custom port disagreed across preview, editor and idle fallback")
+        menu.customFlags = []
+        menu.launchEnvironment.env.removeValue(forKey: "LLAMA_SERVER_PORT")
+        menu.launchEnvironment.env["LLAMA_SERVER_ALLOW_REMOTE"] = "1"
+        menu.launchEnvironment.readBackendKey = { Data(dummy.utf8) }
+        menu.gateProof = true
+        menu.updateMenu()
+        require(advanced("Custom Flags...")?.isEnabled == false, "auth enabled Custom Flags")
+        invoke(menu.rendered!.item(withTitle: "Refresh")!)
+        respond(.failed(.refused))
+        require(menu.rendered?.item(withTitle: "Start Server")?.isEnabled == true, "free configured port did not restore Start")
+        let beforeAuth = history()
+        invoke(menu.rendered!.item(withTitle: "Start Server")!)
+        respond(.failed(.refused))
+        respond(.ready)
+        require(menu.authRequests.count == 1 && !menu.modelLoaded && menu.checkedEndpoint == target &&
+                history().hasSuffix("keyed\n") && history().dropFirst(beforeAuth.count).hasPrefix(
+                    "started\n-m\n\(root)/\(model)\n--host\n127.0.0.1\n--port\n8001\n") &&
+                !history().contains(dummy), "authenticated 8001 launch missing proof, credential or loopback argv")
+        menu.authRequests.removeFirst().resume(returning: .verified)
+        sample(34)
+        require(menu.detailsKey?.value == dummy && menu.detailsListener?.destination == target, "auth probes used wrong key or endpoint")
+        copy("http://127.0.0.1:8001/v1")
+
+        let securedOwner = menu.observedOwner!
+        let securedHistory = history()
+        invoke(portMenu()!.item(withTitle: "Reset Server Port to 11434")!)
+        require(defaults.object(forKey: "serverPort") == nil && menu.settings.batchSize == 512 &&
+                RuntimeID.read(securedOwner.pid) == securedOwner && menu.modelLoaded && history() == securedHistory,
+                "port-only reset changed batch or running child")
+        copy("http://127.0.0.1:8001/v1")
+        NSAlert.withPortFixture({ alert in
+            let field = alert.accessoryView as! NSTextField
+            require(field.stringValue == "11434", "reset port was not prefilled")
+            field.stringValue = "65535"
+            return .alertFirstButtonReturn
+        }, run: { invoke(portMenu()!.item(withTitle: "Edit Server Port…")!) })
+        require(defaults.string(forKey: "serverPort") == "65535", "upper-bound port edit was not saved")
+        invoke(advanced("Reset to Defaults")!)
+        require(defaults.object(forKey: "serverPort") == nil && defaults.object(forKey: "batchSize") == nil &&
+                menu.modelLoaded && RuntimeID.read(securedOwner.pid) == securedOwner && history() == securedHistory,
+                "Reset All did not clear preferences or changed the child")
+        menu.stopServer()
+        require(!menu.isRunning && menu.serverURL == "http://127.0.0.1:11434", "reset idle port not restored")
+        print("PASS: menu port edit/correction and resets, active/next port, verified copy, conflict-safe restart and authenticated loopback")
+    }
+
     @MainActor static func main() throws {
         checkObservationTimeline()
+        try checkServerPort(in: CommandLine.arguments[1])
         let events = CommandLine.arguments[1] + "/events"
         let server = CommandLine.arguments[1] + "/fake-server"
         setenv("LLAMA_SERVER_BIN", server, 1)

@@ -10,6 +10,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var changing = false
     private var blockedEndpoint: Bind?
     private var endpointRows: [String] = []
+    private var idleFallback: (target: Bind, health: Health)?
+    private var preflight: Task<Void, Never>?
     var currentModel: String = ""
     var isRunning: Bool { child != nil }
     private var lastHealth: Health?
@@ -43,10 +45,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var modelsDir: String { launchEnvironment.modelsDirectory }
     private var ownedEndpoint: Bind?
     private var ownedCredential: BackendKey?
-    private var configuredEndpoint: Result<Bind, Error> {
-        Result { try LaunchCore.customEndpoint(customFlags, environment: launchEnvironment) }
+    private var configuredEndpoint: Result<(endpoint: Bind, source: LaunchCore.PortSource), Error> {
+        Result { try LaunchCore.guiEndpoint(settings, custom: customFlags, environment: launchEnvironment) }
     }
-    private var fallbackTarget: Bind? { ownedEndpoint ?? (try? configuredEndpoint.get()) }
+    private var fallbackTarget: Bind? { ownedEndpoint ?? (try? configuredEndpoint.get().endpoint) }
     var serverURL: String? { fallbackTarget?.url?.absoluteString }
 
     // ─── SCAN ────────────────────────────────────────────────────────────────────
@@ -122,9 +124,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menu.autoenablesItems = false
         let models = scanModels()
         let configured = configuredEndpoint
-        let canLaunch = self.canLaunch(to: try? configured.get())
-        let canSwitchModel = self.canLaunch(to: try? LaunchCore.customEndpoint([], environment: launchEnvironment))
+        let next = try? configured.get()
+        let canLaunch = self.canLaunch(to: next?.endpoint)
+        let canSwitchModel = self.canLaunch(to: try? LaunchCore.guiEndpoint(settings, environment: launchEnvironment).endpoint)
         let metrics = observation.metrics()
+        var endpointRows = self.endpointRows
+        if !isRunning, let idleFallback, idleFallback.target == next?.endpoint,
+           let title = Inventory(fallback: idleFallback.health).fallbackTitle(at: idleFallback.target) {
+            endpointRows.append(title)
+        }
 
         // Status — concise, fits in menu bar
         let statusTitle: String
@@ -150,9 +158,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let status = lastHealth?.message ??
                 (ownedCredential == nil ? "checking readiness" : ProbeError.backendAuthenticationNotVerified.message)
             statusTitle = "● \(currentModel) \(status)..."
-        } else if let lastHealth, lastHealth.endpoint == .uncertain {
-            statusTitle = "Endpoint status unknown: \(lastHealth.message)"
-        } else if lastHealth == nil && polling != nil {
+        } else if polling != nil && idleFallback?.target != next?.endpoint {
             statusTitle = "Checking endpoint..."
         } else {
             statusTitle = "○ Stopped"
@@ -197,7 +203,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
-        // Advanced submenu — all selectable, no modals
+        // Advanced submenu
         let adv = NSMenu(title: "Advanced Settings")
         adv.addItem(toggleItem("Memory Lock", on: settings.useMlock, action: #selector(tMlock)))
         adv.addItem(toggleItem("High Priority", on: settings.useHighPrio, action: #selector(tPrio)))
@@ -230,6 +236,30 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let batchItem = NSMenuItem(title: "Batch Size: \(settings.batchSize)", action: nil, keyEquivalent: "")
         batchItem.submenu = batchMenu; adv.addItem(batchItem)
+
+        let portMenu = NSMenu(title: "Server Port")
+        portMenu.autoenablesItems = false
+        let editPort = portMenu.addItem(withTitle: "Edit Server Port…", action: #selector(editServerPort), keyEquivalent: "")
+        editPort.target = self
+        let resetPort = portMenu.addItem(withTitle: "Reset Server Port to \(Bind.standard.port)",
+                                         action: #selector(resetServerPort), keyEquivalent: "")
+        resetPort.target = self
+        func portNote(_ title: String) {
+            portMenu.addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
+        }
+        if let next {
+            if next.endpoint.port != settings.serverPort {
+                portNote("Next launch port: \(next.endpoint.port) (\(next.source.rawValue))")
+            }
+            if let ownedEndpoint, ownedEndpoint.port != next.endpoint.port {
+                portNote("Active managed port: \(ownedEndpoint.port) — use Restart Server to apply port \(next.endpoint.port)")
+            }
+        } else if case .failure(let error) = configured {
+            portNote("Next launch unavailable: \(error.localizedDescription)")
+        }
+        let portItem = NSMenuItem(title: "Server Port: \(settings.serverPort)", action: nil, keyEquivalent: "")
+        portItem.submenu = portMenu
+        adv.addItem(portItem)
 
         // Speculative decoding
         let drafts = scanDrafts()
@@ -295,7 +325,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         addCopyItem(.apiEndpoint, gateway: gateway, to: menu)
         addCopyItem(.modelID, gateway: gateway, to: menu)
         let wl = NSMenuItem(title: "Open Web Chat", action: #selector(openWeb), keyEquivalent: "w"); wl.target = self; menu.addItem(wl)
-        let ref = NSMenuItem(title: "Refresh", action: #selector(updateMenu), keyEquivalent: ""); ref.target = self; menu.addItem(ref)
+        let ref = NSMenuItem(title: "Refresh", action: #selector(refresh), keyEquivalent: ""); ref.target = self; menu.addItem(ref)
         let q = NSMenuItem(title: "Quit", action: #selector(quitApp), keyEquivalent: "q"); q.target = self; menu.addItem(q)
 
         s.isEnabled = canLaunch && !isRunning
@@ -328,6 +358,31 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if isRunning { restartServer() } else { updateMenu() }
     }
 
+    @objc private func editServerPort() {
+        let alert = NSAlert()
+        alert.messageText = "Server Port"
+        alert.informativeText = "Enter a port from 1 to 65535. Changes apply on the next launch."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 180, height: 24))
+        field.stringValue = String(settings.serverPort)
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        while alert.runModal() == .alertFirstButtonReturn {
+            do {
+                try settings.selectServerPort(field.stringValue, defaults: preferences)
+                updateMenu()
+                return
+            } catch {
+                alert.informativeText = error.localizedDescription
+            }
+        }
+    }
+
+    @objc private func resetServerPort() {
+        settings.resetServerPort(defaults: preferences)
+        updateMenu()
+    }
+
     @objc func resetAll() {
         settings.reset(defaults: preferences)
         useSpeculative = false; draftModel = ""; customFlags = []
@@ -335,19 +390,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func editorArguments() throws -> [String] {
-        guard try launchEnvironment.backendMode() == .local else {
-            throw LaunchFailure("Custom Flags are unavailable with an authenticated loopback backend. Use generated settings instead.")
-        }
-        return LaunchCore.guiArguments(settings, modelPath: launchEnvironment.modelPath(currentModel),
-                                       draftPath: selectedDraft.map(launchEnvironment.modelPath),
-                                       endpoint: try launchEnvironment.endpoint())
+        try LaunchCore.guiArguments(settings, modelPath: launchEnvironment.modelPath(currentModel),
+                                    draftPath: selectedDraft.map(launchEnvironment.modelPath),
+                                    custom: customFlags, environment: launchEnvironment)
     }
 
     @objc func customCmd() {
         let seed: [String]
         do { seed = try editorArguments() }
         catch { sa("Invalid launch endpoint", error.localizedDescription); return }
-        let a = NSAlert(); a.messageText = "Custom Flags"; a.informativeText = "Enter replacement arguments, including -m path. Only loopback TCP endpoints are allowed. Quote paths containing spaces."
+        let a = NSAlert(); a.messageText = "Custom Flags"
+        a.informativeText = "Enter replacement arguments, including -m path. Only loopback TCP endpoints are allowed. Omit --port to use LLAMA_SERVER_PORT or the saved Server Port. Quote paths containing spaces."
         let i = NSTextField(frame: NSRect(x:0,y:0,width:500,height:60))
         i.stringValue = ArgumentText.render(seed)
         a.accessoryView = i; a.addButton(withTitle: "Start"); a.addButton(withTitle: "Cancel")
@@ -399,24 +452,28 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func checkAndStart(_ plan: LaunchPlan, model: String, flags: [String]) {
-        polling?.cancel()
+        // Keep the current child's observation alive while checking a different port.
+        if child == nil {
+            polling?.cancel()
+            polling = nil
+        }
         changing = true
         updateMenu()
-        polling = Task {
+        preflight = Task {
             let initial = await health(at: plan.endpoint)
             guard !Task.isCancelled else { return }
             changing = false
-            polling = nil
+            preflight = nil
             guard initial.endpoint == .unavailable else {
                 if child == nil {
                     if initial.endpoint == .occupied { blockedEndpoint = plan.endpoint }
-                    lastHealth = initial
-                    if let title = Inventory(fallback: initial).fallbackTitle(at: plan.endpoint) {
-                        endpointRows = [title]
-                    }
+                    idleFallback = (plan.endpoint, initial)
+                    endpointRows = []
                 }
                 updateMenu()
-                sa("Not starting", "Endpoint \(plan.endpoint) occupied or unavailable for inspection: \(initial.message).")
+                let reason = initial.endpoint == .occupied ? "is occupied" : "could not be verified as free"
+                let retained = child == nil ? "" : " The current managed server was not stopped."
+                sa("Not starting", "Endpoint \(plan.endpoint) \(reason): \(initial.message).\(retained)")
                 return
             }
             if child != nil {
@@ -445,6 +502,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         polling?.cancel()
         polling = nil
         lastHealth = nil
+        idleFallback = nil
         endpointRows = []
         observation = MenuObservation()
     }
@@ -500,6 +558,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func prepareToQuit(reply: @escaping (Bool) -> Void) -> NSApplication.TerminateReply {
         if !isRunning {
+            preflight?.cancel()
+            preflight = nil
             cancelPolling()
             changing = false
             return .terminateNow
@@ -515,8 +575,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func health(at endpoint: Bind) async -> Health { await endpoint.launchAvailability() }
-    func inventory(childPID: pid_t?) async -> (RuntimeID?, Inventory) {
-        await Inventory.poll(childPID: childPID, target: fallbackTarget)
+    func inventory(childPID: pid_t?, target: Bind?) async -> (RuntimeID?, Inventory) {
+        await Inventory.poll(childPID: childPID, target: target)
     }
 
     func proveAuthentication(for observation: Observation, owner: RuntimeID, endpoint: Bind,
@@ -655,6 +715,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func refresh() {
+        checkHealth()
+        updateMenu()
+    }
+
     @objc func checkHealth() {
         guard !changing else { return }
         if let owned = child, !owned.running { clearChild() }
@@ -667,19 +732,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // A cancelled generation must never release its successor's reservation.
             defer { if !Task.isCancelled { polling = nil } }
             for attempt in 1...attempts {
-                let (owner, report) = await inventory(childPID: child?.pid)
+                let (owner, report) = await inventory(childPID: child?.pid, target: fallbackTarget)
                 guard !Task.isCancelled, self.child === child else { return }
                 var titles = report.externalTitles(excluding: owner)
-                if let fallbackTarget, let fallback = report.fallbackTitle(at: fallbackTarget) { titles.append(fallback) }
                 if child?.running == false { clearChild(); return }
                 let launched = child == nil ? nil : fallbackTarget
-                if child == nil {
+                if child == nil, self.fallbackTarget == fallbackTarget {
                     if let fallbackTarget {
+                        idleFallback = report.fallback.map { (fallbackTarget, $0) }
                         let occupied = report.rows.contains { $0.observation.claims(fallbackTarget) }
                         if occupied || report.fallback?.endpoint != .uncertain {
                             blockedEndpoint = (occupied || report.fallback?.endpoint == .occupied) ? fallbackTarget : nil
                         }
-                    } else { blockedEndpoint = nil }
+                    } else {
+                        idleFallback = nil
+                        blockedEndpoint = nil
+                    }
                 }
                 let key = ownedCredential
                 let choice = ObservationChoice(report.observations, owner: owner, ownedEndpoint: launched)
@@ -703,7 +771,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         let health = authenticated ? ($0.observation == row?.observation ? result : nil) : $0.health
                         return "This app  \(Inventory.Row(observation: $0.observation, health: health).title)"
                     }
-                    lastHealth = child == nil ? report.fallback : result
+                    lastHealth = result
                     updateMenu()
                 }
 
@@ -740,7 +808,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                             titles[index] = Inventory.Row(observation: row.observation, health: nil).externalTitle
                         }
                         endpointRows = titles
-                        lastHealth = child == nil ? report.fallback : (key == nil ? nil : notVerified)
+                        lastHealth = key == nil ? nil : notVerified
                     }
                     updateMenu()
                     if details != nil || key != nil || attempt == attempts { return }

@@ -38,6 +38,7 @@ Running local LLMs on macOS shouldn't be complicated. **llama-menu** gives you t
 - **Context Size** picker (4K–128K) — pop-out submenu
 - **KV Cache Type** picker (F16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL) — pop-out submenu
 - **Batch Size** picker (512, 1024, 2048, 4096) — pop-out submenu
+- **Server Port** — save a loopback port for the next launch without interrupting a running server
 - **Memory Lock** and **High Priority** toggles (OFF by default)
 - **Flash Attention** toggle (ON by default)
 - **Speculative Decoding** — submenu with draft model selection
@@ -65,6 +66,7 @@ Advanced Settings
   ▸ Context: 16K        ← pop-out: 4K, 8K, 16K ✓, 32K, 64K, 128K
   ▸ KV Cache: q8_0      ← pop-out: F16, Q8_0 ✓, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL
   ▸ Batch Size: 2048     ← pop-out: 512, 1024, 2048 ✓, 4096
+  ▸ Server Port: 11434   ← edit or reset just the port
   ─────────────────────
   ▸ Speculative Decoding
     Enable
@@ -225,6 +227,7 @@ Checks don't overlap. Missing measurements are not zero, but a reported zero is 
 - **Context Size** — pick 4K, 8K, 16K (default), 32K, 64K, 128K
 - **KV Cache** — pick F16, Q8_0 (default), Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL
 - **Batch Size** — pick 512, 1024, 2048 (default), or 4096. The app remembers this choice across launches for all models. **Reset to Defaults** clears it.
+- **Server Port** — **Edit Server Port…** starts with the saved port and accepts ASCII digits for ports `1`–`65535`. **Reset Server Port to 11434** clears only the port; **Reset to Defaults** also clears it along with other settings. The submenu shows overrides and, when a different port is pending, the active managed port.
 - **Memory Lock** — toggle --mlock on/off (OFF by default)
 - **High Priority** — toggle --prio 2 on/off (OFF by default)
 - **Flash Attention** — toggle -fa on/off (ON by default)
@@ -250,7 +253,7 @@ Checks don't overlap. Missing measurements are not zero, but a reported zero is 
 ### Server Control
 - **Start Server** — loads model and starts serving
 - **Stop Server** — asks this app’s server to exit
-- **Restart Server** — stop + start (applies new settings)
+- **Restart Server** — applies the next-launch settings. Saving or resetting the port never restarts the server. Use **Restart Server** to change the active port; if the new port is occupied or cannot be checked, the current server stays running. **Copy API Endpoint (/v1)** continues to use the verified listener, not the saved port.
 - **Unload Model** — stops server, frees model RAM
 
 ### Other
@@ -277,7 +280,7 @@ Applied automatically when you click "Start Server":
 --jinja                    # Jinja templates (client function calling)
 --metrics                  # Enable metrics endpoint
 --host 127.0.0.1           # Default loopback address (LLAMA_SERVER_HOST)
---port 11434               # Default TCP port (LLAMA_SERVER_PORT)
+--port 11434               # Default TCP port (GUI Server Port or LLAMA_SERVER_PORT can override)
 --sleep-idle-seconds 180   # Auto-unload after 3 min idle
 ```
 
@@ -379,9 +382,9 @@ llama tailnet status     # Detect Tailscale; does not start exposure
 - `LLAMA_SERVER_BIN`: an optional executable file path. An invalid override is an error; with no override, lookup checks `PATH`, then `/opt/homebrew/bin` and `/usr/local/bin`.
 - `LLAMA_MODELS_DIR`: an optional model directory used by the app, `llama start`, and `models` (including list, download, and delete). Defaults to `$HOME/.models`, or the account home when `HOME` is unset. Relative overrides are resolved from the working directory; quote values containing spaces.
 - `LLAMA_SERVER_HOST`: unset defaults to `127.0.0.1`. Use a dotted-decimal IPv4 loopback literal (`127.x.x.x`) or IPv6 `::1` (unbracketed in the setting). `localhost` means `127.0.0.1` without DNS. Blank values, wildcards, non-loopback addresses, other hostnames and Unix sockets are rejected in all modes.
-- `LLAMA_SERVER_PORT`: unset defaults to `11434`. Explicit values must be ASCII decimal digits representing `1`–`65535`; blanks, signs and whitespace are invalid.
+- `LLAMA_SERVER_PORT`: overrides the saved GUI port. The CLI uses this variable or `11434` and never reads GUI preferences. Explicit values must be ASCII decimal digits representing `1`–`65535`; blanks, signs and whitespace are invalid. Invalid environment values block launch even when Custom Flags supply a port.
 - The GUI reads its own environment, which need not match an interactive shell. These settings apply to the GUI, `llama start` / `llama restart` (including `spec`) and `models serve`. For example, `LLAMA_SERVER_HOST=::1 LLAMA_SERVER_PORT=18080 llama start` uses `http://[::1]:18080` for clients.
-- Custom Flags are for local mode only. A nonempty edit replaces the generated arguments and must include a single local model path (`-m` or `--model`). Quotes group tokens without shell expansion. Use at most one `--host ADDRESS` and `--port PORT` pair; omitted fields use the configured values. Duplicate, alternate and `--flag=value` bind forms are rejected. So are native API-key settings, server tools, MCP settings, native config/router paths and presets that can change launch policy, and native tunneling flags. Use a local GGUF and explicit inference options instead.
+- Custom Flags are for local mode only. A nonempty edit replaces the generated arguments and must include a single local model path (`-m` or `--model`). Quotes group tokens without shell expansion. Use at most one `--host ADDRESS` and `--port PORT` pair. An explicit custom port wins; if omitted, the GUI uses `LLAMA_SERVER_PORT`, then the saved **Server Port** (default `11434`). An omitted host uses the configured loopback address. Duplicate, alternate and `--flag=value` bind forms are rejected. So are native API-key settings, server tools, MCP settings, native config/router paths and presets that can change launch policy, and native tunneling flags. Use a local GGUF and explicit inference options instead.
 - The child intentionally does not inherit native `LLAMA_ARG_*`, `LLAMA_API_KEY`, `LLAMA_SERVER_ROUTER_PORT`, `LLAMA_SERVER_CHILD_ROLE` or Vertex AI `AIP_*` settings. They can change the endpoint, authentication, logging or enabled features behind the launcher's back. Use the launch settings above instead.
 
 Generated launches keep Jinja for client function calling, without built-in server tools or the MCP proxy. They include `--metrics`; with local Custom Flags, include it yourself if wanted. The GUI uses the selected batch size; `llama start` (including `spec`) sets 512; `models serve` leaves it to llama-server.

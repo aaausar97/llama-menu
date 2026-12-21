@@ -24,6 +24,49 @@ struct LaunchCoreTests {
         print("PASS: core profiles, GUI settings, draft and custom argv, quoting, resolver precedence and errors")
     }
 
+    static func checkGUIPort(store: UserDefaults, model: String, environment: LaunchEnvironment) throws {
+        var env = environment
+        func port(_ profile: LaunchProfile, custom: [String] = []) throws -> UInt16 {
+            let plan = try LaunchCore.plan(profile, model: model, custom: custom, environment: env)
+            equal(Array(plan.arguments[(plan.arguments.firstIndex(of: "--port")! + 1)...].prefix(1)),
+                  [String(plan.endpoint.port)], "launch argv agrees with endpoint")
+            return plan.endpoint.port
+        }
+        func gui() -> LaunchProfile { .gui(GUISettings.load(from: store)) }
+        equal(try port(gui()), 11434, "old preferences default to port 11434")
+        store.set("8001", forKey: "serverPort")
+        equal(try port(gui()), 8001, "saved GUI port selected in generated launch")
+        equal(GUISettings.load(from: store).batchSize, 1024, "old batch preference preserved")
+        let custom = ["-m", env.modelPath(model)]
+        equal(try port(gui(), custom: custom), 8001, "omitted custom port uses saved GUI port")
+        for cli in [LaunchProfile.llama, .modelsServe] {
+            equal(try port(cli), 11434, "CLI ignores the saved GUI port")
+        }
+        env.env["LLAMA_SERVER_PORT"] = "8002"
+        for profile in [gui(), .llama, .modelsServe] {
+            equal(try port(profile), 8002, "environment overrides the generated port")
+        }
+        equal(try port(gui(), custom: custom), 8002, "omitted custom port prefers environment")
+        equal(try port(gui(), custom: custom + ["--port", "08003"]), 8003, "explicit custom port wins")
+        env.env["LLAMA_SERVER_PORT"] = "+8002"
+        rejects("LLAMA_SERVER_PORT") { _ = try port(gui(), custom: custom + ["--port", "8003"]) }
+        env.env.removeValue(forKey: "LLAMA_SERVER_PORT")
+        env.env["LLAMA_SERVER_HOST"] = "0.0.0.0"
+        rejects("LLAMA_SERVER_HOST") { _ = try port(gui(), custom: custom + ["--host", "127.0.0.1"]) }
+        env.env.removeValue(forKey: "LLAMA_SERVER_HOST")
+        for corrupt in ["", "0", "65536", " 8001", "+8001", "８００１", "8001.0", 8001.5, true, ["8001"]] as [Any] {
+            store.set(corrupt, forKey: "serverPort")
+            equal(try port(gui()), 11434, "corrupt persisted GUI port: \(corrupt)")
+        }
+        store.set("8001", forKey: "serverPort")
+        var settings = GUISettings.load(from: store)
+        settings.reset(defaults: store)
+        equal(store.object(forKey: "serverPort") == nil, true, "Reset All removes the persisted port")
+        equal(try port(gui()), 11434, "Reset All survives reload")
+        store.set(1024, forKey: "batchSize")
+        print("PASS: saved GUI port, legacy and corrupt preferences, reset, custom/environment precedence and unchanged CLI")
+    }
+
     static func checkResolversAndPlans(in root: String) throws {
         let fm = FileManager.default
         func directory(_ path: String) throws { try fm.createDirectory(atPath: path, withIntermediateDirectories: true) }
@@ -87,7 +130,7 @@ struct LaunchCoreTests {
         equal(try LaunchCore.plan(gui, model: name, draft: draft, environment: environment).arguments, guiArgs, "GUI missing optional draft")
         let editorModelPath = models + "/not selected.gguf"
         let editorArgs = ["-m", editorModelPath] + guiArgs.dropFirst(2)
-        equal(LaunchCore.guiArguments(GUISettings(), modelPath: editorModelPath, draftPath: draftPath),
+        equal(try LaunchCore.guiArguments(GUISettings(), modelPath: editorModelPath, draftPath: draftPath, environment: environment),
               editorArgs, "GUI editor seed omits missing draft without requiring a main model")
         rejects("Draft model not found: \(draftPath)") { _ = try LaunchCore.plan(.llama, model: name, draft: draft, environment: environment) }
         rejects("Model not found: \(models)/gone.gguf") { _ = try LaunchCore.plan(.modelsServe, model: "gone.gguf", environment: environment) }
@@ -101,10 +144,11 @@ struct LaunchCoreTests {
         equal(fresh.batchSize, 1024, "current GUI batch")
         var reloaded = GUISettings.load(from: defaults())
         equal(reloaded.batchSize, 1024, "persisted GUI batch")
+        try checkGUIPort(store: store, model: name, environment: environment)
         let selectedArgs = base + shared + ["--batch-size", "1024"] + guiTail
         equal(try LaunchCore.plan(.gui(reloaded), model: name, environment: environment).arguments,
               selectedArgs, "reloaded GUI launch")
-        equal(LaunchCore.guiArguments(reloaded, modelPath: editorModelPath),
+        equal(try LaunchCore.guiArguments(reloaded, modelPath: editorModelPath, environment: environment),
               ["-m", editorModelPath] + selectedArgs.dropFirst(2), "reloaded GUI editor seed")
         reloaded.reset(defaults: defaults())
         equal(reloaded.batchSize, 2048, "reset current GUI batch")
@@ -117,7 +161,7 @@ struct LaunchCoreTests {
 
         try file(draftPath)
         let spec = ["--spec-draft-model", draftPath, "--spec-draft-type-k", "q8_0", "--spec-draft-type-v", "q8_0", "--spec-type", "draft-simple"]
-        equal(LaunchCore.guiArguments(GUISettings(), modelPath: editorModelPath, draftPath: draftPath),
+        equal(try LaunchCore.guiArguments(GUISettings(), modelPath: editorModelPath, draftPath: draftPath, environment: environment),
               editorArgs + spec, "GUI editor seed includes existing draft without requiring a main model")
         equal(try LaunchCore.plan(gui, model: name, draft: draft, environment: environment).arguments,
               guiArgs + spec, "GUI launch includes existing draft")
@@ -137,10 +181,10 @@ struct LaunchCoreTests {
         equal(try LaunchCore.plan(.gui(settings), model: name, draft: draft, environment: environment).arguments,
               tunedBase + spec + creative, "GUI toggles, draft and creative preset")
         settings.sampling = .reasoning
-        equal(LaunchCore.guiArguments(settings, modelPath: mainPath),
+        equal(try LaunchCore.guiArguments(settings, modelPath: mainPath, environment: environment),
               tunedBase + ["--temp", "1.00", "--top-p", "1.00", "--top-k", "0", "--min-p", "0.00", "--repeat-penalty", "1.00"], "reasoning preset")
         settings.sampling = .structured
-        equal(LaunchCore.guiArguments(settings, modelPath: mainPath),
+        equal(try LaunchCore.guiArguments(settings, modelPath: mainPath, environment: environment),
               tunedBase + ["--temp", "0.30", "--top-p", "0.70", "--top-k", "20", "--min-p", "0.10", "--repeat-penalty", "1.00"], "structured preset")
 
         let tokens = ["-m", mainPath, "--other", "$(not a command);*", "", "line\nbreak", "back\\slash", "a'b"]

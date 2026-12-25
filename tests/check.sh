@@ -4,7 +4,7 @@ run_menu_fixture() {
     shift 2
     xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -D MENU_TEST -o "$tmp/menu-tests" \
         LaunchCore.swift OwnedChild.swift ProbeClient.swift ServerInventory.swift Tailnet.swift GatewayPublication.swift \
-        TailnetGateway.swift TailnetRelay.swift MenuGateway.swift MenuNetworkRun.swift MenuObservation.swift \
+        TailnetGateway.swift TailnetRelay.swift MenuGateway.swift MenuPortGuard.swift MenuNetworkRun.swift MenuObservation.swift \
         llama-menu.swift tests/MenuTests.swift -framework Cocoa
     if [[ -n "$fixture" ]]; then
         LLAMA_SERVER_BIN=/bin/bash LLAMA_MODELS_DIR="$tmp" "$tmp/menu-tests" "$tmp" "$fixture"

@@ -6,7 +6,7 @@ run_tailnet_fixtures() {
     local sources=(LaunchCore.swift Tailnet.swift tests/TailnetTests.swift) flags=()
     if [[ ${1:-} == --gateway ]]; then
         sources+=(ProbeClient.swift ServerInventory.swift GatewayPublication.swift TailnetGateway.swift TailnetRelay.swift
-                  MenuGateway.swift tests/TailnetGatewayTests.swift)
+                  MenuGateway.swift MenuPortGuard.swift tests/TailnetGatewayTests.swift)
         flags+=(-D TAILNET_GATEWAY_TEST)
     fi
     xcrun swiftc -target "$(uname -m)-apple-macosx14.0" ${flags[@]+"${flags[@]}"} -o "$TMPDIR/tailnet-tests" "${sources[@]}"
@@ -32,8 +32,10 @@ run_sandboxed_fixtures() {
     esac
 }
 
+wall_seconds=90
 case "${1:-}" in
-    ''|--gateway|--check|--bundle-rebuild) [[ $# -le 1 ]] || exit 2 ;;
+    ''|--gateway|--bundle-rebuild) [[ $# -le 1 ]] || exit 2 ;;
+    --check) [[ $# -le 1 ]] || exit 2; wall_seconds=120 ;;
     --menu-network) [[ $# -le 2 && ${2:-lifecycle} =~ ^(lifecycle|paths|errors)$ ]] || exit 2 ;;
     *) echo 'Usage: TMPDIR=existing-directory tests/tailnet.sh [--gateway|--check|--bundle-rebuild|--menu-network [lifecycle|paths|errors]]' >&2; exit 2 ;;
 esac
@@ -50,11 +52,12 @@ worker=$(declare -f run_tailnet_fixtures run_sandboxed_fixtures)
 # process group on timeout. The group leader enters the sandbox before Bash.
 /usr/bin/env -i PATH=/usr/bin:/bin HOME="$scratch/home" TMPDIR="$scratch" LC_ALL=C \
     /usr/bin/perl -e '
+        $wall_seconds = shift @ARGV;
         $pid = fork(); defined $pid or die "fork: $!";
         if (!$pid) { setpgrp(0, 0) or die "setpgrp: $!"; exec @ARGV or die "exec: $!"; }
         $SIG{ALRM} = sub { kill "KILL", -$pid; waitpid($pid, 0); exit 124; };
-        alarm 90;
+        alarm $wall_seconds;
         waitpid($pid, 0);
         exit ($? & 127 ? 128 + ($? & 127) : $? >> 8);
-    ' /usr/bin/sandbox-exec -D "SCRATCH=$scratch" -D "CHECKOUT=$root" -D "HOST_HOME=$host_home" \
+    ' "$wall_seconds" /usr/bin/sandbox-exec -D "SCRATCH=$scratch" -D "CHECKOUT=$root" -D "HOST_HOME=$host_home" \
     -f "$root/tests/tailnet.sb" /bin/bash -eu -c "$worker"$'\nrun_sandboxed_fixtures "$@"' tailnet-tests "$root" "$@"

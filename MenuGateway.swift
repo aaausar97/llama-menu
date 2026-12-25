@@ -29,7 +29,7 @@ final class MenuGateway {
     struct Front {
         let endpoint: Bind
         let attach: (GatewayLease, @escaping () -> Int32?) -> Void
-        let stop: () -> Bool
+        let stop: (_ releaseReservation: Bool) -> Bool
     }
 
     struct Proxy {
@@ -74,13 +74,14 @@ final class MenuGateway {
             let cli = TailnetCLI()
             let caddy = ["/opt/homebrew/bin/caddy", "/usr/local/bin/caddy"].first(where: FixedTool.executable)
             return Self(cli: cli, caddyInstalled: caddy != nil, reserve: {
-                let (fd, endpoint) = try SocketAddress.reserveLoopback()
+                let (fd, endpoint, reservation) = try MenuPortGuard.reserve()
                 var relay: ByteRelay?
                 return Front(endpoint: endpoint, attach: { lease, connect in
                     relay = ByteRelay(listener: fd, allowed: { lease.forwards }, peer: connect)
-                }, stop: {
-                    if let relay { return relay.stop() }
-                    return close(fd) == 0
+                }, stop: { release in
+                    let stopped = relay?.stop() ?? (close(fd) == 0)
+                    let settled = reservation.finish(release: release)
+                    return stopped && settled
                 })
             }, proxy: { plan, seal, key, password, lease in
                 guard let caddy else { throw LaunchFailure("Caddy not found") }
@@ -97,7 +98,7 @@ final class MenuGateway {
         }
     }
 
-    // No PIDs, credentials, or URLs. Hold the same inode locked from the clean
+    // No PIDs or credentials. Hold the same inode locked from the clean
     // check through teardown. A new app never signals a recovered process or
     // clears ambiguous state, even if Serve later reports empty.
     final class Recovery {
@@ -131,8 +132,8 @@ final class MenuGateway {
             self.fd = fd
         }
 
-        func mark(port: UInt16) throws {
-            let bytes = "\(port)\n"
+        func mark(port: UInt16, nodeID: String, dnsName: String) throws {
+            let bytes = "\(port)\n\(nodeID)\n\(dnsName)\n"
             guard bytes.withCString({ pwrite(fd, $0, bytes.utf8.count, 0) }) == bytes.utf8.count,
                   fsync(fd) == 0, fsync(directory) == 0 else { throw Unverified() }
         }
@@ -188,7 +189,9 @@ final class MenuGateway {
             throw LaunchFailure("Use a separate client password of 24–72 printable ASCII characters, with no spaces")
         }
         let node = try io.prerequisites()
-        guard let dns = node.dnsName, seal.unchanged(matches: io.matches) else { throw LaunchFailure("Owned backend listener changed") }
+        guard let dns = node.dnsName, let nodeID = node.nodeID, seal.unchanged(matches: io.matches) else {
+            throw LaunchFailure("Owned backend listener changed")
+        }
         let state = try Recovery(home: home)
         guard !state.dirty else { throw Recovery.Unverified() }
         recovery = state
@@ -198,7 +201,7 @@ final class MenuGateway {
                                    backend: seal.endpoint, serve: io.cli.serve, localAddresses: { nil })
         guard plan.front == reserved.endpoint, lease.running else { throw LaunchFailure("Loopback reservation unavailable") }
         marked = true
-        try state.mark(port: plan.front.port)
+        try state.mark(port: plan.front.port, nodeID: nodeID, dnsName: dns)
         guard let privateProxy = try? io.proxy(plan, seal, key, password, lease) else {
             throw LaunchFailure("Could not start the private Caddy gateway — check Caddy and retry")
         }
@@ -297,10 +300,10 @@ final class MenuGateway {
                 if !routeGone && DispatchTime.now() < deadline { usleep(50_000) }
             } while !routeGone && DispatchTime.now() < deadline
         }
-        let frontClosed = front?.stop() ?? true
+        let releaseReservation = serveReaped && routeGone
+        let frontStopped = front?.stop(releaseReservation) ?? true
         let proxyStopped = proxy?.stop() ?? true
-        guard serveReaped, routeGone, frontClosed, proxyStopped else { return false }
-        return !marked || recovery?.clear() == true
+        return releaseReservation && frontStopped && proxyStopped && (!marked || recovery?.clear() == true)
     }
 
     private static func privateProxy(caddy: String, plan: GatewayPlan, seal: BackendSeal, key: BackendKey,

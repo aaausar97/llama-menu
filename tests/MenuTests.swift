@@ -167,6 +167,11 @@ private final class NetworkDaemon {
         var route: String? = "{}"
         var starts: [[String]] = []
         var stops = 0
+        var frontReleases = 0
+        var frontParks = 0
+        var proxyStops = 0
+        var proxyCleanup = true
+        var removeUnreapedRoute = false
         var https: [(path: String, auth: String?)] = []
         var backendKey = true
         var knownReap = true
@@ -264,8 +269,12 @@ private final class NetworkDaemon {
         var front: GatewayLease?
         var running = false
         return .init(cli: cli, caddyInstalled: caddy, reserve: {
-            .init(endpoint: endpoint, attach: { lease, _ in front = lease }, stop: {
+            .init(endpoint: endpoint, attach: { lease, _ in front = lease }, stop: { release in
                 precondition(front?.forwards != true, "frontend closed before revocation")
+                self.change {
+                    if release { $0.frontReleases += 1 }
+                    else { $0.frontParks += 1 }
+                }
                 return true
             })
         }, proxy: { plan, seal, key, password, lease in
@@ -281,7 +290,11 @@ private final class NetworkDaemon {
             self.lock.withLock {
                 self.wire = Wire(routes: routes, auth: self.basic, bearer: "Bearer \(self.key)", host: seal.endpoint.description)
             }
-            return .init(running: { true }, stop: { !lease.forwards }, connect: { nil }, backend: { token in
+            return .init(running: { true }, stop: {
+                precondition(!lease.forwards, "proxy stopped before revocation")
+                self.change { $0.proxyStops += 1 }
+                return self.state.proxyCleanup
+            }, connect: { nil }, backend: { token in
                 token == self.key && self.state.backendKey ? (200, self.props) : (401, Data())
             }, basic: { self.request("/props", method: "GET", authorization: $0) })
         }, foreground: { args in
@@ -297,7 +310,9 @@ private final class NetworkDaemon {
                 running = false
                 self.change {
                     $0.stops += 1
-                    if $0.route == Self.route("owned-\($0.starts.count)") { $0.route = "{}" }
+                    if ($0.knownReap || $0.removeUnreapedRoute) && $0.route == Self.route("owned-\($0.starts.count)") {
+                        $0.route = "{}"
+                    }
                 }
                 return self.state.knownReap
             })
@@ -913,9 +928,44 @@ struct MenuTests {
         off()
         require(note("occupied") && daemon.state.route == conflict && daemon.state.starts.isEmpty, "conflict was modified")
         daemon.change { $0.route = "{}"; $0.backendKey = false }
+        let beforeRollback = daemon.state.frontReleases
         confirm()
         require(note("backend authentication not verified") && daemon.state.starts.isEmpty, "wrong backend key launched Serve")
+        require(daemon.state.frontReleases == beforeRollback + 1 && daemon.state.frontParks == 0,
+                "pre-publication rollback did not release the reservation")
         daemon.change { $0.backendKey = true }
+        if scenario == "proxy-cleanup" || scenario == "empty-unreaped" {
+            let proxyFailure = scenario == "proxy-cleanup"
+            daemon.change {
+                $0.proxyCleanup = !proxyFailure
+                $0.knownReap = proxyFailure
+                $0.removeUnreapedRoute = !proxyFailure
+            }
+            confirm()
+            on()
+            let active = daemon.state
+            var quit: Bool?
+            require(menu.prepareToQuit { quit = $0 } == .terminateLater, "Quit did not wait for ownership proofs")
+            require(quit == false && menu.isRunning && daemon.state.route == "{}" && network("Cleanup Required") != nil,
+                    "first Quit did not cancel and report incomplete cleanup")
+            if proxyFailure {
+                require(daemon.state.frontReleases == active.frontReleases + 1 && daemon.state.frontParks == active.frontParks,
+                        "private proxy failure blocked a proved release")
+                quit = nil
+                require(menu.prepareToQuit { quit = $0 } == .terminateLater, "second Quit did not await backend")
+                require(quit == true && !menu.isRunning, "second Quit did not finish after proxy cleanup failure")
+                print("PASS: proxy cleanup failure releases the target, cancels first Quit, and allows second Quit")
+            } else {
+                require(quit == false && daemon.state.frontReleases == active.frontReleases &&
+                        daemon.state.frontParks == active.frontParks + 1,
+                        "empty original node released the target without a proved reap")
+                require(menu.prepareToQuit { quit = $0 } == .terminateLater, "detached Quit did not await backend")
+                require(quit == true && !menu.isRunning && daemon.state.frontReleases == active.frontReleases,
+                        "detached Quit released the unreaped reservation")
+                print("PASS: original route absence alone does not release the target")
+            }
+            return
+        }
         if scenario == "errors" {
             daemon.change { $0.leakedToolError = true }
             confirm()
@@ -929,13 +979,22 @@ struct MenuTests {
             daemon.change { $0.knownReap = false }
             confirm()
             on()
+            let active = daemon.state
+            let ownedRoute = NetworkDaemon.route("owned-\(active.starts.count)")
             var quit: Bool?
             require(menu.prepareToQuit { quit = $0 } == .terminateLater, "failed-teardown Quit did not wait")
-            require(quit == false && network("Cleanup Required") != nil && menu.isRunning && daemon.state.route == "{}",
+            require(quit == false && network("Cleanup Required") != nil && menu.isRunning,
                     "unverified process reap cleared recovery or killed the local backend")
-            menu.stopServer()
-            require(!menu.isRunning, "fixture child did not stop")
-            print("PASS: sanitized errors, terminal HTTPS auth mismatch, and unverified reap cancels Quit")
+            let stopped = daemon.state
+            require(stopped.route == ownedRoute, "unverified process reap did not retain the exact owned Serve route")
+            require(stopped.frontReleases == active.frontReleases && stopped.frontParks == active.frontParks + 1 &&
+                    stopped.proxyStops == active.proxyStops + 1 && network(remoteCopy)?.isEnabled == false,
+                    "unverified stop failed to park the front and stop the proxy")
+            require(menu.prepareToQuit { quit = $0 } == .terminateLater, "detached Quit did not await backend")
+            require(quit == true && !menu.isRunning && daemon.state.route == ownedRoute &&
+                    daemon.state.frontReleases == active.frontReleases,
+                    "later Quit changed the retained route or released its target")
+            print("PASS: sanitized errors, terminal auth mismatch, and retained route stays reserved through detached Quit")
             return
         }
         if scenario == "paths" {
@@ -963,11 +1022,13 @@ struct MenuTests {
             }
             require(Array(daemon.backendPaths.dropFirst(before.count)) == ["/v1/chat/completions", "/v1/embeddings"],
                     "a denied client reached the backend or the two API paths were not independent")
+            let active = daemon.state
             var quit: Bool?
             require(menu.prepareToQuit { quit = $0 } == .terminateLater, "active Quit did not wait for Serve")
-            require(quit == true && !menu.isRunning && daemon.state.stops == 1 && daemon.state.route == "{}",
-                    "active Quit failed to stop Serve and reap the backend")
-            print("PASS: independent chat/embedding HTTPS auth controls, client guidance, and clean active Quit")
+            require(quit == true && !menu.isRunning && daemon.state.stops == 1 && daemon.state.route == "{}" &&
+                    daemon.state.frontReleases == active.frontReleases + 1 && daemon.state.frontParks == 0,
+                    "active Quit failed to stop Serve, release the target, or reap the backend")
+            print("PASS: independent chat/embedding HTTPS auth controls, client guidance, clean active Quit and target release")
             return
         }
 
@@ -1052,6 +1113,7 @@ struct MenuTests {
         // new node's empty config does not prove teardown on the old node.
         confirm()
         on()
+        let beforeNodeChange = daemon.state
         daemon.change {
             $0.status = NetworkDaemon.connected.replacingOccurrences(of: "nFixtureOriginal", with: "nFixtureReplacement")
             $0.route = "{}"
@@ -1059,8 +1121,12 @@ struct MenuTests {
         invoke(network(remoteCopy)!)
         require(network("Cleanup Required") != nil && copies.count == 2,
                 "empty config on a different node incorrectly cleared the old route's recovery state")
-        require(network(enableTitle)?.isEnabled == false && menu.modelLoaded && RuntimeID.read(current.pid) == current,
-                "ambiguous teardown either enabled sharing or stopped the local backend")
+        require(network(enableTitle)?.isEnabled == false && menu.modelLoaded && RuntimeID.read(current.pid) == current &&
+                daemon.state.frontReleases == beforeNodeChange.frontReleases &&
+                daemon.state.frontParks == beforeNodeChange.frontParks + 1,
+                "wrong-node teardown released the target, enabled sharing, or stopped the local backend")
+        let marker = try String(contentsOfFile: home + "/.llama-menu/gui-serve-recovery", encoding: .utf8)
+        require(marker == "49201\nnFixtureOriginal\nbox.sample.ts.net\n", "recovery did not retain the original node and target")
         let relaunched = Menu(preferences: defaults)
         relaunched.launchEnvironment = menu.launchEnvironment
         relaunched.networkTools = { fatalError("relaunch touched the daemon") }
@@ -1069,13 +1135,21 @@ struct MenuTests {
                 "relaunch forgot unresolved route or tried to resume sharing")
         var quit: Bool?
         require(menu.prepareToQuit { quit = $0 } == .terminateLater, "quit did not await the local child")
-        require(quit == true && !menu.isRunning, "quit did not reap the local child")
+        require(quit == true && !menu.isRunning && daemon.state.frontReleases == beforeNodeChange.frontReleases,
+                "quit did not reap the local child or released the wrong-node reservation")
         print("PASS: native setup, explicit consent, authenticated route/copy, pending disable, unchanged local endpoint, restart, ambiguous teardown and recovery")
     }
 
     @MainActor static func main() throws {
+        MenuPortGuard.enterIfRequested()
         if let fixture = CommandLine.arguments.dropFirst(2).first {
-            try checkNetwork(in: CommandLine.arguments[1], scenario: fixture)
+            let root = CommandLine.arguments[1]
+            try checkNetwork(in: root, scenario: fixture)
+            if fixture == "errors" {
+                try checkNetwork(in: root + "/empty-unreaped", scenario: "empty-unreaped")
+                try checkNetwork(in: root + "/proxy-cleanup", scenario: "proxy-cleanup")
+                try MenuPortGuard.checkPipeProtocol()
+            }
             return
         }
         checkObservationTimeline()
@@ -1084,6 +1158,9 @@ struct MenuTests {
         try checkNetwork(in: CommandLine.arguments[1] + "/lifecycle")
         try checkNetwork(in: CommandLine.arguments[1] + "/paths", scenario: "paths")
         try checkNetwork(in: CommandLine.arguments[1] + "/errors", scenario: "errors")
+        try checkNetwork(in: CommandLine.arguments[1] + "/empty-unreaped", scenario: "empty-unreaped")
+        try checkNetwork(in: CommandLine.arguments[1] + "/proxy-cleanup", scenario: "proxy-cleanup")
+        try MenuPortGuard.checkPipeProtocol()
         let events = CommandLine.arguments[1] + "/events"
         let server = CommandLine.arguments[1] + "/fake-server"
         setenv("LLAMA_SERVER_BIN", server, 1)

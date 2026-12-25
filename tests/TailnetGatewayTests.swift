@@ -19,7 +19,7 @@ func gatewayTests() throws {
     do {
         let recovery = try MenuGateway.Recovery(home: recoveryHome)
         expect(!recovery.dirty, "fresh recovery state wasn't clean")
-        try recovery.mark(port: 49123)
+        try recovery.mark(port: 49123, nodeID: "nFixture", dnsName: "fixture.sample.ts.net")
         expect((try? MenuGateway.Recovery(home: recoveryHome)) == nil, "a peer acquired a live gateway's recovery lock")
     }
     let detached = try MenuGateway.Recovery(home: recoveryHome)

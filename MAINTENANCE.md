@@ -2,6 +2,12 @@
 
 Keep the newest five dated entries here. See [README.md](README.md) for setup and checks.
 
+## 2026-12-25 — t_0ea5d27d (native private Tailnet HTTPS)
+
+- **Network** defaults to **Local Only**. The headless fixture drives read-only setup and explicit consent, refuses ineligible backends and existing Serve rules, and exercises authenticated HTTPS copy, disable while pending, local identity and copy after disable, restart, backend exit, and quit. An unverified reap or a replacement node's empty config leaves **Cleanup Required**; relaunch never resumes sharing. See the README for safe recovery.
+- In the offline fixtures, missing and wrong Basic credentials were denied on both chat and embedding paths. Authenticated POST fixtures exercised distinct responses through the generated proxy configuration to the same sealed backend, without real inference or a second backend.
+- Focused sandbox RED (`tests/tailnet.sh --menu-network lifecycle`, `paths`, `errors`) exited 1 for wrong-node teardown, missing chat-path controls, and an unsanitized tool error respectively. The focused fixtures went GREEN (exit 0). The README provides a disposable logged-in VM smoke path; no live GUI, Keychain, Serve/TLS, Caddy, or Agent Harness chat was run.
+
 ## 2026-12-20 — t_4d48c8ba (per-model tuning fallback consistency)
 
 - Unified generated-launch tuning, menu edits, and Custom Flags editor seeding around the same persisted per-model tuning source. Revert now removes only the selected model profile, then reloads that model via `GUISettings.load(for:..., defaults:...)`, preserving the displayed legacy batch fallback.
@@ -29,8 +35,3 @@ Keep the newest five dated entries here. See [README.md](README.md) for setup an
 - The menu only accepts the association for its selected read-only listener. Copy actions revalidate both identities before and after the listener check and never downgrade a retained HTTPS action to loopback. The association cannot change probing, readiness, credentials or launch/forwarding control. Optional model metadata is a one-time bounded `/v1/models` snapshot after private auth/readiness, before forwarding, on the guarded Unix upstream only. Ambiguous, inaccessible, oversized or unsuitable IDs are omitted; forwarding renewals never fetch metadata.
 - The headless menu fixture uses the real Serve parser, lease transition, publication and copy actions with injected system observations. The direct and registry fixtures cover both IP families, ambiguity, revocation or replacement during a read, and bounded recovery from 64 crash leftovers. The separate read-only socket fixture still uses `models serve`; the offline runner compiles it without running the socket cases.
 - Offline RED: `fc00c39` plus the test-only menu fixture exited 1: it copied `http://127.0.0.1:11434/v1` instead of `https://node.example.ts.net:8443/v1`. The parent also reported that the candidate's bounded offline compile stopped on a duplicate `heartbeat` local in `MenuTests.swift`; the gateway fixture local was renamed. The publication follow-up was reviewed statically only; no GREEN is claimed.
-
-## 2026-12-20 — t_281d4873
-
-- Direct HTTPS fails closed unless Tailscale reports `TUN: true` and one IPv4 and one IPv6 node address, each uniquely present on the same active point-to-point `utun` interface with a matching nonzero index and no extra Tailscale node-range addresses. It binds only the selected IP and interface and rechecks the topology before binding and before renewing each short forwarding lease. See the [README direct HTTPS rules](README.md#optional-foreground-tailnet-gateway-cli-owned-backend-only).
-- Host verification before bookkeeping: bounded `tests/tailnet.sh --gateway` RED (exit 1) on `7720eea6` production code plus the regression at `TUN: false`, then RED (exit 1) on IPv4-only status after the TUN gate but before the interface work. The focused check and `TMPDIR=scratch bash tests/check.sh --offline` both went GREEN (exit 0), including both builds and compile-only integration helpers. No live Tailscale, Caddy, Keychain, TLS, interface binding, or socket integration was exercised. The orchestrator will rerun checks on the exact commit.

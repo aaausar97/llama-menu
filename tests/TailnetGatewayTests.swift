@@ -1,6 +1,30 @@
 import Foundation
 
 func gatewayTests() throws {
+    let password = "Fixture-client-secret-0123456789"
+    let header = "Basic " + Data("llama:\(password)".utf8).base64EncodedString()
+    let boundaryProps = Data(#"{"total_slots":1}"#.utf8)
+    let proof = MenuGateway.proveBasic(password: password) { authorization in
+        authorization == header ? (200, boundaryProps) : (401, Data())
+    }
+    expect(proof == true, "Basic boundary refused the one valid credential")
+    for bypass in [false, true] {
+        expect(MenuGateway.proveBasic(password: password) { authorization in
+            authorization == header || (bypass ? authorization == nil : authorization != nil)
+                ? (200, boundaryProps) : (401, Data())
+        } == false, "Basic boundary accepted missing or wrong credentials")
+    }
+    let recoveryHome = ProcessInfo.processInfo.environment["TMPDIR"]! + "/gui-recovery"
+    try FileManager.default.createDirectory(atPath: recoveryHome, withIntermediateDirectories: false)
+    do {
+        let recovery = try MenuGateway.Recovery(home: recoveryHome)
+        expect(!recovery.dirty, "fresh recovery state wasn't clean")
+        try recovery.mark(port: 49123)
+        expect((try? MenuGateway.Recovery(home: recoveryHome)) == nil, "a peer acquired a live gateway's recovery lock")
+    }
+    let detached = try MenuGateway.Recovery(home: recoveryHome)
+    expect(detached.dirty, "relaunch lost evidence of an unverified detach")
+    print("PASS: Basic boundary rejects missing/wrong credentials; detached recovery is sticky and excludes a second owner")
     func refused(_ message: String, _ action: () throws -> Any) {
         expect((try? action()) == nil, message)
     }

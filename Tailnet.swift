@@ -7,6 +7,7 @@ struct TailnetStatus: Equatable {
     var dnsName: String?
     var httpsAdvertised = false
     var tunEnabled = false
+    var nodeID: String?
 
     private struct Wire: Decodable {
         struct Node: Decodable {
@@ -59,6 +60,11 @@ struct TailnetStatus: Equatable {
             // Prefer the modern map, including an empty map. Its values may be null.
             let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             let selfNode = object?["Self"] as? [String: Any]
+            if let id = selfNode?["ID"] as? String, (1...128).contains(id.utf8.count), id.utf8.allSatisfy({
+                (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
+            }) {
+                result.nodeID = id
+            }
             let advertised: Bool
             if let map = selfNode?["CapMap"] {
                 advertised = (map as? [String: Any])?["https"] != nil
@@ -110,11 +116,13 @@ struct TailnetCLI {
     let path: String?
     private let run: (String, [String]) -> Data?
 
+    static var environment: [String: String] {
+        ["TAILSCALE_BE_CLI": "1", "TERM": "dumb", "SHLVL": "1", "HOME": NSHomeDirectory()]
+    }
+
     init(executable: (String) -> Bool = FixedTool.executable,
          run: @escaping (String, [String]) -> Data? = { path, args in
-            FixedTool.capture(path, args, environment: [
-                "TAILSCALE_BE_CLI": "1", "TERM": "dumb", "SHLVL": "1", "HOME": NSHomeDirectory()
-            ])
+            FixedTool.capture(path, args, environment: TailnetCLI.environment)
          }) {
         path = Self.paths.first(where: executable)
         self.run = run
@@ -175,6 +183,7 @@ enum FixedTool {
     final class Child {
         private var pid: pid_t = 0
         private(set) var successful = false
+        private var reaped = false
 
         init(_ path: String, _ args: [String], environment: [String: String], input: Data?, output: Pipe? = nil) throws {
             let failure = LaunchFailure("Cannot start required tool at \(path)")
@@ -214,7 +223,7 @@ enum FixedTool {
                 // Input is bounded. Never block if the tool does not read stdin.
                 let fd = writer.fileDescriptor
                 guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0, (try? writer.write(contentsOf: input)) != nil else {
-                    stop(grace: 0)
+                    _ = stopAndVerify()
                     throw failure
                 }
             }
@@ -226,7 +235,8 @@ enum FixedTool {
             var result: pid_t
             repeat { result = waitpid(pid, &status, WNOHANG) } while result < 0 && errno == EINTR
             if result == 0 { return true }
-            successful = result == pid && status == 0
+            reaped = result == pid && (status & 0x7f) != 0x7f
+            successful = reaped && status == 0
             pid = 0
             return false
         }
@@ -245,12 +255,33 @@ enum FixedTool {
             }
         }
 
-        deinit { stop(grace: 0) }
+        // The GUI has a bounded teardown budget and must distinguish reaping
+        // its own process from losing the ability to wait for it.
+        func stopAndVerify() -> Bool {
+            if running {
+                kill(pid, SIGTERM)
+                let until = DispatchTime.now() + 0.5
+                while running && DispatchTime.now() < until { usleep(20_000) }
+                if running {
+                    kill(pid, SIGKILL)
+                    let until = DispatchTime.now() + 0.5
+                    while running && DispatchTime.now() < until { usleep(20_000) }
+                }
+            }
+            return reaped
+        }
+
+        deinit {
+            // A child explicitly stopped by the GUI may be stuck in the
+            // kernel; never turn its timeout into an unbounded deinit.
+            if running { kill(pid, SIGKILL) }
+        }
     }
 
     static func capture(_ path: String, _ args: [String], environment: [String: String] = [:], input: Data? = nil) -> Data? {
         let output = Pipe()
         guard let child = try? Child(path, args, environment: environment, input: input, output: output) else { return nil }
+        defer { _ = child.stopAndVerify() }
         var result = Data(), buffer = [UInt8](repeating: 0, count: 4096)
         let end = DispatchTime.now() + 3
         let fd = output.fileHandleForReading.fileDescriptor

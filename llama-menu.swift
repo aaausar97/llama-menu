@@ -42,11 +42,30 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var polling: Task<Void, Never>?
 
     var launchEnvironment = LaunchEnvironment()
+    private var useAuthenticatedLaunch = false
+    private var guiLaunchEnvironment: LaunchEnvironment {
+        var environment = launchEnvironment
+        if useAuthenticatedLaunch && environment.env["LLAMA_SERVER_ALLOW_REMOTE"] == nil {
+            environment.env["LLAMA_SERVER_ALLOW_REMOTE"] = "1"
+        }
+        return environment
+    }
+
+    var networkTools: () -> MenuGateway.IO = MenuGateway.IO.live
+    private var networkRun: MenuNetworkRun?
+    private var networkURL: String?
+    private var networkNote: String?
+    private var networkChecking = false
+    private var networkStopRequested = false
+    private var networkCleanup = false
+    private var networkCopyPending = false
+    private var networkQuit: ((Bool) -> Void)?
+    private var networkHome: String { launchEnvironment.home }
     var modelsDir: String { launchEnvironment.modelsDirectory }
     private var ownedEndpoint: Bind?
     private var ownedCredential: BackendKey?
     private var configuredEndpoint: Result<(endpoint: Bind, source: LaunchCore.PortSource), Error> {
-        Result { try LaunchCore.guiEndpoint(settings, custom: customFlags, environment: launchEnvironment) }
+        Result { try LaunchCore.guiEndpoint(settings, custom: customFlags, environment: guiLaunchEnvironment) }
     }
     private var fallbackTarget: Bind? { ownedEndpoint ?? (try? configuredEndpoint.get().endpoint) }
     var serverURL: String? { fallbackTarget?.url?.absoluteString }
@@ -124,6 +143,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.title = "🤖"
         statusItem.button?.font = NSFont.systemFont(ofSize: 14)
+        inspectNetworkRecovery()
         checkHealth()
         updateMenu()
         Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
@@ -135,7 +155,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func updateMenu() { statusItem.menu = makeMenu() }
 
-    private var canReplace: Bool { !changing && (!isRunning || (modelLoaded && child?.stopping == false)) }
+    private var canReplace: Bool { networkQuit == nil && !changing && (!isRunning || (modelLoaded && child?.stopping == false)) }
     private func canLaunch(to endpoint: Bind?) -> Bool {
         guard let endpoint else { return false }
         return canReplace && (isRunning || blockedEndpoint != endpoint)
@@ -148,7 +168,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let configured = configuredEndpoint
         let next = try? configured.get()
         let canLaunch = self.canLaunch(to: next?.endpoint)
-        let canSwitchModel = self.canLaunch(to: try? LaunchCore.guiEndpoint(settings, environment: launchEnvironment).endpoint)
+        let canSwitchModel = self.canLaunch(to: try? LaunchCore.guiEndpoint(settings, environment: guiLaunchEnvironment).endpoint)
         let displayedTuning = displayedModelTuning()
         let metrics = observation.metrics()
         var endpointRows = self.endpointRows
@@ -380,11 +400,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         adv.addItem(NSMenuItem.separator())
         let cf = NSMenuItem(title: "Custom Flags...", action: #selector(customCmd), keyEquivalent: "e"); cf.target = self; adv.addItem(cf)
-        cf.isEnabled = (try? launchEnvironment.backendMode()) == .local
+        cf.isEnabled = (try? guiLaunchEnvironment.backendMode()) == .local
         let rd = NSMenuItem(title: "Reset to Defaults", action: #selector(resetAll), keyEquivalent: ""); rd.target = self; adv.addItem(rd)
 
         let ai = NSMenuItem(title: "Advanced Settings", action: nil, keyEquivalent: "")
         ai.submenu = adv; menu.addItem(ai)
+        let network = NSMenuItem(title: "Network", action: nil, keyEquivalent: "")
+        network.submenu = makeNetworkMenu()
+        menu.addItem(network)
 
         // Server control
         menu.addItem(NSMenuItem.separator())
@@ -483,6 +506,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func resetAll() {
         settings.reset(defaults: preferences)
         useSpeculative = false; draftModel = ""; customFlags = []
+        useAuthenticatedLaunch = false
         updateMenu()
     }
 
@@ -493,7 +517,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         return try LaunchCore.guiArguments(seed, modelPath: launchEnvironment.modelPath(currentModel),
                                            draftPath: selectedDraft.map(launchEnvironment.modelPath),
-                                           custom: customFlags, environment: launchEnvironment)
+                                           custom: customFlags, environment: guiLaunchEnvironment)
     }
 
     @objc func customCmd() {
@@ -535,20 +559,36 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func launch(model: String, flags: [String]) {
         guard canReplace else { return }
-        do {
-            let generated = flags.isEmpty && !model.isEmpty
-            var launchSettings = settings
-            if generated {
-                launchSettings.applyModelTuning(loadedModelTuning(for: model))
+        var launchSettings = settings
+        if flags.isEmpty && !model.isEmpty {
+            launchSettings.applyModelTuning(loadedModelTuning(for: model))
+        }
+        let environment = guiLaunchEnvironment, draft = selectedDraft, staged = launchSettings
+        let makePlan = {
+            try LaunchCore.plan(.gui(staged), model: model, draft: draft, custom: flags, environment: environment)
+        }
+        func apply(_ result: Result<LaunchPlan, Error>) {
+            do {
+                let plan = try result.get()
+                if plan.endpoint == ownedEndpoint { replace(plan, model: model, flags: flags) }
+                else { checkAndStart(plan, model: model, flags: flags) }
+            } catch { updateMenu(); sa("Failed", error.localizedDescription) }
+        }
+        if (try? environment.backendMode()) == .authenticated {
+            // Keychain can ask for consent. Leave the menu and any existing
+            // server responsive while preparing an explicitly requested launch.
+            changing = true
+            updateMenu()
+            preflight = Task {
+                let result = await Task.detached { Result(catching: makePlan) }.value
+                guard !Task.isCancelled else { return }
+                changing = false
+                preflight = nil
+                apply(result)
             }
-            let plan = try LaunchCore.plan(.gui(launchSettings), model: model, draft: selectedDraft,
-                                           custom: flags, environment: launchEnvironment)
-            if plan.endpoint == ownedEndpoint {
-                replace(plan, model: model, flags: flags)
-            } else {
-                checkAndStart(plan, model: model, flags: flags)
-            }
-        } catch { sa("Failed", error.localizedDescription) }
+        } else {
+            apply(Result(catching: makePlan))
+        }
     }
 
     private func replace(_ plan: LaunchPlan, model: String, flags: [String]) {
@@ -615,6 +655,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func clearChild() {
+        disableNetwork()
         cancelPolling()
         child = nil
         ownedEndpoint = nil
@@ -624,6 +665,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func stop(completion: @escaping (Bool) -> Void) {
         guard !changing, let owned = child, !owned.stopping else { completion(false); return }
+        disableNetwork()
         do { try owned.requestStop() }
         catch {
             if !owned.running { clearChild() }
@@ -652,7 +694,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.async { waitForExit() }
     }
 
-    @objc func stopServer() { stop { _ in } }
+    @objc func stopServer() {
+        if networkQuit == nil { stop { _ in } }
+    }
     @objc func unload() { stopServer() }
     @objc func openWeb() {
         if let serverURL, let url = URL(string: serverURL) { NSWorkspace.shared.open(url) }
@@ -664,6 +708,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func prepareToQuit(reply: @escaping (Bool) -> Void) -> NSApplication.TerminateReply {
+        if networkRun != nil {
+            guard networkQuit == nil else { return .terminateCancel }
+            networkQuit = reply
+            disableNetwork()
+            return .terminateLater
+        }
+        return quitBackend(reply: reply)
+    }
+
+    private func quitBackend(reply: @escaping (Bool) -> Void) -> NSApplication.TerminateReply {
         if !isRunning {
             preflight?.cancel()
             preflight = nil
@@ -879,6 +933,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         return "This app  \(Inventory.Row(observation: $0.observation, health: health).title)"
                     }
                     lastHealth = result
+                    if let run = networkRun, networkBackend?.listener != run.listener { disableNetwork() }
                     updateMenu()
                 }
 
@@ -916,6 +971,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         }
                         endpointRows = titles
                         lastHealth = key == nil ? nil : notVerified
+                        disableNetwork()
                     }
                     updateMenu()
                     if details != nil || key != nil || attempt == attempts { return }
@@ -928,6 +984,218 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     sa("Timeout", "Server not ready: \(result?.message ?? "unknown").")
                 }
             }
+        }
+    }
+
+    // ─── NETWORK ────────────────────────────────────────────────────────────────
+
+    private var networkBackend: (listener: Observation, endpoint: Bind, key: BackendKey)? {
+        guard customFlags.isEmpty, modelLoaded, let child, !child.stopping,
+              let endpoint = ownedEndpoint, let key = ownedCredential,
+              let selection = observation.choice.selection, selection.ownedEndpoint == endpoint,
+              selection.observation.runtime.pid == child.pid,
+              selection.observation.isBound(to: endpoint), selection.observation.sockets.count == 1 else { return nil }
+        return (selection.observation, endpoint, key)
+    }
+
+    private func makeNetworkMenu() -> NSMenu {
+        let menu = NSMenu(title: "Network")
+        menu.autoenablesItems = false
+        @discardableResult func item(_ title: String, _ action: Selector? = nil, enabled: Bool = true) -> NSMenuItem {
+            let row = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+            row.target = self
+            row.isEnabled = action != nil && enabled
+            return row
+        }
+        let activeURL = networkRun?.lease.forwards == true && networkBackend?.listener == networkRun?.listener
+            ? networkURL : nil
+        let phase: String
+        if networkCleanup { phase = "Cleanup Required" }
+        else if activeURL != nil { phase = "Tailnet HTTPS On" }
+        else if let run = networkRun {
+            phase = run.lease.running && networkURL == nil ? "Verifying Tailnet HTTPS…" : "Stopping Tailnet HTTPS…"
+        } else { phase = "Local Only" }
+        item(phase)
+        if let networkNote { item(networkNote) }
+        item("Set Up Tailscale…", #selector(checkNetworkSetup), enabled: !networkChecking && networkRun == nil)
+        item("Open Tailscale App", #selector(openTailscaleApp))
+        item("Tailscale Download", #selector(openTailscaleDownload))
+        item("MagicDNS and HTTPS Admin Docs", #selector(openHTTPSDocs))
+        item("Tailscale Serve Help", #selector(openServeDocs))
+        menu.addItem(.separator())
+        item("Backend Keychain Setup…", #selector(openBackendKeychain))
+        let auth = item("Authenticate Next Generated Launch", #selector(toggleNetworkBackendAuth),
+                        enabled: launchEnvironment.env["LLAMA_SERVER_ALLOW_REMOTE"] == nil && networkRun == nil)
+        auth.state = (try? guiLaunchEnvironment.backendMode()) == .authenticated ? .on : .off
+        if networkBackend == nil { item("Requires a ready, authenticated generated server owned by this app") }
+        menu.addItem(.separator())
+        item("Enable Tailnet HTTPS…", #selector(enableNetwork),
+             enabled: !changing && networkBackend != nil && networkRun == nil && !networkChecking && !networkCleanup)
+        item("Disable Tailnet HTTPS", #selector(disableNetwork), enabled: networkRun?.lease.running == true)
+        if let activeURL { item(activeURL) }
+        let copy = item("Copy Tailnet API Endpoint (/v1)", #selector(copyNetworkEndpoint(_:)), enabled: activeURL != nil)
+        copy.representedObject = networkRun?.id
+        if activeURL != nil {
+            item("Client authentication: HTTP Basic as llama")
+            item("Chat: \(MenuGateway.chat)")
+            item("Embeddings: \(MenuGateway.embeddings) (embedding model required)")
+        }
+        return menu
+    }
+
+    func inspectNetworkRecovery() {
+        guard !networkChecking, networkRun == nil else { return }
+        networkChecking = true
+        Task { [home = networkHome] in
+            let dirty = await Task.detached { MenuGateway.Recovery.inspect(home: home) }.value
+            networkChecking = false
+            networkCleanup = dirty
+            networkNote = dirty ? MenuGateway.cleanup : nil
+            updateMenu()
+        }
+    }
+
+    @objc private func checkNetworkSetup() {
+        guard !networkChecking, networkRun == nil else { return }
+        networkChecking = true
+        networkNote = "Checking Tailscale and Caddy…"
+        updateMenu()
+        Task { [home = networkHome, tools = networkTools] in
+            let (note, dirty) = await Task.detached {
+                if MenuGateway.Recovery.inspect(home: home) { return (MenuGateway.cleanup, true) }
+                do {
+                    _ = try tools().prerequisites()
+                    return ("Tailscale, HTTPS and Caddy detected; Serve config empty", false)
+                } catch { return (error.localizedDescription, false) }
+            }.value
+            networkChecking = false
+            networkCleanup = dirty
+            networkNote = note
+            updateMenu()
+        }
+    }
+
+    @objc private func toggleNetworkBackendAuth() {
+        guard launchEnvironment.env["LLAMA_SERVER_ALLOW_REMOTE"] == nil, networkRun == nil else { return }
+        useAuthenticatedLaunch.toggle()
+        updateMenu()
+    }
+
+    func openNetworkURL(_ url: URL) { NSWorkspace.shared.open(url) }
+
+    @objc private func openTailscaleApp() {
+        let app = URL(fileURLWithPath: "/Applications/Tailscale.app")
+        if FileManager.default.fileExists(atPath: app.path) { openNetworkURL(app) }
+        else { sa("Tailscale app not found", "Use Tailscale Download, or open your existing Tailscale client to connect.") }
+    }
+
+    @objc private func openTailscaleDownload() {
+        openNetworkURL(URL(string: "https://tailscale.com/download/macos")!)
+    }
+
+    @objc private func openHTTPSDocs() {
+        openNetworkURL(URL(string: "https://tailscale.com/kb/1153/enabling-https")!)
+    }
+
+    @objc private func openServeDocs() {
+        openNetworkURL(URL(string: "https://tailscale.com/kb/1242/tailscale-serve")!)
+    }
+
+    @objc private func openBackendKeychain() {
+        let alert = NSAlert()
+        alert.messageText = "Backend Keychain Setup"
+        alert.informativeText = "In Keychain Access, add a generic password to the login keychain (File → New Password Item). Item: com.llama-menu.backend. Account: llama-server. Use a unique random key of 32–256 ASCII letters, digits, hyphens or underscores. Then select Authenticate Next Generated Launch and explicitly start or restart your generated server. This does not share it."
+        alert.addButton(withTitle: "Open Keychain Access")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let paths = ["/System/Library/CoreServices/Applications/Keychain Access.app",
+                     "/System/Applications/Utilities/Keychain Access.app", "/Applications/Utilities/Keychain Access.app"]
+        if let path = paths.first(where: FileManager.default.fileExists(atPath:)) {
+            openNetworkURL(URL(fileURLWithPath: path))
+        } else {
+            sa("Keychain Access not found", "Open Keychain Access yourself to create or update the backend item.")
+        }
+    }
+
+    private func confirmNetworkPassword() -> String? {
+        let alert = NSAlert()
+        alert.messageText = "Enable Tailnet HTTPS?"
+        alert.informativeText = "This app will own one foreground Tailscale Serve HTTPS route on port 443 and a private, authenticated loopback gateway to this model. Keep Serve administration exclusive while sharing. No Funnel, enrollment or existing rules are changed. Use a separate strong client password (24–72 printable ASCII characters, no spaces); clients use HTTP Basic as llama. Disable or quit to end this session."
+        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Enable Tailnet HTTPS")
+        alert.addButton(withTitle: "Cancel")
+        defer { field.stringValue = "" }
+        return alert.runModal() == .alertFirstButtonReturn ? field.stringValue : nil
+    }
+
+    @objc private func enableNetwork() {
+        guard !changing, networkRun == nil, !networkChecking, !networkCleanup, let initial = networkBackend,
+              let password = confirmNetworkPassword(), let current = networkBackend,
+              !changing, networkRun == nil, !networkChecking, !networkCleanup, current.listener == initial.listener,
+              current.endpoint == initial.endpoint, current.key.value == initial.key.value, child?.running == true else { return }
+        let lease = GatewayLease()
+        let listener = current.listener, runtime = listener.runtime
+        let seal = BackendSeal(runtime: runtime, endpoint: current.endpoint, listener: listener) {
+            lease.running && RuntimeID.read(runtime.pid) == runtime
+        }
+        let run = MenuNetworkRun(listener: listener, lease: lease, ready: { [weak self] url in
+            guard let self, lease.forwards, self.networkBackend?.listener == listener else {
+                lease.stop()
+                return
+            }
+            self.networkURL = url
+            self.updateMenu()
+        }, ended: { [weak self] reason, cleanup in
+            self?.networkEnded(reason: reason, cleanup: cleanup)
+        })
+        networkRun = run
+        networkNote = nil
+        updateMenu()
+        run.start(tools: networkTools, home: networkHome, seal: seal, key: current.key, password: password)
+    }
+
+    @objc private func disableNetwork() {
+        guard let run = networkRun else { return }
+        networkStopRequested = true
+        networkURL = nil
+        run.stop()
+        updateMenu()
+    }
+
+    private func networkEnded(reason: String?, cleanup: Bool) {
+        networkRun = nil
+        networkURL = nil
+        networkCopyPending = false
+        networkCleanup = cleanup
+        networkNote = cleanup ? MenuGateway.cleanup : (networkStopRequested ? nil : reason)
+        networkStopRequested = false
+        let quit = networkQuit
+        networkQuit = nil
+        updateMenu()
+        if let reply = quit {
+            if cleanup { reply(false) }
+            else {
+                switch quitBackend(reply: reply) {
+                case .terminateNow: reply(true)
+                case .terminateCancel: reply(false)
+                default: break
+                }
+            }
+        }
+    }
+
+    @objc private func copyNetworkEndpoint(_ item: NSMenuItem) {
+        guard !networkCopyPending, item.isEnabled, let run = networkRun, let url = networkURL,
+              item.representedObject as? UUID == run.id, run.lease.forwards,
+              networkBackend?.listener == run.listener else { return }
+        networkCopyPending = true
+        run.verifyCopy { [weak self] valid in
+            guard let self, self.networkRun === run else { return }
+            self.networkCopyPending = false
+            guard valid, self.networkURL == url, run.lease.forwards,
+                  self.networkBackend?.listener == run.listener else { return }
+            self.clipboard(url)
         }
     }
 

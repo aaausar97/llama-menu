@@ -1,4 +1,66 @@
 #!/bin/bash
+run_menu_fixture() {
+    local tmp=$1 fixture=$2
+    shift 2
+    xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -D MENU_TEST -o "$tmp/menu-tests" \
+        LaunchCore.swift OwnedChild.swift ProbeClient.swift ServerInventory.swift Tailnet.swift GatewayPublication.swift \
+        TailnetGateway.swift TailnetRelay.swift MenuGateway.swift MenuNetworkRun.swift MenuObservation.swift \
+        llama-menu.swift tests/MenuTests.swift -framework Cocoa
+    if [[ -n "$fixture" ]]; then
+        LLAMA_SERVER_BIN=/bin/bash LLAMA_MODELS_DIR="$tmp" "$tmp/menu-tests" "$tmp" "$fixture"
+    else
+        LLAMA_SERVER_BIN=/bin/bash LLAMA_MODELS_DIR="$tmp" "$@" "$tmp/menu-tests" "$tmp"
+    fi
+}
+
+run_bundle_rebuild_fixture() {
+    local root=$1 tmp=$2 build="$2/build" app="$2/build/llama-menu.app"
+    local template="$root/llama-menu.app" snapshot="$2/template.app" out
+    /usr/bin/ditto "$template" "$snapshot"
+
+    /bin/bash "$root/build.sh" "$build"
+    [[ -x "$build/llama-launch" && -x "$app/Contents/MacOS/llama-menu" ]]
+    /usr/bin/codesign --verify --deep --strict "$app"
+    echo 'PASS: fresh build and deep strict assembled app signature'
+
+    touch "$app/Contents/Resources/stale-resource"
+    cp "$app/Contents/MacOS/llama-menu" "$app/Contents/MacOS/stale-executable"
+    /bin/bash "$root/build.sh" "$build"
+    [[ ! -e "$app/Contents/Resources/stale-resource" && ! -e "$app/Contents/MacOS/stale-executable" ]]
+    /usr/bin/codesign --verify --deep --strict "$app"
+    echo 'PASS: rebuild removed stale resource and executable and passed deep strict signature verification'
+
+    if /bin/bash "$root/build.sh" "$root" >"$tmp/refusal" 2>&1 ||
+        ! grep -Fq 'output must not be the tracked app bundle' "$tmp/refusal"; then
+        echo 'FAIL: build did not refuse to replace the tracked template' >&2
+        return 1
+    fi
+    if /bin/bash "$root/build.sh" "$template/new-output" >"$tmp/refusal" 2>&1 ||
+        ! grep -Fq 'output must not be inside the tracked app bundle' "$tmp/refusal"; then
+        echo 'FAIL: build did not refuse output inside the tracked template' >&2
+        return 1
+    fi
+    mkdir -p "$tmp/unrelated/llama-menu.app" "$tmp/linked"
+    touch "$tmp/unrelated/llama-menu.app/keep"
+    ln -s "$app" "$tmp/linked/llama-menu.app"
+    for out in "$tmp/unrelated" "$tmp/linked"; do
+        if /bin/bash "$root/build.sh" "$out" >"$tmp/refusal" 2>&1 ||
+            ! grep -Fq 'refusing to replace output that is not a llama-menu bundle' "$tmp/refusal"; then
+            echo 'FAIL: build did not refuse unexpected app output' >&2
+            return 1
+        fi
+    done
+    [[ -f "$tmp/unrelated/llama-menu.app/keep" && -L "$tmp/linked/llama-menu.app" ]]
+    mkdir -p "$tmp/launcher-dir/llama-launch"
+    if /bin/bash "$root/build.sh" "$tmp/launcher-dir" >"$tmp/refusal" 2>&1 ||
+        ! grep -Fq 'refusing to replace unexpected llama-launch output' "$tmp/refusal"; then
+        echo 'FAIL: build did not refuse to replace a directory with the launcher' >&2
+        return 1
+    fi
+    diff -r "$snapshot" "$template"
+    echo 'PASS: protected output paths refused and tracked template unchanged'
+}
+
 run_checks() (
 set -eu
 unset LLAMA_SERVER_ALLOW_REMOTE
@@ -28,11 +90,10 @@ else
 fi
 bash build.sh "$tmp/build"
 echo 'PASS: macOS 14 Cocoa app and launch helper compiled'
-xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -D MENU_TEST -o "$tmp/menu-tests" \
-    LaunchCore.swift OwnedChild.swift ProbeClient.swift ServerInventory.swift Tailnet.swift GatewayPublication.swift \
-    TailnetGateway.swift TailnetRelay.swift MenuObservation.swift llama-menu.swift tests/MenuTests.swift -framework Cocoa
 if [[ "$offline" == --offline ]]; then
-    LLAMA_SERVER_BIN=/bin/bash LLAMA_MODELS_DIR="$tmp" "$tmp/menu-tests" "$tmp"
+    /usr/bin/codesign --verify --deep --strict "$tmp/build/llama-menu.app"
+    echo 'PASS: strict assembled app signature'
+    run_menu_fixture "$tmp" ''
     /bin/cp llama "$tmp/build/llama"
     if /bin/bash "$tmp/build/llama" tailnet >"$tmp/usage" 2>&1 ||
         ! grep -q 'llama-launch: Use llama tailnet status' "$tmp/usage"; then
@@ -42,13 +103,22 @@ if [[ "$offline" == --offline ]]; then
     echo 'PASS: built wrapper dispatches tailnet usage without querying a service'
     /usr/bin/vtool -show-build "$tmp/build/llama-launch" | grep 'minos 14.0'
     /usr/bin/vtool -show-build "$tmp/build/llama-menu.app/Contents/MacOS/llama-menu" | grep 'minos 14.0'
-    run_tailnet_fixtures --gateway
+    # The compile-only helpers have independent scratch outputs. Run them
+    # alongside the gateway fixture under the same sandbox and watchdog.
+    run_tailnet_fixtures --gateway &
+    jobs=("$!")
     for script in tests/discovery.sh tests/shell-launch.sh tests/auth-launch.sh; do
-        /bin/bash "$script" --build-only
+        /bin/bash "$script" --build-only &
+        jobs+=("$!")
     done
+    failed=0
+    for job in "${jobs[@]}"; do
+        wait "$job" || failed=1
+    done
+    [[ "$failed" == 0 ]]
     echo 'PASS: discovery, menu observability, shell and auth integration helpers compiled (socket fixtures not run)'
 else
-    LLAMA_SERVER_BIN=/bin/bash LLAMA_MODELS_DIR="$tmp" sandbox-exec -p "$profile" "$tmp/menu-tests" "$tmp"
+    run_menu_fixture "$tmp" '' sandbox-exec -p "$profile"
     /bin/bash tests/tailnet.sh --gateway
     bash tests/discovery.sh
     bash tests/shell-launch.sh

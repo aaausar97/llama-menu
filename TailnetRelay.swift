@@ -163,6 +163,19 @@ enum SocketAddress {
         return .v4(address)
     }
 
+    static func reserveLoopback() throws -> (Int32, Bind) {
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = INADDR_LOOPBACK.bigEndian
+        let fd = try Self.v4(address).listen(on: nil)
+        guard let endpoint = endpoint(fd, peer: false), endpoint.host == "127.0.0.1", endpoint.port != 0 else {
+            close(fd)
+            throw LaunchFailure("Cannot identify the reserved loopback port")
+        }
+        return (fd, endpoint)
+    }
+
     static func socketPath(_ path: String) -> Self? {
         var address = sockaddr_un()
         guard path.hasPrefix("/"), !path.utf8.contains(0), path.utf8.count < MemoryLayout.size(ofValue: address.sun_path) else { return nil }
@@ -291,9 +304,9 @@ final class ByteRelay {
         source.resume()
     }
 
-    func stop() {
+    @discardableResult func stop() -> Bool {
         source.cancel()
-        _ = group.wait(timeout: .now() + 2)
+        return group.wait(timeout: .now() + 2) == .success
     }
 
     // Raw duplex copy: one bounded buffer per direction with backpressure.

@@ -2,12 +2,32 @@
 # Build both Swift executables without writing into the tracked app bundle.
 set -eu
 
-root=$(cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+template="$root/llama-menu.app"
 out=${1:-"$root/.build"}
+[[ "$out" = /* ]] || out="$PWD/$out"
+# Check the nearest existing directory before mkdir can touch the template.
+parent=$out
+while [[ ! -d "$parent" ]]; do parent=${parent%/*}; parent=${parent:-/}; done
+parent=$(cd -- "$parent" && pwd -P)
+case "$parent/" in
+    "$template/"*) echo 'build.sh: output must not be inside the tracked app bundle' >&2; exit 1 ;;
+esac
 mkdir -p "$out"
-out=$(cd -- "$out" && pwd)
-if [[ "$out/llama-menu.app" -ef "$root/llama-menu.app" ]]; then
+out=$(cd -- "$out" && pwd -P)
+app="$out/llama-menu.app"
+launcher="$out/llama-launch"
+if [[ "$app" -ef "$template" ]]; then
     echo 'build.sh: output must not be the tracked app bundle' >&2
+    exit 1
+fi
+if [[ -L "$app" ]] || { [[ -e "$app" ]] &&
+    [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist" 2>/dev/null) != com.local.llama-menu ]]; }; then
+    echo 'build.sh: refusing to replace output that is not a llama-menu bundle' >&2
+    exit 1
+fi
+if [[ -L "$launcher" || ( -e "$launcher" && ! -f "$launcher" ) ]]; then
+    echo 'build.sh: refusing to replace unexpected llama-launch output' >&2
     exit 1
 fi
 if ! xcrun --find swiftc >/dev/null; then
@@ -18,9 +38,22 @@ fi
 target="$(uname -m)-apple-macosx14.0"
 shared=("$root/LaunchCore.swift" "$root/OwnedChild.swift" "$root/ProbeClient.swift" "$root/ServerInventory.swift"
     "$root/Tailnet.swift" "$root/GatewayPublication.swift")
-xcrun swiftc -target "$target" -o "$out/llama-launch" "${shared[@]}" \
+stage=$(mktemp -d "$out/.llama-build.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+staged_app="$stage/llama-menu.app"
+
+xcrun swiftc -target "$target" -o "$stage/llama-launch" "${shared[@]}" \
     "$root/TailnetGateway.swift" "$root/TailnetRelay.swift" "$root/llama-launch.swift"
-ditto "$root/llama-menu.app" "$out/llama-menu.app"
-mkdir -p "$out/llama-menu.app/Contents/MacOS"
-xcrun swiftc -target "$target" -o "$out/llama-menu.app/Contents/MacOS/llama-menu" \
-    "${shared[@]}" "$root/MenuObservation.swift" "$root/llama-menu.swift" -framework Cocoa
+ditto "$template" "$staged_app"
+mkdir -p "$staged_app/Contents/MacOS"
+xcrun swiftc -target "$target" -o "$staged_app/Contents/MacOS/llama-menu" \
+    "${shared[@]}" "$root/TailnetGateway.swift" "$root/TailnetRelay.swift" "$root/MenuGateway.swift" \
+    "$root/MenuNetworkRun.swift" "$root/MenuObservation.swift" "$root/llama-menu.swift" -framework Cocoa
+/usr/bin/codesign --force --sign - --timestamp=none "$staged_app"
+/usr/bin/codesign --verify --deep --strict "$staged_app"
+
+# Retire the previous bundle inside our private stage rather than deleting
+# directly at the user-supplied output path.
+if [[ -d "$app" ]]; then mv -- "$app" "$stage/previous.app"; fi
+mv -- "$staged_app" "$app"
+mv -- "$stage/llama-launch" "$launcher"

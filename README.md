@@ -255,6 +255,13 @@ Checks don't overlap. Missing measurements are not zero, but a reported zero is 
 - Processing and queued requests
 - Total decode calls
 
+### Network — optional private Tailnet HTTPS
+
+- **Local Only** is the default. **Set Up Tailscale…** checks prerequisites without changing them; the separate buttons open Tailscale, Keychain Access, or the relevant Tailscale pages only when requested. Set up the [backend key](#authenticated-loopback-backend-for-a-private-https-gateway), select **Authenticate Next Generated Launch**, then explicitly start or restart a generated server. This step keeps the server local. Custom Flags and external listeners cannot be shared here.
+- With built-in Tailscale HTTPS and MagicDNS already advertised, a supported Tailscale CLI, an existing Homebrew Caddy, and an empty Serve configuration, choose **Enable Tailnet HTTPS…** and confirm one app-owned foreground Serve session on HTTPS port 443. Enter a separate strong client password (24–72 printable ASCII characters without spaces). No login, enrollment, direct bind, background Serve, Funnel, or broad Serve changes are performed. Use a node where you have exclusive Serve administration; the Tailscale CLI cannot atomically check and start a session.
+- While sharing is active and verified, **Network** displays the exact credential-free `https://NODE/v1` URL. Use **Copy Tailnet API Endpoint (/v1)** to copy it. The readout disappears when sharing ends. Verify TLS and use **HTTP Basic** as `llama` with the client password, not the Keychain backend key, a Bearer-only client, or a password embedded in the URL. Chat uses `POST /v1/chat/completions`; embeddings use `POST /v1/embeddings` and require a backend launched for embeddings. Both routes go to the same selected backend; an independently managed embeddings service is neither routed through this session nor changed. Checks at enable time do not run inference. **Copy API Endpoint (/v1)** still copies the verified local address for the managed child.
+- **Disable Tailnet HTTPS** closes forwarding without restarting the local backend. Stop, restart, and quit also end sharing; reopening the app never resumes it. If the original node, foreground task, or route teardown cannot be verified, **Cleanup Required** blocks sharing. Quit the app, and ask the administrator to verify on the **original node** that the foreground session and its saved loopback target are gone. The owner-only marker `~/.llama-menu/gui-serve-recovery` records the reserved target port; do not reuse it or archive the marker until teardown is independently confirmed and the app is no longer running. If you cannot verify ownership and absence, leave the marker and stay Local Only. Do not use a global reset, turn off mappings by port, or change other Serve rules.
+
 ### Server Control
 - **Start Server** — loads model and starts serving
 - **Stop Server** — asks this app’s server to exit
@@ -418,7 +425,7 @@ An authenticated launch that fails verification shows **backend authentication n
 
 The gateway requires an existing Homebrew Caddy at `/opt/homebrew/bin/caddy` or `/usr/local/bin/caddy`, a ready **CLI-owned** authenticated backend (`llama start` or `models serve` with `LLAMA_SERVER_ALLOW_REMOTE=1`), and an independent client password. The gateway won't adopt a GUI-owned or external listener. It rechecks the backend's `/props` key proof and only passes bytes to connections accepted by the original child, not by a process that reuses its port. Stop the gateway before stopping, restarting or rotating the backend. Use a supported Tailscale/Caddy build; an unrecognized result is a refusal, not a fallback.
 
-The foreground CLI reports when forwarding is enabled. At that same transition it can publish a short-lived, credential-free copy address for the matching read-only backend in the menu: verified MagicDNS and HTTPS port for Serve, or the verified IP and port for direct HTTPS. The menu does not run Tailscale, infer a route from settings, or use the address for probes, web chat, or launch. It won't choose between competing live gateways for one listener. Publication is a same-user local snapshot of the forwarding proof, not a reachability or TLS check; clients still need to verify HTTPS and authenticate separately.
+The foreground CLI reports when forwarding is enabled. At that same transition it can publish a short-lived, credential-free copy address for its matching read-only backend in the menu: verified MagicDNS and HTTPS port for Serve, or the verified IP and port for direct HTTPS. The menu does not manage this CLI gateway or use the published address for probes, web chat, or launch. It won't choose between competing live gateways for one listener. Publication is a same-user local snapshot of the forwarding proof, not a reachability or TLS check; clients still need to verify HTTPS and authenticate separately.
 
 Create a private file containing a Caddy bcrypt hash (cost 10–16), from an interactive terminal. Use a different strong password from the Keychain backend key. The gateway account is `llama`; clients must support HTTP Basic over verified HTTPS, including on `/health`, UI routes, `OPTIONS`, and API requests.
 
@@ -474,6 +481,20 @@ bash tests/check.sh --offline    # both builds and offline fixtures, always via 
 Set `TMPDIR` to an existing scratch parent before running checks. The normal suite includes socket fixtures that use ephemeral loopback ports. For socket-free checks, `bash tests/check.sh --offline` (equivalently `bash tests/tailnet.sh --check`) enters the same clean, bounded sandbox as the focused `bash tests/tailnet.sh --gateway`. The policy denies network and Mach lookup, restricts signals to self and children, blocks reading host home contents outside the checkout and fixture scratch, and confines writes to scratch. Ancestor metadata is needed for the compiler to resolve paths. Offline checks build both release binaries and the integration helpers, including the headless menu fixture, without running any socket fixtures, Tailscale, Caddy, real llama-server, or Keychain operations. They do not establish live gateway interoperability.
 
 `bash tests/discovery.sh --menu-only` runs the headless AppKit fixtures with an authenticated GUI launch and a separate read-only CLI launch. They use fake loopback servers, an injected test key, isolated preferences and a recording copy sink, not a live model, Keychain or the system clipboard.
+
+**Logged-in debugger smoke test (disposable macOS VM only):** In a disconnected VM, log in to a fresh local test account with an empty home, no models, no Tailscale or Caddy, and no backend key. In a source copy in that VM (not a shared host directory), build and verify the local bundle, then run its executable from that account's GUI Terminal or attach a debugger to it:
+
+```bash
+scratch=$(mktemp -d "$(pwd -P)/.gui-smoke.XXXXXXXX")
+mkdir "$scratch/models"
+TMPDIR="$scratch" bash build.sh "$scratch/build"
+/usr/bin/codesign --verify --deep --strict "$scratch/build/llama-menu.app"
+env -i HOME="$HOME" PATH=/usr/bin:/bin TMPDIR="$scratch" \
+    LLAMA_MODELS_DIR="$scratch/models" LLAMA_SERVER_PORT=49181 \
+    "$scratch/build/llama-menu.app/Contents/MacOS/llama-menu"
+```
+
+Verify the menu opens in **Local Only**, **Set Up Tailscale…** reports missing prerequisites, sharing is unavailable, and Quit exits. Do not open setup links or add credentials for this smoke test. The offline fixtures and bundle signature do not establish that a real logged-in menu launches, that live Serve/TLS and Caddy work together, or that Agent Harness can authenticate chat (separate acceptance, `t_3a69a237`).
 
 ### llama.cpp response assumptions
 

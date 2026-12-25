@@ -117,7 +117,11 @@ struct GatewayPlan {
         for token in [nil, "invalid"] as [String?] {
             guard let (status, _) = request(token), status == 401 || status == 403 else { return false }
         }
-        guard let (status, body) = request(key.value), status == 200 else { return false }
+        return provesProps(request(key.value))
+    }
+
+    static func provesProps(_ response: (Int, Data)?) -> Bool {
+        guard let (status, body) = response, status == 200 else { return false }
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         guard let props = try? decoder.decode(ServerProps.self, from: body) else { return false }
@@ -385,15 +389,17 @@ enum TailnetGateway {
         return id
     }
 
-    private static func request(socket: String, url: String, bearer: String? = nil, localTLS: Bool = false,
-                                timeout: String = "2") -> (Int, Data)? {
+    static func request(socket: String, url: String, bearer: String? = nil, localTLS: Bool = false,
+                        timeout: String = "2") -> (Int, Data)? {
+        request(url: url, options: ["--unix-socket", socket] + (localTLS ? ["--insecure"] : []),
+                authorization: bearer.map { "Bearer " + $0 }, timeout: timeout)
+    }
+
+    static func request(url: String, options: [String], authorization: String?, timeout: String) -> (Int, Data)? {
         var args = ["--disable", "--silent", "--max-time", timeout, "--max-filesize", "131072", "--noproxy", "*",
-                    "--unix-socket", socket, "--write-out", "%{http_code}"]
-        // Only the unauthenticated readiness check uses this private Unix
-        // socket exception; remote clients must verify the operator's cert.
-        if localTLS { args.append("--insecure") }
-        if bearer != nil { args += ["--header", "@-"] }
-        guard var body = FixedTool.capture("/usr/bin/curl", args + [url], input: bearer.map { Data("Authorization: Bearer \($0)\n".utf8) }),
+                    "--write-out", "%{http_code}"] + options
+        if authorization != nil { args += ["--header", "@-"] }
+        guard var body = FixedTool.capture("/usr/bin/curl", args + [url], input: authorization.map { Data("Authorization: \($0)\n".utf8) }),
               body.count >= 3, let status = Int(String(decoding: body.suffix(3), as: UTF8.self)) else { return nil }
         body.removeLast(3)
         return (status, body)

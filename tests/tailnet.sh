@@ -5,7 +5,8 @@ set -eu
 run_tailnet_fixtures() {
     local sources=(LaunchCore.swift Tailnet.swift tests/TailnetTests.swift) flags=()
     if [[ ${1:-} == --gateway ]]; then
-        sources+=(ProbeClient.swift ServerInventory.swift GatewayPublication.swift TailnetGateway.swift TailnetRelay.swift tests/TailnetGatewayTests.swift)
+        sources+=(ProbeClient.swift ServerInventory.swift GatewayPublication.swift TailnetGateway.swift TailnetRelay.swift
+                  MenuGateway.swift tests/TailnetGatewayTests.swift)
         flags+=(-D TAILNET_GATEWAY_TEST)
     fi
     xcrun swiftc -target "$(uname -m)-apple-macosx14.0" ${flags[@]+"${flags[@]}"} -o "$TMPDIR/tailnet-tests" "${sources[@]}"
@@ -18,18 +19,23 @@ run_sandboxed_fixtures() {
     shift
     cd -- "$root"
     export CLANG_MODULE_CACHE_PATH="$TMPDIR/module-cache"
-    if [[ ${1:-} == --check ]]; then
-        # Source the check functions rather than exposing an unsandboxed mode flag.
-        source tests/check.sh
-        run_checks "$root" --offline
-    else
-        run_tailnet_fixtures "$@"
-    fi
+    case "${1:-}" in
+        --check|--menu-network|--bundle-rebuild)
+            # Source the check functions rather than exposing an unsandboxed mode flag.
+            source tests/check.sh
+            case "$1" in
+                --check) run_checks "$root" --offline ;;
+                --menu-network) run_menu_fixture "$TMPDIR" "${2:-lifecycle}" ;;
+                --bundle-rebuild) run_bundle_rebuild_fixture "$root" "$TMPDIR" ;;
+            esac ;;
+        *) run_tailnet_fixtures "$@" ;;
+    esac
 }
 
 case "${1:-}" in
-    ''|--gateway|--check) [[ $# -le 1 ]] || exit 2 ;;
-    *) echo 'Usage: TMPDIR=existing-directory tests/tailnet.sh [--gateway|--check]' >&2; exit 2 ;;
+    ''|--gateway|--check|--bundle-rebuild) [[ $# -le 1 ]] || exit 2 ;;
+    --menu-network) [[ $# -le 2 && ${2:-lifecycle} =~ ^(lifecycle|paths|errors)$ ]] || exit 2 ;;
+    *) echo 'Usage: TMPDIR=existing-directory tests/tailnet.sh [--gateway|--check|--bundle-rebuild|--menu-network [lifecycle|paths|errors]]' >&2; exit 2 ;;
 esac
 root=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 parent=$(CDPATH= cd -- "${TMPDIR:?Set TMPDIR to an existing scratch parent}" && pwd -P)

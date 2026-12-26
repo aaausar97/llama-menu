@@ -11,7 +11,7 @@ Running local LLMs on macOS shouldn't be complicated. **llama-menu** gives you t
 **The solution:** llama-menu is a lightweight native macOS app that:
 
 - Uses **zero background resources** when idle (no daemon, no process)
-- Gives you **direct control** over llama.cpp launch flags within a loopback-only policy
+- Gives you **direct control** over llama.cpp launch flags, with one explicitly selected bind address
 - **Auto-swaps models** seamlessly — agents like Pi, Claude Code, and Hermes keep working when you switch
 - Scans `~/.models/` automatically — drop in a `.gguf` file and it appears in the menu
 - Applies **Apple Silicon optimizations** out of the box (Flash Attention, KV cache quantization, wired memory)
@@ -39,14 +39,14 @@ Running local LLMs on macOS shouldn't be complicated. **llama-menu** gives you t
 - **KV Cache Type** picker (F16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL) — pop-out submenu
 - **Per-model tuning** — Context, KV Cache, Batch Size, and Parallel Slots are saved by model path for the next generated launch/restart; **Revert Model Tuning to Fallback** restores that model to legacy defaults (including legacy global Batch fallback when no profile exists)
 - **Workload Presets** — quick snapshots for Single Request and Concurrent Requests, then fine-tune individual values
-- **Server Port** — save a loopback port for the next launch without interrupting a running server
+- **Server Host** and **Server Port** — save a bind address and port without interrupting a running server
 - **Memory Lock** and **High Priority** toggles (OFF by default)
 - **Flash Attention** toggle (ON by default)
 - **Speculative Decoding** — submenu with draft model selection
 - **Sampling Presets** — Standard, Reasoning, Creative, Structured modes
-- **Custom Flags** — edit replacement llama-server arguments while keeping the listener on loopback (supersedes generated model tuning while set)
+- **Custom Flags** — edit replacement llama-server arguments while still validating the listener (supersedes generated model tuning while set)
 - **Unload Model** — stops server, frees RAM
-- **Open Web Chat** — opens the running app-owned server, or the configured loopback endpoint if stopped
+- **Open Web Chat** — opens the app-owned server address, or the configured address if stopped
 - **Refresh** — re-scans `~/.models/` for new files
 - Server does NOT auto-start on launch — you control when models load
 - Auto-unloads model from RAM after 3 minutes of idle time
@@ -67,7 +67,8 @@ Advanced Settings
   ▸ Context: 16K        ← pop-out: 4K, 8K, 16K ✓, 32K, 64K, 128K
   ▸ KV Cache: q8_0      ← pop-out: F16, Q8_0 ✓, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL
   ▸ Batch Size: 2048     ← pop-out: 512, 1024, 2048 ✓, 4096
-  ▸ Server Port: 11434   ← edit or reset just the port
+  ▸ Server Host: 127.0.0.1
+  ▸ Server Port: 11434
   ─────────────────────
   ▸ Speculative Decoding
     Enable
@@ -232,7 +233,6 @@ Checks don't overlap. Missing measurements are not zero, but a reported zero is 
 - **Workload Presets** — save a complete tuning snapshot per selected model (Single Request or Concurrent Requests), then override Context/KV/Batch/Parallel individually. **Revert Model Tuning to Fallback** removes only the selected model profile.
 - Model tuning edits are **save-only**. They never stop/restart the server, change endpoint/auth/tools/exposure/custom flags, or mutate the running child. They apply on the next explicit generated **Start Server** or **Restart Server**.
 - Selecting a model row is itself a launch action (or launch+switch when already running).
-- **Server Port** — **Edit Server Port…** starts with the saved port and accepts ASCII digits for ports `1`–`65535`. **Reset Server Port to 11434** clears only the port; **Reset to Defaults** also clears it along with other settings. The submenu shows overrides and, when a different port is pending, the active managed port.
 - **Memory Lock** — toggle --mlock on/off (OFF by default)
 - **High Priority** — toggle --prio 2 on/off (OFF by default)
 - **Flash Attention** — toggle -fa on/off (ON by default)
@@ -255,23 +255,43 @@ Checks don't overlap. Missing measurements are not zero, but a reported zero is 
 - Processing and queued requests
 - Total decode calls
 
-### Network — optional private Tailnet HTTPS
+### Server Host and Server Port
 
-- **Local Only** is the default. **Set Up Tailscale…** checks prerequisites without changing them; the separate buttons open Tailscale, Keychain Access, or the relevant Tailscale pages only when requested. Set up the [backend key](#authenticated-loopback-backend-for-a-private-https-gateway), select **Authenticate Next Generated Launch**, then explicitly start or restart a generated server. This step keeps the server local. Custom Flags and external listeners cannot be shared here.
-- With built-in Tailscale HTTPS and MagicDNS already advertised, a supported Tailscale CLI, an existing Homebrew Caddy, and an empty Serve configuration, choose **Enable Tailnet HTTPS…** and confirm one app-owned foreground Serve session on HTTPS port 443. Enter a separate strong client password (24–72 printable ASCII characters without spaces). No login, enrollment, direct bind, background Serve, Funnel, or broad Serve changes are performed. Use a node where you have exclusive Serve administration; the Tailscale CLI cannot atomically check and start a session.
-- While sharing is active and verified, **Network** displays the exact credential-free `https://NODE/v1` URL. Use **Copy Tailnet API Endpoint (/v1)** to copy it. The readout disappears when sharing ends. Verify TLS and use **HTTP Basic** as `llama` with the client password, not the Keychain backend key, a Bearer-only client, or a password embedded in the URL. Chat uses `POST /v1/chat/completions`; embeddings use `POST /v1/embeddings` and require a backend launched for embeddings. Both routes go to the same selected backend; an independently managed embeddings service is neither routed through this session nor changed. Checks at enable time do not run inference. **Copy API Endpoint (/v1)** still copies the verified local address for the managed child.
-- **Disable Tailnet HTTPS** revokes forwarding immediately without restarting the local backend. Stop, restart, and quit also end forwarding; reopening the app never resumes it. Once Serve has started, the app releases its loopback port only after it has reaped the foreground process and confirmed the route is gone on the original node. If either proof is missing, **Cleanup Required** blocks sharing. A passive child of the app intentionally keeps the exact loopback port reserved, even after the app quits or disappears; it does not accept connections or forward traffic. The first Quit may leave the app open with **Cleanup Required**; a subsequent Quit can close the app without releasing the reservation. A cleanup marker by itself does not prove the port is held (for example, private proxy cleanup can fail after Serve is verified gone).
-- For recovery, quit the app and leave the owner-only `~/.llama-menu/gui-serve-recovery` marker in place. It records the loopback port and, for new sessions, the original node ID and DNS name. Ask the administrator to independently verify that the **exact original HTTPS route** to `127.0.0.1:<recorded port>` is absent on that **original node** and that the original foreground Serve session is gone. An empty config on another node is not evidence. Only after both checks, manually identify any remaining guard by its current ownership of that exact listener and the app's private guard entry point (`--private-menu-port-guard`) before releasing it. Do not signal a process based on recovered identity alone. Do not reuse the port or archive the marker until both checks succeed and the app is no longer running. If you cannot establish those facts, leave the guard and marker alone and stay Local Only. Never use a global reset, turn off mappings by port, or touch other Serve rules. Killing the guard or shutting down the OS removes the kernel reservation; neither proves that the route or session is gone.
+1. Open **Advanced Settings → Server Host → Edit Server Host…**. Keep `127.0.0.1` for local-only access, or enter one IP assigned to an active interface on this Mac. For example, enter `100.115.189.67` only if that exact IP is assigned locally. Enter IPv6 without brackets. DNS names, wildcards, multicast, broadcast, mapped IPv4 and scoped or link-local IPv6 are not accepted.
+2. Open **Advanced Settings → Server Port → Edit Server Port…** and enter an unused TCP port (`1`–`65535`, ASCII digits). The default is `11434`. Each control has its own reset; **Reset to Defaults** clears both.
+
+Saving leaves the running server and copy address unchanged. Choose a model or **Start Server** if stopped, or choose **Restart Server** to apply the saved address and port. Switching models while running keeps the previously applied Host/Port preferences. If the new address is unavailable or its port is occupied (including by a wildcard listener), the app normally refuses before stopping the current server. If it has to reuse its own socket, it checks ownership before stopping and checks for conflicts again after the child exits.
+
+**Binding is not authentication; HTTP is not TLS.** Only use a non-loopback address on a network you trust and restrict access separately. Selecting a Host doesn't configure Tailscale, HTTPS, or access policy.
+
+**Upgrading from the draft GUI Tailnet feature:** The new app does not clean up legacy Serve routes or port reservations. If you previously shared a server, arrange cleanup separately and independently verify that the old route is gone and the reservation is released before reusing the endpoint.
+
+Once the server is ready, choose **Copy API Endpoint (/v1)**. The default base URL is `http://127.0.0.1:11434/v1`. For a server bound to the example IP on port `8001` it is `http://100.115.189.67:8001/v1`; IPv6 URLs have brackets, e.g. `http://[fd12::beef]:8001/v1`. Use the actual URL and the ID from **Copy Advertised Model ID** (or `/v1/models`). Run each example against the appropriate model on the selected endpoint, not two independent servers on the same address and port:
+
+```bash
+BASE_URL=http://100.115.189.67:8001/v1
+
+# Chat: load a chat model; replace the example ID with the advertised chat model ID.
+curl "$BASE_URL/chat/completions" -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen_Qwen3.5-9B-Q4_K_M.gguf","messages":[{"role":"user","content":"Say hello."}]}'
+
+# Embeddings: launch an embedding model with embeddings enabled (e.g. --embedding).
+# Replace the example ID with the advertised embedding model ID.
+curl "$BASE_URL/embeddings" -H 'Content-Type: application/json' \
+  -d '{"model":"nomic-embed-text-v1.5.Q4_K_M.gguf","input":"A sample sentence."}'
+```
+
+Optional authentication is configured separately. With the [Keychain opt-in](#native-backend-authentication), protected routes expect `Authorization: Bearer <backend token>`; keep the token out of the URL and logs and don't send it over remote plaintext HTTP.
 
 ### Server Control
 - **Start Server** — loads model and starts serving
 - **Stop Server** — asks this app’s server to exit
-- **Restart Server** — applies the next-launch settings. Saving or resetting the port never restarts the server. Use **Restart Server** to change the active port; if the new port is occupied or cannot be checked, the current server stays running. **Copy API Endpoint (/v1)** continues to use the verified listener, not the saved port.
+- **Restart Server** — applies pending Host and Port settings and reloads the model
 - **Unload Model** — stops server, frees model RAM
 
 ### Other
-- **Open Web Chat** — opens the running app-owned server, or the configured loopback endpoint if stopped
-- **Copy API Endpoint (/v1)** — copies the selected listener's loopback API URL, or HTTPS when one active, verified CLI gateway matches that exact read-only listener. The URL contains no credentials, query, or fragment. If the gateway changes while the menu is open, reopen or refresh it before copying; the old action won't silently switch to loopback.
+- **Open Web Chat** — opens the app-owned server address, or the configured address if stopped
+- **Copy API Endpoint (/v1)** — copies the verified listener's active HTTP URL, or HTTPS when one active, verified CLI gateway matches the selected read-only listener. The URL contains no credentials, query, or fragment. If the gateway changes while the menu is open, reopen or refresh it before copying; the old action won't silently switch to loopback.
 - **Copy Advertised Model ID** — copies one eligible ID from `/v1/models` exactly as advertised, not a filename or a configured default. Missing, failed, stale, or multi-model responses disable the action. For a published gateway this uses a bounded startup snapshot, which may be absent even when the gateway works.
 - **Refresh** — re-scans `~/.models/` for new files
 
@@ -292,7 +312,7 @@ Applied automatically when you click "Start Server":
 -fa auto                   # Flash Attention (auto-enable)
 --jinja                    # Jinja templates (client function calling)
 --metrics                  # Enable metrics endpoint
---host 127.0.0.1           # Default loopback address (LLAMA_SERVER_HOST)
+--host 127.0.0.1           # Default address (GUI Server Host or LLAMA_SERVER_HOST can override)
 --port 11434               # Default TCP port (GUI Server Port or LLAMA_SERVER_PORT can override)
 --sleep-idle-seconds 180   # Auto-unload after 3 min idle
 ```
@@ -384,8 +404,8 @@ llama tailnet status     # Detect Tailscale; does not start exposure
 - `llama` and `models serve` share one CLI owner per user and home directory. Either launch command can replace that owner's server. `llama stop` and `llama restart` require a live CLI owner, even if `LLAMA_SERVER_BIN` has since changed. A small `llama-launch` supervisor runs only for the lifetime of the CLI child; it isn't an installed service.
 - `llama status` and `models list` show other local servers as **read-only**, alongside the CLI-owned PID, mode and RAM when available. `models current` prints just the model filename while the CLI owns a server; otherwise it reports endpoint status. Only the CLI supervisor supplies a local model filename or running marker.
 - The menu and CLI look for observable processes belonging to your user whose executable is named exactly `llama-server`. They show PIDs and actual TCP listeners, including non-default ports. Each controller also recognizes its own child under another executable name. A server controlled by the other interface is never adopted.
-- Health checks use numeric loopback only. Wildcard binds use `127.0.0.1` or `::1` in the same address family. Other binds, processes without visible listeners, and shared or changing endpoints can show **unknown**. A listener alone doesn't mean the server is ready. External telemetry needs a verified, unambiguous listener; copy actions also require readiness and recheck listener identity before writing.
-- If no identified listener accounts for the configured loopback endpoint, an HTTP response there is **external/unverified**. Launch preflight checks the endpoint in the actual launch arguments, including Custom Flags: an occupied TCP port (even without HTTP) or an inconclusive check prevents starting. Health checks don't follow redirects or send credentials.
+- For its own server, the GUI checks health at the exact launch address. CLI health checks and external telemetry use numeric loopback; external wildcard binds use `127.0.0.1` or `::1` in the same address family. Process-only rows and shared or changing endpoints can show **unknown**. Copy actions require a ready, verified listener and recheck identity before writing.
+- If no identified listener accounts for the configured endpoint, an HTTP response there is **external/unverified**. Launch preflight checks the exact address and port in the launch arguments, including Custom Flags: a TCP conflict (even without HTTP) or an inconclusive check prevents starting. Health checks don't follow redirects or send credentials.
 - Replacements validate the launch plan first. If the endpoint changes, the new target is checked before stopping the owned child; a conflict leaves it running. The controller waits for the child to exit and checks the target again before launch. A busy controller, lost ownership or a three-second stop timeout blocks replacement; there's no forced kill. An interrupted stop can still finish, but won't start a replacement.
 - Once the supervisor confirms the child exited, use `llama start` or `models serve` again, even after a late stop.
 - CLI control uses a private `$HOME/.llama-menu` directory (0700) and `owner` file (0600). Use a real, non-symlinked home directory. Damaged state or a supervisor crash without a confirmed exit blocks control. Remove stale `owner` only after independently confirming both the supervisor and server have exited. Never bypass a busy or slow stop.
@@ -394,19 +414,18 @@ llama tailnet status     # Detect Tailscale; does not start exposure
 
 - `LLAMA_SERVER_BIN`: an optional executable file path. An invalid override is an error; with no override, lookup checks `PATH`, then `/opt/homebrew/bin` and `/usr/local/bin`.
 - `LLAMA_MODELS_DIR`: an optional model directory used by the app, `llama start`, and `models` (including list, download, and delete). Defaults to `$HOME/.models`, or the account home when `HOME` is unset. Relative overrides are resolved from the working directory; quote values containing spaces.
-- `LLAMA_SERVER_HOST`: unset defaults to `127.0.0.1`. Use a dotted-decimal IPv4 loopback literal (`127.x.x.x`) or IPv6 `::1` (unbracketed in the setting). `localhost` means `127.0.0.1` without DNS. Blank values, wildcards, non-loopback addresses, other hostnames and Unix sockets are rejected in all modes.
-- `LLAMA_SERVER_PORT`: overrides the saved GUI port. The CLI uses this variable or `11434` and never reads GUI preferences. Explicit values must be ASCII decimal digits representing `1`–`65535`; blanks, signs and whitespace are invalid. Invalid environment values block launch even when Custom Flags supply a port.
-- The GUI reads its own environment, which need not match an interactive shell. These settings apply to the GUI, `llama start` / `llama restart` (including `spec`) and `models serve`. For example, `LLAMA_SERVER_HOST=::1 LLAMA_SERVER_PORT=18080 llama start` uses `http://[::1]:18080` for clients.
-- Custom Flags are for local mode only. A nonempty edit replaces the generated arguments and must include a single local model path (`-m` or `--model`). Quotes group tokens without shell expansion. Use at most one `--host ADDRESS` and `--port PORT` pair. An explicit custom port wins; if omitted, the GUI uses `LLAMA_SERVER_PORT`, then the saved **Server Port** (default `11434`). An omitted host uses the configured loopback address. Duplicate, alternate and `--flag=value` bind forms are rejected. So are native API-key settings, server tools, MCP settings, native config/router paths and presets that can change launch policy, and native tunneling flags. Use a local GGUF and explicit inference options instead.
+- In the GUI, each field resolves independently: explicit **Custom Flags** `--host ADDRESS` or `--port PORT`, then `LLAMA_SERVER_HOST` or `LLAMA_SERVER_PORT` from the app's own environment, then the saved **Server Host** or **Server Port**. A malformed environment value blocks launch even when overridden. The effective address must be assigned and valid at launch; an invalid or unavailable saved host is never replaced silently with the default.
+- The CLI ignores GUI preferences. `LLAMA_SERVER_HOST` still accepts only `127.x.x.x`, `::1`, or `localhost`, and defaults to `127.0.0.1`. `LLAMA_SERVER_PORT` defaults to `11434`. For example, `LLAMA_SERVER_HOST=::1 LLAMA_SERVER_PORT=18080 llama start` uses `http://[::1]:18080`. In explicit GUI overrides and the CLI, `localhost` still means `127.0.0.1` without DNS; the saved Host field requires a literal IP.
+- Custom Flags are available only without the managed Keychain auth opt-in. An edit replaces generated arguments and must include a single local model path (`-m` or `--model`). Quotes group tokens without shell expansion. Duplicate, alternate and `--flag=value` bind forms are rejected. So are native API-key settings, server tools, MCP settings, native config/router paths and presets that can change launch policy, and native tunneling flags. Use a local GGUF and explicit inference options instead.
 - The child intentionally does not inherit native `LLAMA_ARG_*`, `LLAMA_API_KEY`, `LLAMA_SERVER_ROUTER_PORT`, `LLAMA_SERVER_CHILD_ROLE` or Vertex AI `AIP_*` settings. They can change the endpoint, authentication, logging or enabled features behind the launcher's back. Use the launch settings above instead.
 
 Generated launches keep Jinja for client function calling, without built-in server tools or the MCP proxy. They include `--metrics`; with local Custom Flags, include it yourself if wanted. The GUI uses the selected batch size; `llama start` (including `spec`) sets 512; `models serve` leaves it to llama-server.
 
-### Authenticated loopback backend for a private HTTPS gateway
+### Native backend authentication
 
-`LLAMA_SERVER_ALLOW_REMOTE=1` opts a generated GUI or CLI launch into backend authentication. Unset or `0` keeps ordinary unauthenticated loopback mode; anything else refuses launch. **The opt-in does not expose a service.** The backend still binds only to loopback. Starting the app or backend does not start a gateway or tunnel, change networking settings, or adopt an existing listener.
+`LLAMA_SERVER_ALLOW_REMOTE=1` opts a generated GUI or CLI launch into backend authentication. Unset or `0` keeps ordinary unauthenticated mode; anything else refuses launch. The opt-in doesn't change the bind address or start a gateway or tunnel. The CLI backend stays on loopback.
 
-If you configure a separate private gateway, terminate HTTPS and enforce client authentication on **every forwarded route**, including health, UI assets and all methods. Forward only to the explicitly launched, authenticated loopback instance; never publish or reuse an unauthenticated local listener. Use the managed key as the gateway's backend `Authorization: Bearer` credential; do not send it over a remote plaintext HTTP connection. Direct non-loopback binds are refused even with the opt-in: upstream [native authentication](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/server-http.cpp) exempts `/health` and `/v1/health`, some versions also exempt embedded UI assets (including `/`), and upstream can handle CORS `OPTIONS` before authentication. Exact exceptions are version-specific; the gateway must not rely on native auth alone.
+If you configure a separate private gateway, use an authenticated loopback backend and enforce client authentication on **every forwarded route** over HTTPS. Upstream [native authentication](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/server-http.cpp) exempts `/health` and `/v1/health`, and may also exempt embedded UI assets or handle CORS `OPTIONS` before authentication. Exact exceptions are version-specific; the gateway must not rely on native auth alone.
 
 **Provisioning and rotation:**
 
@@ -481,7 +500,7 @@ bash tests/check.sh --offline    # both builds and offline fixtures, always via 
 
 `bash setup.sh` builds both Swift executables for macOS 14+ and installs the newly built app to `/Applications/llama-menu.app` and `llama`, `models`, and their sibling `llama-launch` to `/usr/local/bin`. The installed CLI does not need Swift build tools. The source bundle contains only assets; the stale standalone executable is no longer distributed. Setup, the rebuilt app and both wrappers leave any existing legacy launch agent untouched; the sample plist is not an authenticated launch path.
 
-Set `TMPDIR` to an existing scratch parent before running checks. The normal suite includes socket fixtures that use ephemeral loopback ports. For socket-free checks, `bash tests/check.sh --offline` (equivalently `bash tests/tailnet.sh --check`) enters the same clean, bounded sandbox as the focused `bash tests/tailnet.sh --gateway`. The policy denies network and Mach lookup, restricts signals to self and children, blocks reading host home contents outside the checkout and fixture scratch, and confines writes to scratch. Ancestor metadata is needed for the compiler to resolve paths. Offline checks build both release binaries and the integration helpers, including the headless menu fixture, without running any socket fixtures, Tailscale, Caddy, real llama-server, or Keychain operations. They do not establish live gateway interoperability.
+Set `TMPDIR` to a physical, existing scratch parent before running checks. The normal suite uses ephemeral loopback sockets. For socket-free checks, `bash tests/check.sh --offline` (equivalently `bash tests/tailnet.sh --check`) enters the same bounded sandbox as `bash tests/tailnet.sh --menu-endpoint`, `bash tests/tailnet.sh --gateway`, and `bash tests/tailnet.sh --bundle-rebuild`. The sandbox denies network and Mach lookup, restricts signals to self and children, blocks host home data outside the checkout and scratch, and confines writes to scratch. Offline checks build both release binaries and the integration helpers, without running socket fixtures, Tailscale, Caddy, real llama-server, or Keychain operations. The menu endpoint fixture injects address availability and socket observations; it doesn't establish live binding or reachability.
 
 `bash tests/discovery.sh --menu-only` runs the headless AppKit fixtures with an authenticated GUI launch and a separate read-only CLI launch. They use fake loopback servers, an injected test key, isolated preferences and a recording copy sink, not a live model, Keychain or the system clipboard.
 
@@ -497,7 +516,7 @@ env -i HOME="$HOME" PATH=/usr/bin:/bin TMPDIR="$scratch" \
     "$scratch/build/llama-menu.app/Contents/MacOS/llama-menu"
 ```
 
-Verify the menu opens in **Local Only**, **Set Up Tailscale…** reports missing prerequisites, sharing is unavailable, and Quit exits. Do not open setup links or add credentials for this smoke test. The offline fixtures and bundle signature do not establish that a real logged-in menu launches, that live Serve/TLS and Caddy work together, or that Agent Harness can authenticate chat (separate acceptance, `t_3a69a237`).
+Verify the menu opens with **Server Host** `127.0.0.1`, **Server Port** `11434` (overridden to `49181` for the next launch), and no server running. Check that invalid Host input can be corrected, valid edits persist when reopening the app, and Quit exits. The offline fixtures and bundle signature do not establish real AppKit interaction or network reachability.
 
 ### llama.cpp response assumptions
 

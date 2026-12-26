@@ -42,33 +42,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var polling: Task<Void, Never>?
 
     var launchEnvironment = LaunchEnvironment()
-    private var useAuthenticatedLaunch = false
-    private var guiLaunchEnvironment: LaunchEnvironment {
-        var environment = launchEnvironment
-        if useAuthenticatedLaunch && environment.env["LLAMA_SERVER_ALLOW_REMOTE"] == nil {
-            environment.env["LLAMA_SERVER_ALLOW_REMOTE"] = "1"
-        }
-        return environment
-    }
-
-    var networkTools: () -> MenuGateway.IO = MenuGateway.IO.live
-    private var networkRun: MenuNetworkRun?
-    private var networkURL: String?
-    private var networkNote: String?
-    private var networkChecking = false
-    private var networkStopRequested = false
-    private var networkCleanup = false
-    private var networkCopyPending = false
-    private var networkQuit: ((Bool) -> Void)?
-    private var networkHome: String { launchEnvironment.home }
     var modelsDir: String { launchEnvironment.modelsDirectory }
     private var ownedEndpoint: Bind?
+    private var appliedSettings: GUISettings?
     private var ownedCredential: BackendKey?
-    private var configuredEndpoint: Result<(endpoint: Bind, source: LaunchCore.PortSource), Error> {
-        Result { try LaunchCore.guiEndpoint(settings, custom: customFlags, environment: guiLaunchEnvironment) }
+    private var configuredEndpoint: Result<(endpoint: Bind, hostSource: String, portSource: String), Error> {
+        Result { try LaunchCore.guiEndpoint(settings, custom: customFlags, environment: launchEnvironment) }
     }
     private var fallbackTarget: Bind? { ownedEndpoint ?? (try? configuredEndpoint.get().endpoint) }
-    var serverURL: String? { fallbackTarget?.url?.absoluteString }
+    var serverURL: String? { fallbackTarget?.directURL?.absoluteString }
+
+    private func settingsForLaunch(applyPending: Bool) -> GUISettings {
+        var staged = settings
+        if !applyPending, let appliedSettings { staged.useEndpointPreferences(from: appliedSettings) }
+        return staged
+    }
 
     // ─── SCAN ────────────────────────────────────────────────────────────────────
 
@@ -143,7 +131,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.title = "🤖"
         statusItem.button?.font = NSFont.systemFont(ofSize: 14)
-        inspectNetworkRecovery()
         checkHealth()
         updateMenu()
         Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
@@ -155,7 +142,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func updateMenu() { statusItem.menu = makeMenu() }
 
-    private var canReplace: Bool { networkQuit == nil && !changing && (!isRunning || (modelLoaded && child?.stopping == false)) }
+    private var canReplace: Bool { !changing && (!isRunning || (modelLoaded && child?.stopping == false)) }
     private func canLaunch(to endpoint: Bind?) -> Bool {
         guard let endpoint else { return false }
         return canReplace && (isRunning || blockedEndpoint != endpoint)
@@ -168,7 +155,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let configured = configuredEndpoint
         let next = try? configured.get()
         let canLaunch = self.canLaunch(to: next?.endpoint)
-        let canSwitchModel = self.canLaunch(to: try? LaunchCore.guiEndpoint(settings, environment: guiLaunchEnvironment).endpoint)
+        let switchSettings = settingsForLaunch(applyPending: false)
+        let canSwitchModel = customFlags.isEmpty && !isRunning ? canLaunch :
+            self.canLaunch(to: try? LaunchCore.guiEndpoint(switchSettings, environment: launchEnvironment).endpoint)
         let displayedTuning = displayedModelTuning()
         let metrics = observation.metrics()
         var endpointRows = self.endpointRows
@@ -209,7 +198,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(NSMenuItem(title: statusTitle, action: nil, keyEquivalent: ""))
         menu.items.first?.isEnabled = false
         if ownedCredential != nil && modelLoaded {
-            menu.addItem(withTitle: "Auth: authenticated loopback backend", action: nil, keyEquivalent: "").isEnabled = false
+            menu.addItem(withTitle: "Auth: authenticated backend", action: nil, keyEquivalent: "").isEnabled = false
         }
         let showingExternal = child == nil && !changing && !endpointRows.isEmpty
         let selectedRow = showingExternal ? observation.choice.selection.map {
@@ -330,29 +319,40 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         revert.target = self; revert.isEnabled = modelTuningEditable
         adv.addItem(revert)
 
-        let portMenu = NSMenu(title: "Server Port")
-        portMenu.autoenablesItems = false
-        let editPort = portMenu.addItem(withTitle: "Edit Server Port…", action: #selector(editServerPort), keyEquivalent: "")
-        editPort.target = self
-        let resetPort = portMenu.addItem(withTitle: "Reset Server Port to \(Bind.standard.port)",
-                                         action: #selector(resetServerPort), keyEquivalent: "")
-        resetPort.target = self
-        func portNote(_ title: String) {
-            portMenu.addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
+        func bindMenu(_ name: String, value: String, defaultValue: String, edit: Selector, reset: Selector) -> NSMenu {
+            let submenu = NSMenu(title: name)
+            submenu.autoenablesItems = false
+            submenu.addItem(withTitle: "Edit \(name)…", action: edit, keyEquivalent: "").target = self
+            submenu.addItem(withTitle: "Reset \(name) to \(defaultValue)", action: reset, keyEquivalent: "").target = self
+            let item = adv.addItem(withTitle: "\(name): \(value)", action: nil, keyEquivalent: "")
+            item.submenu = submenu
+            return submenu
         }
+        func bindNote(_ title: String, in menu: NSMenu) {
+            menu.addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
+        }
+        let savedHost = (try? LocalBindAddress(settings.serverHost, setting: "Server Host"))?.text ?? "(invalid)"
+        let hostMenu = bindMenu("Server Host", value: savedHost, defaultValue: Bind.standard.host,
+                                edit: #selector(editServerHost), reset: #selector(resetServerHost))
+        let portMenu = bindMenu("Server Port", value: String(settings.serverPort), defaultValue: String(Bind.standard.port),
+                                edit: #selector(editServerPort), reset: #selector(resetServerPort))
         if let next {
-            if next.endpoint.port != settings.serverPort {
-                portNote("Next launch port: \(next.endpoint.port) (\(next.source.rawValue))")
+            if next.hostSource != "Server Host" {
+                bindNote("Next launch host: \(next.endpoint.host) (\(next.hostSource))", in: hostMenu)
+            }
+            if next.portSource != "Server Port" {
+                bindNote("Next launch port: \(next.endpoint.port) (\(next.portSource))", in: portMenu)
+            }
+            if let ownedEndpoint, ownedEndpoint.host != next.endpoint.host {
+                bindNote("Active managed host: \(ownedEndpoint.host) — use Restart Server to apply \(next.endpoint.host)", in: hostMenu)
             }
             if let ownedEndpoint, ownedEndpoint.port != next.endpoint.port {
-                portNote("Active managed port: \(ownedEndpoint.port) — use Restart Server to apply port \(next.endpoint.port)")
+                bindNote("Active managed port: \(ownedEndpoint.port) — use Restart Server to apply port \(next.endpoint.port)", in: portMenu)
             }
         } else if case .failure(let error) = configured {
-            portNote("Next launch unavailable: \(error.localizedDescription)")
+            bindNote("Next launch unavailable: \(error.localizedDescription)", in: adv)
         }
-        let portItem = NSMenuItem(title: "Server Port: \(settings.serverPort)", action: nil, keyEquivalent: "")
-        portItem.submenu = portMenu
-        adv.addItem(portItem)
+        bindNote("Binding is not authentication; HTTP is not TLS.", in: adv)
 
         // Speculative decoding
         let drafts = scanDrafts()
@@ -400,14 +400,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         adv.addItem(NSMenuItem.separator())
         let cf = NSMenuItem(title: "Custom Flags...", action: #selector(customCmd), keyEquivalent: "e"); cf.target = self; adv.addItem(cf)
-        cf.isEnabled = (try? guiLaunchEnvironment.backendMode()) == .local
+        cf.isEnabled = (try? launchEnvironment.backendMode()) == .local
         let rd = NSMenuItem(title: "Reset to Defaults", action: #selector(resetAll), keyEquivalent: ""); rd.target = self; adv.addItem(rd)
 
         let ai = NSMenuItem(title: "Advanced Settings", action: nil, keyEquivalent: "")
         ai.submenu = adv; menu.addItem(ai)
-        let network = NSMenuItem(title: "Network", action: nil, keyEquivalent: "")
-        network.submenu = makeNetworkMenu()
-        menu.addItem(network)
 
         // Server control
         menu.addItem(NSMenuItem.separator())
@@ -428,7 +425,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         x.isEnabled = !changing && child?.stopping == false
         ul.isEnabled = x.isEnabled
         r.isEnabled = canLaunch && isRunning
-        wl.isEnabled = serverURL != nil
+        wl.isEnabled = (ownedEndpoint ?? next?.endpoint)?.directURL != nil
         return menu
     }
 
@@ -438,10 +435,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     // ─── TOGGLES ─────────────────────────────────────────────────────────────────
 
-    @objc func tMlock() { settings.useMlock.toggle(); if isRunning { restartServer() } else { updateMenu() } }
-    @objc func tPrio() { settings.useHighPrio.toggle(); if isRunning { restartServer() } else { updateMenu() } }
-    @objc func tFA() { settings.useFlashAttn.toggle(); if isRunning { restartServer() } else { updateMenu() } }
-    @objc func toggleSpec() { useSpeculative.toggle(); if isRunning { restartServer() } else { updateMenu() } }
+    @objc func tMlock() { settings.useMlock.toggle(); applyLaunchTuning() }
+    @objc func tPrio() { settings.useHighPrio.toggle(); applyLaunchTuning() }
+    @objc func tFA() { settings.useFlashAttn.toggle(); applyLaunchTuning() }
+    @objc func toggleSpec() { useSpeculative.toggle(); applyLaunchTuning() }
     @objc func pickDraft(_ s: NSMenuItem) { if let f = s.representedObject as? String { draftModel = f; updateMenu() } }
     @objc func setCtx(_ s: NSMenuItem) {
         guard let value = s.representedObject as? Int else { return }
@@ -475,27 +472,48 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
     @objc func setSamplingPreset(_ s: NSMenuItem) {
         if let p = s.representedObject as? String, let preset = SamplingPreset(rawValue: p) { settings.sampling = preset }
-        if isRunning { restartServer() } else { updateMenu() }
+        applyLaunchTuning()
+    }
+
+    private func applyLaunchTuning() {
+        if isRunning { launch(model: currentModel, flags: customFlags, applyPending: false) } else { updateMenu() }
+    }
+
+    @objc private func editServerHost() {
+        editBindField("Server Host", value: settings.serverHost, help: "Enter a numeric IP assigned to this Mac.") {
+            try settings.selectServerHost($0, defaults: preferences, check: launchEnvironment.bindAddressAvailability)
+        }
     }
 
     @objc private func editServerPort() {
+        editBindField("Server Port", value: String(settings.serverPort), help: "Enter a port from 1 to 65535.") {
+            try settings.selectServerPort($0, defaults: preferences)
+        }
+    }
+
+    private func editBindField(_ name: String, value: String, help: String, save: (String) throws -> Void) {
         let alert = NSAlert()
-        alert.messageText = "Server Port"
-        alert.informativeText = "Enter a port from 1 to 65535. Changes apply on the next launch."
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 180, height: 24))
-        field.stringValue = String(settings.serverPort)
+        alert.messageText = name
+        alert.informativeText = "\(help) Use Restart Server to apply changes to a running server."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        field.stringValue = value
         alert.accessoryView = field
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
         while alert.runModal() == .alertFirstButtonReturn {
             do {
-                try settings.selectServerPort(field.stringValue, defaults: preferences)
+                try save(field.stringValue)
                 updateMenu()
                 return
             } catch {
                 alert.informativeText = error.localizedDescription
             }
         }
+    }
+
+    @objc private func resetServerHost() {
+        settings.resetServerHost(defaults: preferences)
+        updateMenu()
     }
 
     @objc private func resetServerPort() {
@@ -506,18 +524,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func resetAll() {
         settings.reset(defaults: preferences)
         useSpeculative = false; draftModel = ""; customFlags = []
-        useAuthenticatedLaunch = false
         updateMenu()
     }
 
     func editorArguments() throws -> [String] {
-        var seed = settings
+        var seed = settingsForLaunch(applyPending: false)
         if customFlags.isEmpty && !currentModel.isEmpty {
             seed.applyModelTuning(loadedModelTuning(for: currentModel))
         }
         return try LaunchCore.guiArguments(seed, modelPath: launchEnvironment.modelPath(currentModel),
                                            draftPath: selectedDraft.map(launchEnvironment.modelPath),
-                                           custom: customFlags, environment: guiLaunchEnvironment)
+                                           custom: customFlags, environment: launchEnvironment)
     }
 
     @objc func customCmd() {
@@ -525,13 +542,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         do { seed = try editorArguments() }
         catch { sa("Invalid launch endpoint", error.localizedDescription); return }
         let a = NSAlert(); a.messageText = "Custom Flags"
-        a.informativeText = "Enter replacement arguments, including -m path. Only loopback TCP endpoints are allowed. Omit --port to use LLAMA_SERVER_PORT or the saved Server Port. Quote paths containing spaces."
+        a.informativeText = "Enter replacement arguments, including -m path. Omit --host or --port to use the corresponding environment override or Server Host/Port setting. Quote paths containing spaces."
         let i = NSTextField(frame: NSRect(x:0,y:0,width:500,height:60))
         i.stringValue = ArgumentText.render(seed)
         a.accessoryView = i; a.addButton(withTitle: "Start"); a.addButton(withTitle: "Cancel")
         if a.runModal() == .alertFirstButtonReturn {
             do {
-                launch(model: currentModel, flags: try ArgumentText.parse(i.stringValue))
+                launch(model: currentModel, flags: try ArgumentText.parse(i.stringValue), applyPending: false)
             } catch { sa("Invalid flags", error.localizedDescription) }
         }
     }
@@ -540,7 +557,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func switchModel(_ s: NSMenuItem) {
         guard let f = s.representedObject as? String else { return }
-        launch(model: f, flags: [])
+        launch(model: f, flags: [], applyPending: false)
     }
 
     // ─── SERVER CONTROL ─────────────────────────────────────────────────────────
@@ -549,29 +566,35 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func startServer() {
         guard !isRunning else { return }
-        launch(model: currentModel, flags: customFlags)
+        launch(model: currentModel, flags: customFlags, applyPending: true)
     }
 
     @objc func restartServer() {
         guard isRunning else { return }
-        launch(model: currentModel, flags: customFlags)
+        launch(model: currentModel, flags: customFlags, applyPending: true)
     }
 
-    private func launch(model: String, flags: [String]) {
+    private struct PreparedLaunch {
+        let plan: LaunchPlan
+        let settings: GUISettings
+        let model: String
+        let flags: [String]
+    }
+
+    private func launch(model: String, flags: [String], applyPending: Bool) {
         guard canReplace else { return }
-        var launchSettings = settings
+        var launchSettings = settingsForLaunch(applyPending: applyPending)
         if flags.isEmpty && !model.isEmpty {
             launchSettings.applyModelTuning(loadedModelTuning(for: model))
         }
-        let environment = guiLaunchEnvironment, draft = selectedDraft, staged = launchSettings
+        let environment = launchEnvironment, draft = selectedDraft, staged = launchSettings
         let makePlan = {
             try LaunchCore.plan(.gui(staged), model: model, draft: draft, custom: flags, environment: environment)
         }
         func apply(_ result: Result<LaunchPlan, Error>) {
             do {
                 let plan = try result.get()
-                if plan.endpoint == ownedEndpoint { replace(plan, model: model, flags: flags) }
-                else { checkAndStart(plan, model: model, flags: flags) }
+                checkAndStart(PreparedLaunch(plan: plan, settings: staged, model: model, flags: flags))
             } catch { updateMenu(); sa("Failed", error.localizedDescription) }
         }
         if (try? environment.backendMode()) == .authenticated {
@@ -591,39 +614,56 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func replace(_ plan: LaunchPlan, model: String, flags: [String]) {
-        stop { [weak self] stopped in
-            if stopped { self?.checkAndStart(plan, model: model, flags: flags) }
-        }
-    }
-
-    private func checkAndStart(_ plan: LaunchPlan, model: String, flags: [String]) {
-        // Keep the current child's observation alive while checking a different port.
+    private func checkAndStart(_ prepared: PreparedLaunch) {
+        // Keep the current child's observation alive while checking its replacement.
+        let plan = prepared.plan
         if child == nil {
             polling?.cancel()
             polling = nil
         }
         changing = true
         updateMenu()
-        preflight = Task {
-            let initial = await health(at: plan.endpoint)
+        preflight = Task { [self] in
+            let sameBind = child != nil && plan.endpoint == ownedEndpoint
+            let problem: String?
+            if sameBind, let child {
+                // A bind here would collide with our own child. Exempt only an
+                // observed exact owned bind without a competing listener.
+                let exclusive = await observesOwnedBind(child.pid, at: plan.endpoint)
+                problem = exclusive ? nil : "could not be verified as an exclusive app-owned listener"
+            } else {
+                let initial = await health(at: plan.endpoint)
+                guard !Task.isCancelled else { return }
+                switch initial.endpoint {
+                case .unavailable: problem = nil
+                case .occupied, .uncertain:
+                    if child == nil {
+                        if initial.endpoint == .occupied { blockedEndpoint = plan.endpoint }
+                        idleFallback = (plan.endpoint, initial)
+                        endpointRows = []
+                    }
+                    let reason = initial.endpoint == .occupied ? "is occupied" : "could not be verified as free"
+                    problem = "\(reason): \(initial.message)"
+                }
+            }
             guard !Task.isCancelled else { return }
             changing = false
             preflight = nil
-            guard initial.endpoint == .unavailable else {
-                if child == nil {
-                    if initial.endpoint == .occupied { blockedEndpoint = plan.endpoint }
-                    idleFallback = (plan.endpoint, initial)
-                    endpointRows = []
-                }
+            if let problem {
                 updateMenu()
-                let reason = initial.endpoint == .occupied ? "is occupied" : "could not be verified as free"
                 let retained = child == nil ? "" : " The current managed server was not stopped."
-                sa("Not starting", "Endpoint \(plan.endpoint) \(reason): \(initial.message).\(retained)")
+                sa("Not starting", "Endpoint \(plan.endpoint) \(problem).\(retained)")
                 return
             }
             if child != nil {
-                replace(plan, model: model, flags: flags)
+                stop { [weak self] stopped in
+                    if stopped { self?.checkAndStart(prepared) }
+                }
+                return
+            }
+            if sameBind {
+                // The owner exited while its sockets were being inspected.
+                checkAndStart(prepared)
                 return
             }
             cancelPolling()
@@ -632,9 +672,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 child = try OwnedChild(plan)
                 ownedEndpoint = plan.endpoint
                 ownedCredential = plan.credential
-                currentModel = model
-                customFlags = flags
-                if flags.isEmpty, !model.isEmpty { settings.applyModelTuning(loadedModelTuning(for: model)) }
+                appliedSettings = prepared.settings
+                currentModel = prepared.model
+                customFlags = prepared.flags
+                if prepared.flags.isEmpty, !prepared.model.isEmpty {
+                    settings.applyModelTuning(loadedModelTuning(for: prepared.model))
+                }
                 lastActivity = Date()
                 updateMenu()
                 schedulePoll(attempts: 60)
@@ -655,9 +698,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func clearChild() {
-        disableNetwork()
         cancelPolling()
         child = nil
+        appliedSettings = nil
         ownedEndpoint = nil
         ownedCredential = nil
         updateMenu()
@@ -665,7 +708,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func stop(completion: @escaping (Bool) -> Void) {
         guard !changing, let owned = child, !owned.stopping else { completion(false); return }
-        disableNetwork()
         do { try owned.requestStop() }
         catch {
             if !owned.running { clearChild() }
@@ -694,9 +736,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.async { waitForExit() }
     }
 
-    @objc func stopServer() {
-        if networkQuit == nil { stop { _ in } }
-    }
+    @objc func stopServer() { stop { _ in } }
     @objc func unload() { stopServer() }
     @objc func openWeb() {
         if let serverURL, let url = URL(string: serverURL) { NSWorkspace.shared.open(url) }
@@ -708,16 +748,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func prepareToQuit(reply: @escaping (Bool) -> Void) -> NSApplication.TerminateReply {
-        if networkRun != nil {
-            guard networkQuit == nil else { return .terminateCancel }
-            networkQuit = reply
-            disableNetwork()
-            return .terminateLater
-        }
-        return quitBackend(reply: reply)
-    }
-
-    private func quitBackend(reply: @escaping (Bool) -> Void) -> NSApplication.TerminateReply {
         if !isRunning {
             preflight?.cancel()
             preflight = nil
@@ -735,14 +765,23 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
 
-    func health(at endpoint: Bind) async -> Health { await endpoint.launchAvailability() }
+    func health(at endpoint: Bind) async -> Health { await endpoint.launchAvailability(explicitGUIBind: true) }
+    func observesOwnedBind(_ pid: pid_t, at endpoint: Bind) async -> Bool {
+        await Task.detached {
+            guard let owner = RuntimeID.readLive(pid) else { return false }
+            return Inventory.ownsBind(endpoint, owner: owner, in: Inventory.Snapshot.capture(owner: owner).observations)
+                && RuntimeID.readLive(pid) == owner
+        }.value
+    }
+
     func inventory(childPID: pid_t?, target: Bind?) async -> (RuntimeID?, Inventory) {
         await Inventory.poll(childPID: childPID, target: target)
     }
 
     func proveAuthentication(for observation: Observation, owner: RuntimeID, endpoint: Bind,
                              key: BackendKey) async -> Inventory.AuthenticationProof {
-        await Inventory.proveAuthentication(for: observation, owner: owner, endpoint: endpoint, key: key)
+        await Inventory.proveAuthentication(for: observation, owner: owner, endpoint: endpoint, key: key,
+                                            explicitGUIBind: true)
     }
 
     func fetchDetails(for selection: ObservationSelection, key: BackendKey?) async -> ObservationSelection.Details? {
@@ -783,7 +822,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         switch kind {
         case .apiEndpoint:
             if let gateway { text = gateway.url.hasSuffix("/v1") ? gateway.url : gateway.url + "/v1" }
-            else { text = source.observation.destination?.url?.appending(path: "v1").absoluteString }
+            else { text = source.url?.appending(path: "v1").absoluteString }
         case .modelID:
             if let gateway { text = gateway.modelID }
             else { text = observation.copyableModelID }
@@ -917,8 +956,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 // readiness both require a single, unchanged listener.
                 let row = report.rows.first { row in
                     if let launched {
-                        return row.observation.runtime == owner && (key == nil
-                            ? row.observation.destination == launched : row.observation.isBound(to: launched))
+                        return row.observation.runtime == owner && row.observation.isBound(to: launched)
                     }
                     return row.observation == selection?.observation
                 }
@@ -933,7 +971,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         return "This app  \(Inventory.Row(observation: $0.observation, health: health).title)"
                     }
                     lastHealth = result
-                    if let run = networkRun, networkBackend?.listener != run.listener { disableNetwork() }
                     updateMenu()
                 }
 
@@ -971,7 +1008,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         }
                         endpointRows = titles
                         lastHealth = key == nil ? nil : notVerified
-                        disableNetwork()
                     }
                     updateMenu()
                     if details != nil || key != nil || attempt == attempts { return }
@@ -987,218 +1023,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    // ─── NETWORK ────────────────────────────────────────────────────────────────
-
-    private var networkBackend: (listener: Observation, endpoint: Bind, key: BackendKey)? {
-        guard customFlags.isEmpty, modelLoaded, let child, !child.stopping,
-              let endpoint = ownedEndpoint, let key = ownedCredential,
-              let selection = observation.choice.selection, selection.ownedEndpoint == endpoint,
-              selection.observation.runtime.pid == child.pid,
-              selection.observation.isBound(to: endpoint), selection.observation.sockets.count == 1 else { return nil }
-        return (selection.observation, endpoint, key)
-    }
-
-    private func makeNetworkMenu() -> NSMenu {
-        let menu = NSMenu(title: "Network")
-        menu.autoenablesItems = false
-        @discardableResult func item(_ title: String, _ action: Selector? = nil, enabled: Bool = true) -> NSMenuItem {
-            let row = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
-            row.target = self
-            row.isEnabled = action != nil && enabled
-            return row
-        }
-        let activeURL = networkRun?.lease.forwards == true && networkBackend?.listener == networkRun?.listener
-            ? networkURL : nil
-        let phase: String
-        if networkCleanup { phase = "Cleanup Required" }
-        else if activeURL != nil { phase = "Tailnet HTTPS On" }
-        else if let run = networkRun {
-            phase = run.lease.running && networkURL == nil ? "Verifying Tailnet HTTPS…" : "Stopping Tailnet HTTPS…"
-        } else { phase = "Local Only" }
-        item(phase)
-        if let networkNote { item(networkNote) }
-        item("Set Up Tailscale…", #selector(checkNetworkSetup), enabled: !networkChecking && networkRun == nil)
-        item("Open Tailscale App", #selector(openTailscaleApp))
-        item("Tailscale Download", #selector(openTailscaleDownload))
-        item("MagicDNS and HTTPS Admin Docs", #selector(openHTTPSDocs))
-        item("Tailscale Serve Help", #selector(openServeDocs))
-        menu.addItem(.separator())
-        item("Backend Keychain Setup…", #selector(openBackendKeychain))
-        let auth = item("Authenticate Next Generated Launch", #selector(toggleNetworkBackendAuth),
-                        enabled: launchEnvironment.env["LLAMA_SERVER_ALLOW_REMOTE"] == nil && networkRun == nil)
-        auth.state = (try? guiLaunchEnvironment.backendMode()) == .authenticated ? .on : .off
-        if networkBackend == nil { item("Requires a ready, authenticated generated server owned by this app") }
-        menu.addItem(.separator())
-        item("Enable Tailnet HTTPS…", #selector(enableNetwork),
-             enabled: !changing && networkBackend != nil && networkRun == nil && !networkChecking && !networkCleanup)
-        item("Disable Tailnet HTTPS", #selector(disableNetwork), enabled: networkRun?.lease.running == true)
-        if let activeURL { item(activeURL) }
-        let copy = item("Copy Tailnet API Endpoint (/v1)", #selector(copyNetworkEndpoint(_:)), enabled: activeURL != nil)
-        copy.representedObject = networkRun?.id
-        if activeURL != nil {
-            item("Client authentication: HTTP Basic as llama")
-            item("Chat: \(MenuGateway.chat)")
-            item("Embeddings: \(MenuGateway.embeddings) (embedding model required)")
-        }
-        return menu
-    }
-
-    func inspectNetworkRecovery() {
-        guard !networkChecking, networkRun == nil else { return }
-        networkChecking = true
-        Task { [home = networkHome] in
-            let dirty = await Task.detached { MenuGateway.Recovery.inspect(home: home) }.value
-            networkChecking = false
-            networkCleanup = dirty
-            networkNote = dirty ? MenuGateway.cleanup : nil
-            updateMenu()
-        }
-    }
-
-    @objc private func checkNetworkSetup() {
-        guard !networkChecking, networkRun == nil else { return }
-        networkChecking = true
-        networkNote = "Checking Tailscale and Caddy…"
-        updateMenu()
-        Task { [home = networkHome, tools = networkTools] in
-            let (note, dirty) = await Task.detached {
-                if MenuGateway.Recovery.inspect(home: home) { return (MenuGateway.cleanup, true) }
-                do {
-                    _ = try tools().prerequisites()
-                    return ("Tailscale, HTTPS and Caddy detected; Serve config empty", false)
-                } catch { return (error.localizedDescription, false) }
-            }.value
-            networkChecking = false
-            networkCleanup = dirty
-            networkNote = note
-            updateMenu()
-        }
-    }
-
-    @objc private func toggleNetworkBackendAuth() {
-        guard launchEnvironment.env["LLAMA_SERVER_ALLOW_REMOTE"] == nil, networkRun == nil else { return }
-        useAuthenticatedLaunch.toggle()
-        updateMenu()
-    }
-
-    func openNetworkURL(_ url: URL) { NSWorkspace.shared.open(url) }
-
-    @objc private func openTailscaleApp() {
-        let app = URL(fileURLWithPath: "/Applications/Tailscale.app")
-        if FileManager.default.fileExists(atPath: app.path) { openNetworkURL(app) }
-        else { sa("Tailscale app not found", "Use Tailscale Download, or open your existing Tailscale client to connect.") }
-    }
-
-    @objc private func openTailscaleDownload() {
-        openNetworkURL(URL(string: "https://tailscale.com/download/macos")!)
-    }
-
-    @objc private func openHTTPSDocs() {
-        openNetworkURL(URL(string: "https://tailscale.com/kb/1153/enabling-https")!)
-    }
-
-    @objc private func openServeDocs() {
-        openNetworkURL(URL(string: "https://tailscale.com/kb/1242/tailscale-serve")!)
-    }
-
-    @objc private func openBackendKeychain() {
-        let alert = NSAlert()
-        alert.messageText = "Backend Keychain Setup"
-        alert.informativeText = "In Keychain Access, add a generic password to the login keychain (File → New Password Item). Item: com.llama-menu.backend. Account: llama-server. Use a unique random key of 32–256 ASCII letters, digits, hyphens or underscores. Then select Authenticate Next Generated Launch and explicitly start or restart your generated server. This does not share it."
-        alert.addButton(withTitle: "Open Keychain Access")
-        alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        let paths = ["/System/Library/CoreServices/Applications/Keychain Access.app",
-                     "/System/Applications/Utilities/Keychain Access.app", "/Applications/Utilities/Keychain Access.app"]
-        if let path = paths.first(where: FileManager.default.fileExists(atPath:)) {
-            openNetworkURL(URL(fileURLWithPath: path))
-        } else {
-            sa("Keychain Access not found", "Open Keychain Access yourself to create or update the backend item.")
-        }
-    }
-
-    private func confirmNetworkPassword() -> String? {
-        let alert = NSAlert()
-        alert.messageText = "Enable Tailnet HTTPS?"
-        alert.informativeText = "This app will own one foreground Tailscale Serve HTTPS route on port 443 and a private, authenticated loopback gateway to this model. Keep Serve administration exclusive while sharing. No Funnel, enrollment or existing rules are changed. Use a separate strong client password (24–72 printable ASCII characters, no spaces); clients use HTTP Basic as llama. Disable or quit to end this session."
-        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
-        alert.accessoryView = field
-        alert.addButton(withTitle: "Enable Tailnet HTTPS")
-        alert.addButton(withTitle: "Cancel")
-        defer { field.stringValue = "" }
-        return alert.runModal() == .alertFirstButtonReturn ? field.stringValue : nil
-    }
-
-    @objc private func enableNetwork() {
-        guard !changing, networkRun == nil, !networkChecking, !networkCleanup, let initial = networkBackend,
-              let password = confirmNetworkPassword(), let current = networkBackend,
-              !changing, networkRun == nil, !networkChecking, !networkCleanup, current.listener == initial.listener,
-              current.endpoint == initial.endpoint, current.key.value == initial.key.value, child?.running == true else { return }
-        let lease = GatewayLease()
-        let listener = current.listener, runtime = listener.runtime
-        let seal = BackendSeal(runtime: runtime, endpoint: current.endpoint, listener: listener) {
-            lease.running && RuntimeID.read(runtime.pid) == runtime
-        }
-        let run = MenuNetworkRun(listener: listener, lease: lease, ready: { [weak self] url in
-            guard let self, lease.forwards, self.networkBackend?.listener == listener else {
-                lease.stop()
-                return
-            }
-            self.networkURL = url
-            self.updateMenu()
-        }, ended: { [weak self] reason, cleanup in
-            self?.networkEnded(reason: reason, cleanup: cleanup)
-        })
-        networkRun = run
-        networkNote = nil
-        updateMenu()
-        run.start(tools: networkTools, home: networkHome, seal: seal, key: current.key, password: password)
-    }
-
-    @objc private func disableNetwork() {
-        guard let run = networkRun else { return }
-        networkStopRequested = true
-        networkURL = nil
-        run.stop()
-        updateMenu()
-    }
-
-    private func networkEnded(reason: String?, cleanup: Bool) {
-        networkRun = nil
-        networkURL = nil
-        networkCopyPending = false
-        networkCleanup = cleanup
-        networkNote = cleanup ? MenuGateway.cleanup : (networkStopRequested ? nil : reason)
-        networkStopRequested = false
-        let quit = networkQuit
-        networkQuit = nil
-        updateMenu()
-        if let reply = quit {
-            if cleanup { reply(false) }
-            else {
-                switch quitBackend(reply: reply) {
-                case .terminateNow: reply(true)
-                case .terminateCancel: reply(false)
-                default: break
-                }
-            }
-        }
-    }
-
-    @objc private func copyNetworkEndpoint(_ item: NSMenuItem) {
-        guard !networkCopyPending, item.isEnabled, let run = networkRun, let url = networkURL,
-              item.representedObject as? UUID == run.id, run.lease.forwards,
-              networkBackend?.listener == run.listener else { return }
-        networkCopyPending = true
-        run.verifyCopy { [weak self] valid in
-            guard let self, self.networkRun === run else { return }
-            self.networkCopyPending = false
-            guard valid, self.networkURL == url, run.lease.forwards,
-                  self.networkBackend?.listener == run.listener else { return }
-            self.clipboard(url)
-        }
-    }
-
     func sa(_ t: String, _ m: String) { DispatchQueue.main.async { let a = NSAlert(); a.messageText = t; a.informativeText = m; a.runModal() } }
 }
 
@@ -1206,7 +1030,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct MenuBarApp {
     static func main() {
-        MenuPortGuard.enterIfRequested()
         let app = NSApplication.shared
         let d = AppDelegate(); app.delegate = d; app.setActivationPolicy(.accessory); app.run()
     }

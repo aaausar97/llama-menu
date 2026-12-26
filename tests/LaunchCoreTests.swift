@@ -133,6 +133,75 @@ struct LaunchCoreTests {
         equal(try port(gui()), 11434, "Reset All survives reload")
         store.set(1024, forKey: "batchSize")
         print("PASS: saved GUI port, legacy and corrupt preferences, reset, custom/environment precedence and unchanged CLI")
+        try checkGUIHost(store: store, model: model, environment: environment)
+    }
+
+    static func checkGUIHost(store: UserDefaults, model: String, environment: LaunchEnvironment) throws {
+        var env = environment
+        let fixture = "100.115.189.67", ipv6 = "fd12::beef"
+        var assigned = Set([Bind.standard.host, "::1", fixture, ipv6])
+        env.bindAddressAvailability = { address in
+            switch address.text {
+            case "192.0.2.255": return .broadcast
+            case "192.0.2.1": return .ambiguous
+            default: return assigned.contains(address.text) ? .assigned : .unassigned
+            }
+        }
+        func plan(_ custom: [String] = []) throws -> LaunchPlan {
+            try LaunchCore.plan(.gui(GUISettings.load(from: store)), model: model, custom: custom, environment: env)
+        }
+        func launch(_ host: String, _ port: UInt16, custom: [String] = [], _ label: String) throws {
+            let actual = try plan(custom), expected = Bind(host: host, port: port)
+            equal(actual.endpoint, expected, label)
+            let argv = actual.arguments
+            equal(Array(custom.isEmpty ? argv[2..<6] : argv[0..<4]), expected.arguments, "\(label) argv")
+        }
+        try launch("127.0.0.1", 11434, "default GUI host and port")
+        var settings = GUISettings.load(from: store)
+        try settings.selectServerHost(fixture, defaults: store, check: env.bindAddressAvailability)
+        try settings.selectServerPort("8001", defaults: store)
+        try launch(fixture, 8001, "persisted GUI host and port")
+        let custom = ["-m", env.modelPath(model)]
+        env.env["LLAMA_SERVER_HOST"] = "FD12:0:0:0::BEEF"
+        try launch(ipv6, 8001, "environment host overrides only host")
+        env.env["LLAMA_SERVER_PORT"] = "8002"
+        try launch(fixture, 8002, custom: custom + ["--host", fixture], "custom host keeps environment port")
+        try launch(ipv6, 8003, custom: custom + ["--port", "8003"], "custom port keeps environment host")
+        env.env.removeValue(forKey: "LLAMA_SERVER_HOST")
+        try launch(fixture, 8003, custom: custom + ["--port", "8003"], "custom port keeps saved host")
+        env.env.removeValue(forKey: "LLAMA_SERVER_PORT")
+        try launch(ipv6, 8001, custom: custom + ["--host", ipv6], "custom host keeps saved port")
+        try launch("127.0.0.1", 8001, custom: custom + ["--host", "localhost"], "explicit localhost compatibility")
+        env.env["LLAMA_SERVER_HOST"] = "127.4.3.2"
+        rejects("not assigned") { _ = try plan() }
+        let cli = try LaunchCore.plan(.llama, model: model, environment: env)
+        equal(cli.endpoint, Bind(host: "127.4.3.2", port: 11434), "CLI loopback alias unchanged")
+        env.env.removeValue(forKey: "LLAMA_SERVER_HOST")
+        assigned.remove(fixture)
+        rejects("not assigned") { _ = try plan() }
+        try launch(ipv6, 8001, custom: custom + ["--host", ipv6], "valid override bypasses unavailable saved host")
+
+        for (saved, diagnostic) in [
+            ("localhost", "numeric unicast IP"), ("example.org", "numeric unicast IP"),
+            ("0.0.0.0", "numeric unicast IP"), ("::", "numeric unicast IP"),
+            ("224.0.0.1", "numeric unicast IP"), ("ff02::1", "numeric unicast IP"),
+            ("255.255.255.255", "numeric unicast IP"), ("192.0.2.255", "broadcast address"),
+            ("192.0.2.1", "multiple local interfaces"), ("127.1", "numeric unicast IP"),
+            ("0177.0.0.1", "numeric unicast IP"), ("[::1]", "numeric unicast IP"),
+            ("::ffff:127.0.0.1", "numeric unicast IP"), ("::FFFF:7f00:1", "numeric unicast IP"),
+            ("::127.0.0.1", "numeric unicast IP"), ("fe80::1", "requires a scope"),
+            ("fe80::1%en0", "scoped addresses"), ("127.0.0.1\0", "numeric unicast IP"),
+            ("127.0.0.1,::1", "numeric unicast IP"), (" 127.0.0.1", "numeric unicast IP"),
+        ] {
+            store.set(saved, forKey: "serverHost")
+            rejects(diagnostic) { _ = try plan() }
+        }
+        store.set(42, forKey: "serverHost")
+        rejects("Server Host") { _ = try plan() }
+        settings.resetServerHost(defaults: store)
+        try launch("127.0.0.1", 8001, "host-only reset preserves port")
+        settings.resetServerPort(defaults: store)
+        print("PASS: GUI host validation, assigned fixture argv, independent overrides, and unchanged CLI alias")
     }
 
     static func checkResolversAndPlans(in root: String) throws {
@@ -276,9 +345,9 @@ struct LaunchCoreTests {
                   ["--host", "::1", "--port", "65535"], "configured endpoint in all generated profiles")
         }
         let custom = ["-m", "--host.gguf", "--ctx-size", "4096"]
-        let edited = try LaunchCore.plan(gui, model: "", custom: custom + ["--host", "127.4.3.2"], environment: environment)
-        equal(endpointArgs(edited.arguments), ["--host", "127.4.3.2", "--port", "65535"], "custom host overrides only its own field")
-        equal(edited.arguments.filter { !["--host", "127.4.3.2", "--port", "65535"].contains($0) },
+        let edited = try LaunchCore.plan(gui, model: "", custom: custom + ["--host", "::1"], environment: environment)
+        equal(endpointArgs(edited.arguments), ["--host", "::1", "--port", "65535"], "custom host overrides only its own field")
+        equal(edited.arguments.filter { !["--host", "::1", "--port", "65535"].contains($0) },
               custom, "custom keeps other tokens, including a flag-like model filename")
         let seeded = try LaunchCore.plan(gui, model: "", custom: guiArgs, environment: environment)
         equal(seeded.arguments, ["--host", "127.0.0.1", "--port", "11434"] + guiArgs.filter {

@@ -47,8 +47,7 @@ xcrun swiftc -target "$target" -o "$stage/llama-launch" "${shared[@]}" \
 ditto "$template" "$staged_app"
 mkdir -p "$staged_app/Contents/MacOS"
 xcrun swiftc -target "$target" -o "$staged_app/Contents/MacOS/llama-menu" \
-    "${shared[@]}" "$root/TailnetGateway.swift" "$root/TailnetRelay.swift" "$root/MenuGateway.swift" \
-    "$root/MenuPortGuard.swift" "$root/MenuNetworkRun.swift" "$root/MenuObservation.swift" "$root/llama-menu.swift" -framework Cocoa
+    "${shared[@]}" "$root/MenuObservation.swift" "$root/llama-menu.swift" -framework Cocoa
 /usr/bin/codesign --force --sign - --timestamp=none "$staged_app"
 /usr/bin/codesign --verify --deep --strict "$staged_app"
 

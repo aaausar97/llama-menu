@@ -51,8 +51,6 @@ private final class Menu: AppDelegate {
     }
     var alert = ""
     override func sa(_ t: String, _ m: String) { alert = "\(t) \(m)"; print(alert) }
-    var openedNetworkURLs: [URL] = []
-    override func openNetworkURL(_ url: URL) { openedNetworkURLs.append(url) }
     // Deliberately ignore cancellation to deliver old generations out of order.
     var healthRequests: [CheckedContinuation<Health, Never>] = []
     var metricsRequests: [CheckedContinuation<Metrics, Error>] = []
@@ -72,6 +70,17 @@ private final class Menu: AppDelegate {
     var observed: Bind = .standard
     var observedOwner: RuntimeID?
     var inventoryTarget: Bind?
+    var checkedOwnedEndpoint: Bind?
+    var ownedListenerMissing = false
+    override func observesOwnedBind(_ pid: pid_t, at endpoint: Bind) async -> Bool {
+        checkedOwnedEndpoint = endpoint
+        guard let owner = RuntimeID.readLive(pid) else { return false }
+        let owned = ownedListenerMissing ? Observation(runtime: owner, destination: nil, sockets: []) :
+            Observation(runtime: owner, destination: observed, sockets: [Listener(bind: observed, generation: generation)],
+                        contested: contested)
+        let rows = externalFixture.map { [owned, $0] } ?? [owned]
+        return Inventory.ownsBind(endpoint, owner: owner, in: rows)
+    }
     override func inventory(childPID: pid_t?, target: Bind?) async -> (RuntimeID?, Inventory) {
         inventoryTarget = target
         if let injected { return (nil, injected) }
@@ -85,9 +94,10 @@ private final class Menu: AppDelegate {
         var current = observation
         current.contested = contested
         if let externalFixture {
-            return (owner, Inventory.reconcile([observation: result, externalFixture: .ready], current: [current, externalFixture]))
+            return (owner, Inventory.reconcile([observation: result, externalFixture: .ready], current: [current, externalFixture],
+                                               owner: owner, ownedEndpoint: target))
         }
-        return (owner, Inventory.reconcile([observation: result], current: [current]))
+        return (owner, Inventory.reconcile([observation: result], current: [current], owner: owner, ownedEndpoint: target))
     }
     var gateProof = false
     var authRequests: [CheckedContinuation<Inventory.AuthenticationProof, Never>] = []
@@ -159,183 +169,6 @@ private extension NSAlert {
     }
 }
 
-// Only the worker reads/writes the simulated daemon, except for explicit
-// operator changes and the main thread releasing a held reply.
-private final class NetworkDaemon {
-    struct State {
-        var status: String? = NetworkDaemon.connected
-        var route: String? = "{}"
-        var starts: [[String]] = []
-        var stops = 0
-        var frontReleases = 0
-        var frontParks = 0
-        var proxyStops = 0
-        var proxyCleanup = true
-        var removeUnreapedRoute = false
-        var https: [(path: String, auth: String?)] = []
-        var backendKey = true
-        var knownReap = true
-        var holdHTTPS = false
-        var holdStatus = false
-        var asks: [[String]] = []
-        var leakedToolError = false
-        var transientBypass = false
-        var deferRoute = false
-    }
-    static let connected = """
-    {"BackendState":"Running","TailscaleIPs":["100.101.102.103"],
-     "Self":{"ID":"nFixtureOriginal","DNSName":"box.sample.ts.net.","TailscaleIPs":["100.101.102.103"],"CapMap":{"https":null}},
-     "CurrentTailnet":{"MagicDNSSuffix":"sample.ts.net","MagicDNSEnabled":true},"CertDomains":["box.sample.ts.net"]}
-    """
-    static func route(_ session: String) -> String {
-        """
-        {"Foreground":{"\(session)":{"TCP":{"443":{"HTTPS":true}},"Web":{"box.sample.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:49201"}}}}}}}
-        """
-    }
-
-    // Interpret the generated config against a fake upstream. No Caddy,
-    // sockets, encryption, or model execution take place in this fixture.
-    private struct Wire {
-        let routes: [[String: Any]]
-        let auth: String
-        let bearer: String
-        let host: String
-        let input = Bind.standard
-        var requests: [String] = []
-
-        mutating func request(_ path: String, method: String, authorization: String?) -> MenuGateway.Reply {
-            for route in routes {
-                guard route["match"] == nil else { return (404, Data()) }
-                for handle in route["handle"] as! [[String: Any]] {
-                    switch handle["handler"] as? String {
-                    case "authentication":
-                        let providers = handle["providers"] as? [String: [String: [[String: String]]]]
-                        guard providers?["http_basic"]?["accounts"]?.first?["username"] == "llama",
-                              authorization == auth else { return (401, Data()) }
-                    case "reverse_proxy":
-                        let headers = handle["headers"] as? [String: [String: Any]]
-                        let set = headers?["request"]?["set"] as? [String: [String]]
-                        guard (handle["upstreams"] as? [[String: String]]) == [["dial": "unix//fixture/back"]],
-                              set?["Host"] == [host], host == input.description,
-                              set?["Authorization"] == [bearer] else { return (502, Data()) }
-                        requests.append(path)
-                        switch (method, path) {
-                        case ("GET", "/props"): return (200, Data(#"{"total_slots":1}"#.utf8))
-                        case ("POST", "/v1/chat/completions"): return (200, Data(#"{"choices":[{"message":{"content":"fixture chat"}}]}"#.utf8))
-                        case ("POST", "/v1/embeddings"): return (200, Data(#"{"data":[{"embedding":[0.1,0.2]}]}"#.utf8))
-                        default: return (404, Data())
-                        }
-                    default: return (502, Data())
-                    }
-                }
-            }
-            return (404, Data())
-        }
-    }
-
-    private var wire: Wire?
-    var backendPaths: [String] { lock.withLock { wire?.requests ?? [] } }
-    func request(_ path: String, method: String, authorization: String?) -> MenuGateway.Reply {
-        lock.withLock { wire?.request(path, method: method, authorization: authorization) ?? nil }
-    }
-
-    private var value = State()
-    private let lock = NSLock()
-    func change(_ update: (inout State) -> Void) { lock.withLock { update(&value) } }
-    var state: State { lock.withLock { value } }
-    let release = DispatchSemaphore(value: 0)
-    private let key: String
-    let password = "only-a-dummy-client-password"
-    var basic: String { "Basic " + Data("llama:\(password)".utf8).base64EncodedString() }
-    let props = Data(#"{"total_slots":1}"#.utf8)
-    init(key: String) { self.key = key }
-
-    func io(caddy: Bool = true, installed: Bool = true) -> MenuGateway.IO {
-        let cli = TailnetCLI(executable: { _ in installed }, run: { _, args in
-            let status = args == ["status", "--json", "--peers=false"]
-            precondition(status || args == ["serve", "status", "--json"], "unexpected CLI mutation")
-            var hold = false
-            self.change { s in
-                s.asks.append(args)
-                if !status && s.holdStatus {
-                    hold = true
-                    s.holdStatus = false
-                }
-            }
-            if hold { precondition(self.release.wait(timeout: .now() + 3) == .success, "held status not released") }
-            return (status ? self.state.status : self.state.route).map { Data($0.utf8) }
-        })
-        let endpoint = Bind(host: "127.0.0.1", port: 49201)
-        var front: GatewayLease?
-        var running = false
-        return .init(cli: cli, caddyInstalled: caddy, reserve: {
-            .init(endpoint: endpoint, attach: { lease, _ in front = lease }, stop: { release in
-                precondition(front?.forwards != true, "frontend closed before revocation")
-                self.change {
-                    if release { $0.frontReleases += 1 }
-                    else { $0.frontParks += 1 }
-                }
-                return true
-            })
-        }, proxy: { plan, seal, key, password, lease in
-            precondition(plan.front == endpoint && seal.endpoint.port == 11434 &&
-                         seal.endpoint.host == "127.0.0.1" && !lease.forwards)
-            precondition(password == self.password && key.value == self.key)
-            if self.state.leakedToolError { throw LaunchFailure("tool echoed \(password)") }
-            let hash = "$2a$14$X3ulqf/iGxnf1k6oMZ.RZeJUoqI9PX2PM4rS5lkIKJXduLGXGPrt6"
-            let config = try plan.proxyConfig(directory: "/fixture", backend: seal.endpoint, key: key, hash: hash)
-            let json = try JSONSerialization.jsonObject(with: config) as! [String: Any]
-            let apps = json["apps"] as! [String: [String: [String: [String: Any]]]]
-            let routes = apps["http"]!["servers"]!["gateway"]!["routes"] as! [[String: Any]]
-            self.lock.withLock {
-                self.wire = Wire(routes: routes, auth: self.basic, bearer: "Bearer \(self.key)", host: seal.endpoint.description)
-            }
-            return .init(running: { true }, stop: {
-                precondition(!lease.forwards, "proxy stopped before revocation")
-                self.change { $0.proxyStops += 1 }
-                return self.state.proxyCleanup
-            }, connect: { nil }, backend: { token in
-                token == self.key && self.state.backendKey ? (200, self.props) : (401, Data())
-            }, basic: { self.request("/props", method: "GET", authorization: $0) })
-        }, foreground: { args in
-            precondition(args == ["serve", "--https=443", "http://\(endpoint)"] &&
-                         front?.forwards == false && self.state.route == "{}", "unexpected Serve start")
-            running = true
-            self.change {
-                $0.starts.append(args)
-                if !$0.deferRoute { $0.route = Self.route("owned-\($0.starts.count)") }
-            }
-            return .init(running: { running }, stop: {
-                precondition(front?.forwards == false)
-                running = false
-                self.change {
-                    $0.stops += 1
-                    if ($0.knownReap || $0.removeUnreapedRoute) && $0.route == Self.route("owned-\($0.starts.count)") {
-                        $0.route = "{}"
-                    }
-                }
-                return self.state.knownReap
-            })
-        }, https: { url, status, authorization in
-            let request = URL(string: url)!
-            precondition(request.scheme == "https" && request.host == status.dnsName && request.user == nil &&
-                         front?.forwards == true && running, "probe bypassed the exact foreground route")
-            var hold = false, bypass = false
-            self.change {
-                $0.https.append((request.path, authorization))
-                hold = $0.holdHTTPS
-                $0.holdHTTPS = false
-                bypass = $0.transientBypass
-                $0.transientBypass = false
-            }
-            if hold { precondition(self.release.wait(timeout: .now() + 3) == .success, "held HTTPS not released") }
-            return bypass ? (200, self.props) : self.request(request.path, method: "GET", authorization: authorization)
-        }, matches: { observation, owner, bind in
-            observation.runtime == owner && observation.isBound(to: bind)
-        })
-    }
-}
-
 @main
 struct MenuTests {
     private static func checkObservationTimeline() {
@@ -398,6 +231,9 @@ struct MenuTests {
         var copied: [String] = []
         let menu = Menu(preferences: defaults, clipboard: { copied.append($0) })
         menu.launchEnvironment = LaunchEnvironment(env: ["LLAMA_MODELS_DIR": root, "LLAMA_SERVER_BIN": fake], home: root)
+        let target = Bind(host: "100.115.189.67", port: 8001), ipv6 = Bind(host: "fd12::beef", port: 8001)
+        var assigned = Set([Bind.standard.host, target.host, ipv6.host])
+        menu.launchEnvironment.bindAddressAvailability = { assigned.contains($0.text) ? .assigned : .unassigned }
         menu.copyListenerIsCurrent = { $0.observation == menu.detailsListener }
         defer { menu.copyListenerIsCurrent = { _ in false } }
         let api = "Copy API Endpoint (/v1)"
@@ -413,6 +249,16 @@ struct MenuTests {
         }
         func advanced(_ title: String) -> NSMenuItem? {
             menu.rendered?.item(withTitle: "Advanced Settings")?.submenu?.item(withTitle: title)
+        }
+        func hostMenu() -> NSMenu? {
+            menu.rendered?.item(withTitle: "Advanced Settings")?.submenu?.items
+                .first(where: { $0.title.hasPrefix("Server Host:") })?.submenu
+        }
+        func enterHost(_ text: String) {
+            NSAlert.withPortFixture({ alert in
+                (alert.accessoryView as! NSTextField).stringValue = text
+                return .alertFirstButtonReturn
+            }, run: { invoke(hostMenu()!.item(withTitle: "Edit Server Host…")!) })
         }
         func portMenu() -> NSMenu? {
             menu.rendered?.item(withTitle: "Advanced Settings")?.submenu?.items
@@ -437,6 +283,9 @@ struct MenuTests {
         func history() -> String { (try? String(contentsOfFile: log, encoding: .utf8)) ?? "" }
 
         menu.updateMenu()
+        require(advanced("Server Host: 127.0.0.1")?.submenu?.item(withTitle: "Edit Server Host…")?.isEnabled == true,
+                "Advanced Settings lacks an editable Server Host defaulting to 127.0.0.1")
+        require(menu.rendered?.item(withTitle: "Network") == nil, "draft GUI Tailnet controls are still present")
         require(portMenu()?.item(withTitle: "Edit Server Port…")?.isEnabled == true &&
                 portMenu()?.item(withTitle: "Reset Server Port to 11434")?.isEnabled == true,
                 "Advanced Settings lacks editable Server Port and dedicated reset")
@@ -446,8 +295,32 @@ struct MenuTests {
         respond(.ready)
         sample(31)
         let original = menu.observedOwner!
-        let before = history()
         copy("http://127.0.0.1:11434/v1")
+        require(history().contains("started\n-m\n\(root)/\(model)\n--host\n127.0.0.1\n--port\n11434\n"),
+                "default launch did not get the expected host and port argv")
+        let before = history()
+
+        menu.ownedListenerMissing = true
+        menu.restartServer()
+        require(menu.checkedOwnedEndpoint == .standard && menu.alert.contains("exclusive app-owned listener") &&
+                menu.healthRequests.isEmpty && RuntimeID.readLive(original.pid) == original && history() == before,
+                "process-only evidence allowed an unchecked same-endpoint replacement")
+        menu.ownedListenerMissing = false
+        let wildcard = Listener(bind: Bind(host: "0.0.0.0", port: Bind.standard.port), generation: 2)
+        let distinct = Listener(bind: Bind(host: target.host, port: Bind.standard.port), generation: 3)
+        func external(_ socket: Listener) -> Observation {
+            Observation(runtime: RuntimeID(pid: 990, seconds: 2, micros: 0),
+                        destination: socket.bind.destination, sockets: [socket])
+        }
+        menu.externalFixture = external(wildcard)
+        menu.alert = ""
+        menu.restartServer()
+        require(menu.alert.contains("exclusive app-owned listener") && RuntimeID.readLive(original.pid) == original &&
+                menu.healthRequests.isEmpty && history() == before, "wildcard conflict did not protect the child")
+        let exact = Observation(runtime: original, destination: .standard, sockets: [Listener(bind: .standard, generation: 1)])
+        require(Inventory.ownsBind(.standard, owner: original, in: [exact, external(distinct)]),
+                "a distinct same-port address falsely collided with the owned bind")
+        menu.externalFixture = nil
 
         // Keep an existing details poll in flight while entering invalid and valid input.
         menu.checkHealth()
@@ -475,9 +348,34 @@ struct MenuTests {
         require(portMenu()?.items.contains { $0.title.contains("Active managed port: 11434") && $0.title.contains("Restart Server") } == true,
                 "pending port did not distinguish the active port or give restart guidance")
         sample(32)
+        var hosts = ["example.test", "192.0.2.1", target.host]
+        NSAlert.withPortFixture({ alert in
+            let field = alert.accessoryView as! NSTextField
+            switch hosts.count {
+            case 3: require(field.stringValue == Bind.standard.host, "host dialog did not prefill the default")
+            case 2: require(alert.informativeText.contains("single numeric unicast IP"), "invalid host error omitted guidance")
+            default: require(alert.informativeText.contains("not assigned to an active local interface"), "unassigned host error omitted guidance")
+            }
+            require(defaults.object(forKey: "serverHost") == nil, "invalid host was saved")
+            field.stringValue = hosts.removeFirst()
+            return .alertFirstButtonReturn
+        }, run: { invoke(hostMenu()!.item(withTitle: "Edit Server Host…")!) })
+        require(hosts.isEmpty && defaults.string(forKey: "serverHost") == target.host &&
+                hostMenu()?.items.contains { $0.title.contains("Active managed host: 127.0.0.1") } == true &&
+                RuntimeID.readLive(original.pid) == original && history() == before, "host edit was not save-only")
         copy("http://127.0.0.1:11434/v1")
 
-        let target = Bind(host: "127.0.0.1", port: 8001)
+        assigned.remove(target.host)
+        menu.updateMenu()
+        require(advanced("Next launch unavailable: Server Host: \(target.host) is not assigned to an active local interface.") != nil &&
+                menu.rendered?.item(withTitle: "Restart Server")?.isEnabled == false, "unavailable saved host appeared launchable")
+        menu.restartServer()
+        require(menu.alert.contains("not assigned") && menu.healthRequests.isEmpty &&
+                RuntimeID.readLive(original.pid) == original && history() == before, "unavailable target stopped the child")
+        copy("http://127.0.0.1:11434/v1")
+        assigned.insert(target.host)
+        menu.updateMenu()
+
         do {
             // This scratch child never listens; an injected availability result
             // represents its occupied TCP port without using sockets.
@@ -485,7 +383,7 @@ struct MenuTests {
             let occupantPID = occupant.pid
             invoke(menu.rendered!.item(withTitle: "Restart Server")!)
             respond(.failed(.authentication))
-            require(menu.checkedEndpoint == target && menu.alert.contains("127.0.0.1:8001") && menu.alert.contains("occupied") &&
+            require(menu.checkedEndpoint == target && menu.alert.contains(target.description) && menu.alert.contains("occupied") &&
                     menu.modelLoaded && RuntimeID.read(original.pid) == original && history() == before &&
                     occupant.running && occupant.pid == occupantPID, "port conflict replaced or signalled a child")
             copy("http://127.0.0.1:11434/v1")
@@ -500,18 +398,42 @@ struct MenuTests {
         respond(.ready)
         sample(33)
         require(menu.observedOwner != original && history().contains("stopped\nstarted\n") &&
-                history().contains("started\n-m\n\(root)/\(model)\n--host\n127.0.0.1\n--port\n8001\n"),
-                "explicit restart did not replace the child with generated argv at 8001")
-        copy("http://127.0.0.1:8001/v1")
+                history().contains("started\n-m\n\(root)/\(model)\n--host\n\(target.host)\n--port\n8001\n") &&
+                menu.inventoryTarget == target && menu.detailsListener?.destination == target,
+                "explicit restart did not use the selected host and port for argv, health and details")
+        copy("http://\(target)/v1")
+
+        let reloadedWithHost = Menu(preferences: UserDefaults(suiteName: suite)!, clipboard: { _ in })
+        reloadedWithHost.launchEnvironment = menu.launchEnvironment
+        require(reloadedWithHost.serverURL == "http://\(target)" && reloadedWithHost.settings.batchSize == 512,
+                "host and port did not survive reload")
+        enterHost("FD12:0::BEEF")
+        copy("http://\(target)/v1")
+        invoke(menu.rendered!.item(withTitle: "Restart Server")!)
+        respond(.failed(.refused))
+        require(menu.checkedEndpoint == ipv6, "different host on the same port skipped preflight")
+        respond(.failed(.refused))
+        menu.observed = ipv6
+        respond(.ready)
+        sample(35)
+        require(menu.inventoryTarget == ipv6 && history().contains("--host\nfd12::beef\n--port\n8001\n"),
+                "IPv6 was not canonicalized and traced through launch and health")
+        copy("http://[fd12::beef]:8001/v1")
+        invoke(hostMenu()!.item(withTitle: "Reset Server Host to 127.0.0.1")!)
+        require(defaults.object(forKey: "serverHost") == nil && defaults.string(forKey: "serverPort") == "8001",
+                "host-only reset changed another preference")
+        copy("http://[fd12::beef]:8001/v1")
 
         menu.stopServer()
+        let loopback = Bind(host: Bind.standard.host, port: 8001)
+        menu.observed = loopback
         require(!menu.isRunning, "port fixture child did not stop")
         require(menu.serverURL == "http://127.0.0.1:8001" &&
                 menu.rendered?.item(withTitle: api)?.isEnabled == false,
                 "idle fallback did not use saved port or made an unverified port copyable")
         invoke(menu.rendered!.item(withTitle: "Refresh")!)
         respond(.ready)
-        require(menu.title.contains("127.0.0.1:8001") && menu.inventoryTarget == target,
+        require(menu.title.contains("127.0.0.1:8001") && menu.inventoryTarget == loopback,
                 "refreshed fallback health did not use saved port")
 
         let reloaded = Menu(preferences: UserDefaults(suiteName: suite)!, clipboard: { _ in })
@@ -543,13 +465,13 @@ struct MenuTests {
         invoke(menu.rendered!.item(withTitle: "Start Server")!)
         respond(.failed(.refused))
         respond(.ready)
-        require(menu.authRequests.count == 1 && !menu.modelLoaded && menu.checkedEndpoint == target &&
+        require(menu.authRequests.count == 1 && !menu.modelLoaded && menu.checkedEndpoint == loopback &&
                 history().hasSuffix("keyed\n") && history().dropFirst(beforeAuth.count).hasPrefix(
                     "started\n-m\n\(root)/\(model)\n--host\n127.0.0.1\n--port\n8001\n") &&
                 !history().contains(dummy), "authenticated 8001 launch missing proof, credential or loopback argv")
         menu.authRequests.removeFirst().resume(returning: .verified)
         sample(34)
-        require(menu.detailsKey?.value == dummy && menu.detailsListener?.destination == target, "auth probes used wrong key or endpoint")
+        require(menu.detailsKey?.value == dummy && menu.detailsListener?.destination == loopback, "auth probes used wrong key or endpoint")
         copy("http://127.0.0.1:8001/v1")
 
         let securedOwner = menu.observedOwner!
@@ -572,7 +494,7 @@ struct MenuTests {
                 "Reset All did not clear preferences or changed the child")
         menu.stopServer()
         require(!menu.isRunning && menu.serverURL == "http://127.0.0.1:11434", "reset idle port not restored")
-        print("PASS: menu port edit/correction and resets, active/next port, verified copy, conflict-safe restart and authenticated loopback")
+        print("PASS: menu Host/Port defaults, edits and persistence, assigned fixture argv, conflict-safe restart, active IPv4/IPv6 copy and auth")
     }
 
     @MainActor private static func checkModelTuningMenu(in root: String) throws {
@@ -722,12 +644,15 @@ struct MenuTests {
         requireLaunch(launches().last!, ctx: "16384", batch: "2048", cache: "q8_0", parallel: "2",
                       modelPath: modelAPath, label: "model A explicit restart")
 
+        try menu.settings.selectServerPort("8001", defaults: defaults)
         invoke(modelItem(modelB))
         respond(.failed(.refused))
         respond(.ready)
         require(menu.metricsRequests.count == 1, "model B switch did not request details")
         menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 3))
-        require(launches().count == 3, "switch to B did not produce a launch")
+        require(launches().count == 3 && menu.checkedEndpoint == .standard &&
+                menu.serverURL == endpointA && defaults.string(forKey: "serverPort") == "8001",
+                "switch to B applied the pending port instead of only changing the model")
         requireLaunch(launches().last!, ctx: "16384", batch: "2048", cache: "q8_0", parallel: nil,
                       modelPath: modelBPath, label: "model B initial launch")
 
@@ -759,408 +684,15 @@ struct MenuTests {
         print("PASS: model tuning controls are save-only, explicit restart applies tuning, and generated launches restore A→B→A profiles")
     }
 
-    @MainActor private static func checkNetwork(in root: String, scenario: String? = nil) throws {
-        let home = root + "/network-home"
-        try FileManager.default.createDirectory(atPath: home, withIntermediateDirectories: true)
-        let fake = home + "/network-child", model = "network.gguf"
-        try Data().write(to: URL(fileURLWithPath: home + "/" + model))
-        try Data("""
-            #!/bin/bash
-            trap 'exit 0' TERM
-            for ((i=0;i<500;i++)); do /bin/sleep .05; done
-            """.utf8).write(to: URL(fileURLWithPath: fake))
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake)
-
-        let suite = "llama-menu-network-tests.\(UUID())"
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let key = "fixture_only_Network_Backend_0123456789"
-        let daemon = NetworkDaemon(key: key)
-        var copies: [String] = []
-        let menu = Menu(preferences: defaults, clipboard: { copies.append($0) })
-        menu.launchEnvironment = LaunchEnvironment(env: ["LLAMA_MODELS_DIR": home, "LLAMA_SERVER_BIN": fake], home: home,
-                                                   readBackendKey: { Data(key.utf8) })
-        menu.networkTools = { daemon.io() }
-        menu.gateProof = true
-        menu.copyListenerIsCurrent = { [weak menu] in $0.observation == menu?.detailsListener }
-        func require(_ condition: @autoclosure () -> Bool, _ message: String) {
-            let deadline = Date().addingTimeInterval(4)
-            while !condition() {
-                if Date() >= deadline { print("FAIL Network: \(message)"); exit(1) }
-                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
-            }
-        }
-        func invoke(_ item: NSMenuItem) { _ = (item.target as! NSObject).perform(item.action!, with: item) }
-        func network(_ title: String) -> NSMenuItem? { menu.rendered?.item(withTitle: "Network")?.submenu?.item(withTitle: title) }
-        let enableTitle = "Enable Tailnet HTTPS…", disableTitle = "Disable Tailnet HTTPS"
-        let remoteCopy = "Copy Tailnet API Endpoint (/v1)", localCopy = "Copy API Endpoint (/v1)"
-        func note(_ fragment: String) -> Bool {
-            menu.rendered?.item(withTitle: "Network")?.submenu?.items.contains { $0.title.contains(fragment) } == true
-        }
-        func check(_ fragment: String) {
-            invoke(network("Set Up Tailscale…")!)
-            require(network("Set Up Tailscale…")?.isEnabled == true && note(fragment), "setup did not report \(fragment)")
-        }
-        func respond(_ health: Health, after phase: String) {
-            require(menu.healthRequests.count == 1, "missing backend probe after \(phase)")
-            menu.healthRequests.removeFirst().resume(returning: health)
-        }
-        func authenticate(_ proof: Inventory.AuthenticationProof) {
-            require(menu.authRequests.count == 1, "backend authentication was not requested")
-            menu.authRequests.removeFirst().resume(returning: proof)
-        }
-        func sample() {
-            require(menu.metricsRequests.count == 1, "authenticated metrics not requested")
-            menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 26))
-            require(menu.title.contains("26 tok/s"), "network affected local metrics")
-        }
-        func confirm(_ response: NSApplication.ModalResponse = .alertFirstButtonReturn,
-                     password: String? = nil) {
-            var shown = false
-            NSAlert.withPortFixture({ alert in
-                shown = true
-                precondition(alert.informativeText.contains("foreground") &&
-                             alert.informativeText.contains("HTTP Basic"), "confirmation did not describe ownership and client auth")
-                (alert.accessoryView as! NSSecureTextField).stringValue = password ?? daemon.password
-                return response
-            }, run: { invoke(network(enableTitle)!) })
-            require(shown, "Enable bypassed the native confirmation")
-        }
-        func on() {
-            require(network("Tailnet HTTPS On") != nil && network(remoteCopy)?.isEnabled == true,
-                    "verified private route was not offered for copy")
-        }
-        func off() {
-            require(network("Local Only") != nil && network("Set Up Tailscale…")?.isEnabled == true &&
-                    network(remoteCopy)?.isEnabled == false, "teardown did not settle to Local Only")
-        }
-        func holdAfterLaunch() {
-            daemon.change { $0.holdHTTPS = true }
-            let prior = daemon.state.https.count
-            confirm()
-            require(daemon.state.https.count > prior, "did not reach held HTTPS verification")
-            require(network(remoteCopy)?.isEnabled == false && network("Tailnet HTTPS On") == nil,
-                    "HTTPS was offered before authentication completed")
-        }
-
-        menu.updateMenu()
-        require(network("Local Only") != nil && network(enableTitle)?.isEnabled == false &&
-                network("Set Up Tailscale…")?.isEnabled == true && daemon.state.asks.isEmpty, "initial menu was not passive Local Only")
-        invoke(network(enableTitle)!)
-        for (title, url) in [("Tailscale Download", "https://tailscale.com/download/macos"),
-                             ("MagicDNS and HTTPS Admin Docs", "https://tailscale.com/kb/1153/enabling-https"),
-                             ("Tailscale Serve Help", "https://tailscale.com/kb/1242/tailscale-serve")] {
-            invoke(network(title)!)
-            require(menu.openedNetworkURLs.last?.absoluteString == url, "explicit setup link did not reach fake opener")
-        }
-        NSAlert.withPortFixture({ alert in
-            precondition(alert.informativeText.contains("com.llama-menu.backend"))
-            return .alertSecondButtonReturn
-        }, run: { invoke(network("Backend Keychain Setup…")!) })
-        require(menu.openedNetworkURLs.count == 3 && daemon.state.asks.isEmpty, "cancel touched Keychain or Tailscale")
-        menu.networkTools = { daemon.io(installed: false) }
-        check("CLI not found")
-        menu.networkTools = { daemon.io() }
-        for (status, message) in [(nil, "unavailable"), ("{}", "unsupported"),
-                                  (#"{"BackendState":"NeedsLogin"}"#, "disconnected"),
-                                  (NetworkDaemon.connected.replacingOccurrences(of: "\"MagicDNSEnabled\":true",
-                                                                                with: "\"MagicDNSEnabled\":false"), "MagicDNS"),
-                                  (NetworkDaemon.connected.replacingOccurrences(of: "nFixtureOriginal", with: ""), "stable node ID"),
-                                  (NetworkDaemon.connected, "Serve config empty")] {
-            daemon.change { $0.status = status }
-            check(message)
-        }
-        menu.networkTools = { daemon.io(caddy: false) }
-        check("Caddy not found")
-        menu.networkTools = { daemon.io() }
-        let conflict = #"{"TCP":{"8443":{"HTTPS":true}}}"#
-        daemon.change { $0.route = conflict }
-        check("occupied")
-        require(daemon.state.route == conflict && daemon.state.starts.isEmpty, "setup wrote a Serve rule")
-
-        let separate = Bind(host: "127.0.0.1", port: 49182)
-        let other = try OwnedChild(.init(executable: "/bin/sleep", arguments: ["25"], endpoint: separate))
-        defer { try? other.requestStop() }
-        let otherOwner = RuntimeID.read(other.pid)!
-        let independent = Observation(runtime: otherOwner, destination: separate, sockets: [Listener(bind: separate, generation: 1)])
-        menu.externalFixture = independent
-        menu.injected = Inventory(rows: [.init(observation: independent, health: .ready)])
-        menu.checkHealth()
-        require(menu.metricsRequests.count == 1 && menu.primaryTitles.contains { $0.contains("External (read-only)") } &&
-                network(enableTitle)?.isEnabled == false, "a read-only listener was eligible for sharing")
-        menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 2))
-        require(menu.primaryTitles.contains("Gen: 2 tok/s"), "independent listener lost metrics")
-        menu.injected = nil
-
-        let authTitle = "Authenticate Next Generated Launch"
-        invoke(network(authTitle)!)
-        require(network(authTitle)?.state == .on && !menu.isRunning, "auth option was not next-launch only")
-        let modelItem = menu.rendered!.items.first { $0.representedObject as? String == model }!
-        menu.launchEnvironment.readBackendKey = { Data() }
-        invoke(modelItem)
-        require(menu.alert.contains("Keychain") && !menu.isRunning && network(enableTitle)?.isEnabled == false,
-                "missing key started or enabled a backend")
-        menu.launchEnvironment.readBackendKey = { Data(key.utf8) }
-        invoke(modelItem)
-        respond(.failed(.refused), after: "authenticated launch request")
-        respond(.ready, after: "initial availability")
-        authenticate(.unverified)
-        require({
-            menu.checkHealth() // No effect while the failed proof is still in flight.
-            return menu.healthRequests.count == 1
-        }(), "missing retry after an unverified backend")
-        require(!menu.modelLoaded && network(enableTitle)?.isEnabled == false, "unverified backend enabled Share")
-        respond(.ready, after: "authentication refusal")
-        authenticate(.verified)
-        sample()
-
-        let first = menu.observedOwner!
-        menu.customFlags = ["--metrics"]
-        menu.updateMenu()
-        require(network(enableTitle)?.isEnabled == false, "Custom Flags were eligible for a gateway")
-        menu.customFlags = []
-        menu.updateMenu()
-        confirm(.alertSecondButtonReturn)
-        require(daemon.state.starts.isEmpty && network("Local Only") != nil, "cancel launched Serve")
-        confirm(password: key)
-        require(note("separate client password") && daemon.state.starts.isEmpty, "backend key was accepted as client password")
-        confirm()
-        off()
-        require(note("occupied") && daemon.state.route == conflict && daemon.state.starts.isEmpty, "conflict was modified")
-        daemon.change { $0.route = "{}"; $0.backendKey = false }
-        let beforeRollback = daemon.state.frontReleases
-        confirm()
-        require(note("backend authentication not verified") && daemon.state.starts.isEmpty, "wrong backend key launched Serve")
-        require(daemon.state.frontReleases == beforeRollback + 1 && daemon.state.frontParks == 0,
-                "pre-publication rollback did not release the reservation")
-        daemon.change { $0.backendKey = true }
-        if scenario == "proxy-cleanup" || scenario == "empty-unreaped" {
-            let proxyFailure = scenario == "proxy-cleanup"
-            daemon.change {
-                $0.proxyCleanup = !proxyFailure
-                $0.knownReap = proxyFailure
-                $0.removeUnreapedRoute = !proxyFailure
-            }
-            confirm()
-            on()
-            let active = daemon.state
-            var quit: Bool?
-            require(menu.prepareToQuit { quit = $0 } == .terminateLater, "Quit did not wait for ownership proofs")
-            require(quit == false && menu.isRunning && daemon.state.route == "{}" && network("Cleanup Required") != nil,
-                    "first Quit did not cancel and report incomplete cleanup")
-            if proxyFailure {
-                require(daemon.state.frontReleases == active.frontReleases + 1 && daemon.state.frontParks == active.frontParks,
-                        "private proxy failure blocked a proved release")
-                quit = nil
-                require(menu.prepareToQuit { quit = $0 } == .terminateLater, "second Quit did not await backend")
-                require(quit == true && !menu.isRunning, "second Quit did not finish after proxy cleanup failure")
-                print("PASS: proxy cleanup failure releases the target, cancels first Quit, and allows second Quit")
-            } else {
-                require(quit == false && daemon.state.frontReleases == active.frontReleases &&
-                        daemon.state.frontParks == active.frontParks + 1,
-                        "empty original node released the target without a proved reap")
-                require(menu.prepareToQuit { quit = $0 } == .terminateLater, "detached Quit did not await backend")
-                require(quit == true && !menu.isRunning && daemon.state.frontReleases == active.frontReleases,
-                        "detached Quit released the unreaped reservation")
-                print("PASS: original route absence alone does not release the target")
-            }
-            return
-        }
-        if scenario == "errors" {
-            daemon.change { $0.leakedToolError = true }
-            confirm()
-            require(note("Could not start the private Caddy gateway") && !note(daemon.password) &&
-                    daemon.state.starts.isEmpty, "tool error was not sanitized")
-            daemon.change { $0.leakedToolError = false; $0.transientBypass = true }
-            confirm()
-            require(note("HTTPS client authentication failed") && daemon.state.stops == 1 &&
-                    !daemon.state.https.contains { $0.auth == daemon.basic },
-                    "gateway retried past a concrete auth bypass")
-            daemon.change { $0.knownReap = false }
-            confirm()
-            on()
-            let active = daemon.state
-            let ownedRoute = NetworkDaemon.route("owned-\(active.starts.count)")
-            var quit: Bool?
-            require(menu.prepareToQuit { quit = $0 } == .terminateLater, "failed-teardown Quit did not wait")
-            require(quit == false && network("Cleanup Required") != nil && menu.isRunning,
-                    "unverified process reap cleared recovery or killed the local backend")
-            let stopped = daemon.state
-            require(stopped.route == ownedRoute, "unverified process reap did not retain the exact owned Serve route")
-            require(stopped.frontReleases == active.frontReleases && stopped.frontParks == active.frontParks + 1 &&
-                    stopped.proxyStops == active.proxyStops + 1 && network(remoteCopy)?.isEnabled == false,
-                    "unverified stop failed to park the front and stop the proxy")
-            require(menu.prepareToQuit { quit = $0 } == .terminateLater, "detached Quit did not await backend")
-            require(quit == true && !menu.isRunning && daemon.state.route == ownedRoute &&
-                    daemon.state.frontReleases == active.frontReleases,
-                    "later Quit changed the retained route or released its target")
-            print("PASS: sanitized errors, terminal auth mismatch, and retained route stays reserved through detached Quit")
-            return
-        }
-        if scenario == "paths" {
-            confirm()
-            on()
-            let invalid = "Basic " + Data("llama:invalid".utf8).base64EncodedString()
-            require(daemon.state.https.filter { $0.path == "/v1/chat/completions" }.map(\.auth) == [nil, invalid],
-                    "HTTPS chat path lacked independent negative auth controls")
-            require(daemon.state.https.filter { $0.path == "/v1/embeddings" }.map(\.auth) == [nil, invalid],
-                    "HTTPS embeddings path lacked independent negative auth controls")
-            require(note("HTTP Basic") && note("/v1/chat/completions") && note("/v1/embeddings"),
-                    "active menu did not show client auth and endpoint guidance")
-            let before = daemon.backendPaths
-            for (path, response) in [("/v1/chat/completions", "fixture chat"), ("/v1/embeddings", "[0.1,0.2]")] {
-                for denied in [nil, invalid] as [String?] {
-                    require(daemon.request(path, method: "POST", authorization: denied)?.0 == 401,
-                            "\(path) allowed bad client auth")
-                }
-                guard let reply = daemon.request(path, method: "POST", authorization: daemon.basic) else {
-                    print("FAIL Network: \(path) did not reach the configured upstream")
-                    exit(1)
-                }
-                require(reply.0 == 200 && String(decoding: reply.1, as: UTF8.self).contains(response),
-                        "\(path) was misrouted or lost its backend auth")
-            }
-            require(Array(daemon.backendPaths.dropFirst(before.count)) == ["/v1/chat/completions", "/v1/embeddings"],
-                    "a denied client reached the backend or the two API paths were not independent")
-            let active = daemon.state
-            var quit: Bool?
-            require(menu.prepareToQuit { quit = $0 } == .terminateLater, "active Quit did not wait for Serve")
-            require(quit == true && !menu.isRunning && daemon.state.stops == 1 && daemon.state.route == "{}" &&
-                    daemon.state.frontReleases == active.frontReleases + 1 && daemon.state.frontParks == 0,
-                    "active Quit failed to stop Serve, release the target, or reap the backend")
-            print("PASS: independent chat/embedding HTTPS auth controls, client guidance, clean active Quit and target release")
-            return
-        }
-
-        let verifiedURL = "https://box.sample.ts.net/v1"
-        holdAfterLaunch()
-        require(network(verifiedURL) == nil, "HTTPS URL was shown before authentication completed")
-        invoke(network(disableTitle)!)
-        daemon.release.signal()
-        off()
-        require(daemon.state.stops == 1 && RuntimeID.read(first.pid) == first && menu.modelLoaded,
-                "Disable during startup restarted the local child or left Serve running")
-
-        let requestsBeforeRoute = daemon.state.https.count
-        let startsBeforeRoute = daemon.state.starts.count
-        daemon.change { $0.deferRoute = true }
-        confirm()
-        require(daemon.state.starts.count == startsBeforeRoute + 1 && network("Verifying Tailnet HTTPS…") != nil &&
-                network(remoteCopy)?.isEnabled == false && daemon.state.https.count == requestsBeforeRoute,
-                "missing foreground route allowed HTTPS before exact Serve status")
-        daemon.change {
-            $0.deferRoute = false
-            $0.route = NetworkDaemon.route("owned-\($0.starts.count)")
-        }
-        on()
-        require(daemon.state.https.filter { $0.path == "/props" }.map(\.auth).suffix(3).elementsEqual(
-                [nil, "Basic " + Data("llama:invalid".utf8).base64EncodedString(), daemon.basic]),
-                "verified HTTPS did not exercise valid, invalid and missing Basic credentials")
-        require(network(verifiedURL)?.isEnabled == false, "verified HTTPS URL was not shown as a disabled readout")
-        let retained = network(remoteCopy)!
-        invoke(retained)
-        require(copies == [verifiedURL], "verified HTTPS URL was not copied")
-        daemon.change { $0.holdStatus = true }
-        invoke(retained)
-        require(!daemon.state.holdStatus && copies.count == 1, "copy did not wait for route revalidation")
-        invoke(network(disableTitle)!)
-        daemon.release.signal()
-        off()
-        require(network(verifiedURL) == nil, "HTTPS URL was still shown after Disable")
-        invoke(retained)
-        invoke(menu.rendered!.item(withTitle: localCopy)!)
-        require(copies == [verifiedURL, "http://127.0.0.1:11434/v1"] &&
-                RuntimeID.read(first.pid) == first && menu.modelLoaded &&
-                RuntimeID.read(other.pid) == otherOwner && menu.primaryTitles.contains { $0.contains(separate.description) },
-                "Disable changed a local listener or copied stale HTTPS")
-
-        confirm()
-        on()
-        let beforeRestart = daemon.state.starts.count
-        invoke(retained)
-        invoke(menu.rendered!.item(withTitle: "Restart Server")!)
-        off()
-        respond(.failed(.refused), after: "restart request")
-        respond(.ready, after: "restart availability")
-        authenticate(.verified)
-        sample()
-        let replacement = menu.observedOwner!
-        require(replacement != first && daemon.state.starts.count == beforeRestart && copies.count == 2,
-                "restart reused sharing or an older generation copied")
-
-        confirm()
-        on()
-        menu.injected = Inventory(rows: [.init(observation: independent, health: .ready)], fallback: .failed(.refused))
-        precondition(RuntimeID.read(replacement.pid) == replacement && kill(replacement.pid, SIGKILL) == 0,
-                     "could not exit the sandbox-owned fake backend")
-        require({
-            menu.checkHealth()
-            return !menu.isRunning
-        }(), "backend exit was not observed")
-        off()
-        require(menu.metricsRequests.count == 1 && menu.rendered?.item(withTitle: "Start Server")?.isEnabled == true,
-                "idle discovery did not leave the separate listener read-only and allow a new launch")
-        menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 2))
-        menu.injected = nil
-        invoke(menu.rendered!.item(withTitle: "Start Server")!)
-        respond(.failed(.refused), after: "launch following crash")
-        respond(.ready, after: "availability following crash")
-        authenticate(.verified)
-        sample()
-        let current = menu.observedOwner!
-
-        // The old node's status is unavailable after switching nodes; the
-        // new node's empty config does not prove teardown on the old node.
-        confirm()
-        on()
-        let beforeNodeChange = daemon.state
-        daemon.change {
-            $0.status = NetworkDaemon.connected.replacingOccurrences(of: "nFixtureOriginal", with: "nFixtureReplacement")
-            $0.route = "{}"
-        }
-        invoke(network(remoteCopy)!)
-        require(network("Cleanup Required") != nil && copies.count == 2,
-                "empty config on a different node incorrectly cleared the old route's recovery state")
-        require(network(enableTitle)?.isEnabled == false && menu.modelLoaded && RuntimeID.read(current.pid) == current &&
-                daemon.state.frontReleases == beforeNodeChange.frontReleases &&
-                daemon.state.frontParks == beforeNodeChange.frontParks + 1,
-                "wrong-node teardown released the target, enabled sharing, or stopped the local backend")
-        let marker = try String(contentsOfFile: home + "/.llama-menu/gui-serve-recovery", encoding: .utf8)
-        require(marker == "49201\nnFixtureOriginal\nbox.sample.ts.net\n", "recovery did not retain the original node and target")
-        let relaunched = Menu(preferences: defaults)
-        relaunched.launchEnvironment = menu.launchEnvironment
-        relaunched.networkTools = { fatalError("relaunch touched the daemon") }
-        relaunched.inspectNetworkRecovery()
-        require(relaunched.rendered?.item(withTitle: "Network")?.submenu?.item(withTitle: "Cleanup Required") != nil,
-                "relaunch forgot unresolved route or tried to resume sharing")
-        var quit: Bool?
-        require(menu.prepareToQuit { quit = $0 } == .terminateLater, "quit did not await the local child")
-        require(quit == true && !menu.isRunning && daemon.state.frontReleases == beforeNodeChange.frontReleases,
-                "quit did not reap the local child or released the wrong-node reservation")
-        print("PASS: native setup, explicit consent, authenticated route/copy, pending disable, unchanged local endpoint, restart, ambiguous teardown and recovery")
-    }
-
     @MainActor static func main() throws {
-        MenuPortGuard.enterIfRequested()
-        if let fixture = CommandLine.arguments.dropFirst(2).first {
-            let root = CommandLine.arguments[1]
-            try checkNetwork(in: root, scenario: fixture)
-            if fixture == "errors" {
-                try checkNetwork(in: root + "/empty-unreaped", scenario: "empty-unreaped")
-                try checkNetwork(in: root + "/proxy-cleanup", scenario: "proxy-cleanup")
-                try MenuPortGuard.checkPipeProtocol()
-            }
+        let root = CommandLine.arguments[1]
+        if CommandLine.arguments.dropFirst(2).first == "endpoint" {
+            try checkServerPort(in: root)
             return
         }
         checkObservationTimeline()
-        try checkServerPort(in: CommandLine.arguments[1])
-        try checkModelTuningMenu(in: CommandLine.arguments[1])
-        try checkNetwork(in: CommandLine.arguments[1] + "/lifecycle")
-        try checkNetwork(in: CommandLine.arguments[1] + "/paths", scenario: "paths")
-        try checkNetwork(in: CommandLine.arguments[1] + "/errors", scenario: "errors")
-        try checkNetwork(in: CommandLine.arguments[1] + "/empty-unreaped", scenario: "empty-unreaped")
-        try checkNetwork(in: CommandLine.arguments[1] + "/proxy-cleanup", scenario: "proxy-cleanup")
-        try MenuPortGuard.checkPipeProtocol()
+        try checkServerPort(in: root)
+        try checkModelTuningMenu(in: root)
         let events = CommandLine.arguments[1] + "/events"
         let server = CommandLine.arguments[1] + "/fake-server"
         setenv("LLAMA_SERVER_BIN", server, 1)

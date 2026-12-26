@@ -36,7 +36,47 @@ private final class Wire: URLProtocol {
 
 @main
 struct ProbeTests {
+    static func checkLaunchAvailability() async {
+        func check(_ label: String, gui: Bool = true, exclusive: ProbeError? = nil, reuse: ProbeError? = nil,
+                   http: Health = .failed(.refused), expected: Health, calls: [String]) async {
+            var observed: [String] = []
+            let actual = await Bind.launchAvailability(explicitGUIBind: gui, bind: { reuseAddress in
+                observed.append(reuseAddress ? "reuse" : "exclusive")
+                return reuseAddress ? reuse : exclusive
+            }, health: {
+                observed.append("health")
+                return http
+            })
+            guard actual == expected, observed == calls else {
+                print("FAIL: \(label): expected \(expected) via \(calls), got \(actual) via \(observed)")
+                exit(1)
+            }
+        }
+
+        let fallback = ["exclusive", "reuse", "health"]
+        await check("TIME_WAIT permits restart only after exact HTTP refusal", exclusive: .occupied,
+                    expected: .failed(.refused), calls: fallback)
+        for health: Health in [.ready, .failed(.authentication), .failed(.timeout), .failed(.offline), .failed(.cancelled)] {
+            await check("ambiguous or live listener must block after reuse: \(health)", exclusive: .occupied, http: health,
+                        expected: .failed(.occupied), calls: fallback)
+        }
+        for failure: ProbeError in [.occupied, .bindFailed(EACCES)] {
+            await check("failed reuse keeps the original conflict: \(failure)", exclusive: .occupied, reuse: failure,
+                        expected: .failed(.occupied), calls: ["exclusive", "reuse"])
+        }
+        await check("exclusive success does not retry or mask a timeout", http: .failed(.timeout),
+                    expected: .failed(.timeout), calls: ["exclusive", "health"])
+        await check("no fallback on another bind error", exclusive: .bindFailed(EADDRNOTAVAIL),
+                    expected: .failed(.bindFailed(EADDRNOTAVAIL)), calls: ["exclusive"])
+        await check("CLI starts with reuse and keeps HTTP result", gui: false, http: .failed(.timeout),
+                    expected: .failed(.timeout), calls: ["reuse", "health"])
+        await check("CLI stops on a bind conflict", gui: false, reuse: .occupied,
+                    expected: .failed(.occupied), calls: ["reuse"])
+        print("PASS: GUI TIME_WAIT fallback requires exact HTTP refusal; conflicts, timeouts and CLI policy preserved")
+    }
+
     static func main() async throws {
+        await checkLaunchAvailability()
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [Wire.self]
         let offline = CommandLine.arguments.dropFirst().first == "--offline"

@@ -2,17 +2,12 @@
 
 Keep the newest five dated entries here. See [README.md](README.md) for setup and checks.
 
-## 2026-12-25 — t_395865b9 (GUI Serve target reservation)
+## 2026-12-26 — t_af701210 (GUI Host and Port)
 
-- Forwarding stops immediately. A passive child retains the exact loopback port through worker detachment and app exit unless both the original node's route is gone and the foreground process was reaped. A private proxy cleanup failure can leave **Cleanup Required** without keeping the port. See README Network for recovery and the limits of the reservation.
-- Sandbox RED: `tests/tailnet.sh --menu-network errors` exited 1 because unverified stop released the target with the exact route still present. GREEN: `--menu-network errors`, `lifecycle`, `paths`, `--gateway`, and `--bundle-rebuild` all exited 0. The socket-free process fixture confirmed explicit release and reap, plus retention on EOF and invalid input; no live services or TCP tests ran.
-- The combined offline suite (`tests/tailnet.sh --check` or `tests/check.sh --offline`) has a 120-second wall-clock watchdog. The additional fixture scenarios and real child-process protocol checks pushed the combined run past 90 seconds even though the menu and gateway checks passed. Other modes keep 90 seconds; CPU limits and sandbox restrictions are unchanged.
-
-## 2026-12-25 — t_0ea5d27d (native private Tailnet HTTPS)
-
-- **Network** defaults to **Local Only**. The headless fixture drives read-only setup and explicit consent, refuses ineligible backends and existing Serve rules, and exercises authenticated HTTPS copy, disable while pending, local identity and copy after disable, restart, backend exit, and quit. An unverified reap or a replacement node's empty config leaves **Cleanup Required**; relaunch never resumes sharing. See the README for safe recovery.
-- In the offline fixtures, missing and wrong Basic credentials were denied on both chat and embedding paths. Authenticated POST fixtures exercised distinct responses through the generated proxy configuration to the same sealed backend, without real inference or a second backend.
-- Focused sandbox RED (`tests/tailnet.sh --menu-network lifecycle`, `paths`, `errors`) exited 1 for wrong-node teardown, missing chat-path controls, and an unsanitized tool error respectively. The focused fixtures went GREEN (exit 0). The README provides a disposable logged-in VM smoke path; no live GUI, Keychain, Serve/TLS, Caddy, or Agent Harness chat was run.
+- **Advanced Settings** saves one assigned numeric Host and a Port for the next start or explicit restart; defaults are `127.0.0.1:11434`. The draft GUI Tailnet workflow is gone; CLI Tailnet and read-only gateway observation remain.
+- Sandbox RED: `bash tests/tailnet.sh --menu-endpoint` exited 1 at `FAIL: Advanced Settings lacks an editable Server Host defaulting to 127.0.0.1`. GREEN: `bash tests/tailnet.sh --menu-endpoint`, `bash tests/check.sh --offline`, and `bash tests/tailnet.sh --bundle-rebuild` exited 0.
+- The combined run used a physical scratch parent from `mktemp -d "$(pwd -P)/.endpoint-check.XXXXXXXX"`; the system scratch path hit `FAIL: malformed tuning uses safe defaults` in the existing tuning fixture. The focused and bundle runners used the physical system scratch parent. Sandbox and watchdog limits are unchanged.
+- Injected address and listener evidence does not verify real binds, collisions, or reachability. No interactive app, live inference, Keychain, Serve, Caddy, or client integration checks ran.
 
 ## 2026-12-20 — t_4d48c8ba (per-model tuning fallback consistency)
 
@@ -22,9 +17,7 @@ Keep the newest five dated entries here. See [README.md](README.md) for setup an
 
 ## 2026-12-20 — t_d3f4cffc
 
-- **Advanced Settings → Server Port** saves the next-launch port, with a port-only reset to `11434`. Explicit local Custom Flags take precedence over `LLAMA_SERVER_PORT`, then the saved port; invalid environment values still block launch. The CLI ignores GUI preferences. Changing the selection does not interrupt the active listener or change the copied URL; use **Restart Server** to apply it. A rejected preflight leaves the current child running.
-- Sandbox RED: `tests/check.sh --offline` exited 1 at “saved GUI port selected in generated launch” (`11434` instead of `8001`); the menu fixture then exited 1 at “Advanced Settings lacks editable Server Port and dedicated reset.” Final GREEN: `tests/check.sh --offline` and `tests/tailnet.sh --gateway` exited 0 with a physical scratch `TMPDIR`.
-- Headless fixtures drove edit/correction, resets, pending and active ports, and verified copy before and after an explicit restart from `11434` to `8001`. Injected availability and auth proofs covered collision refusal and an authenticated loopback launch with a dummy key. Both app/CLI builds and integration helpers compiled; no normal app launch, live Keychain or servers, or socket integration was exercised.
+- Introduced the GUI Server Port preference and port-only reset. Sandbox RED: `tests/check.sh --offline` failed at “saved GUI port selected in generated launch”; GREEN: `tests/check.sh --offline` and `tests/tailnet.sh --gateway` exited 0.
 
 ## 2026-12-20 — t_0d314793
 

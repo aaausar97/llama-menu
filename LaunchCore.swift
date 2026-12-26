@@ -31,6 +31,95 @@ struct Bind: Hashable, Codable, Sendable, CustomStringConvertible {
     }
 }
 
+enum LocalBindAddress {
+    case ipv4(in_addr), ipv6(in6_addr)
+
+    init(_ value: String, setting: String, allowLocalhost: Bool = false) throws {
+        let text = allowLocalhost && value == "localhost" ? Bind.standard.host : value
+        if text.contains("%") {
+            throw LaunchFailure("\(setting): scoped addresses are not supported. Use a non-link-local IP without a zone.")
+        }
+        let invalid = LaunchFailure("\(setting) must be a single numeric unicast IP, without brackets, a port, or a DNS name.")
+        guard !text.utf8.contains(0) else { throw invalid }
+        var v4 = in_addr()
+        if inet_pton(AF_INET, text, &v4) == 1 {
+            let first = UInt32(bigEndian: v4.s_addr) >> 24
+            guard first > 0, first < 224 else { throw invalid }
+            self = .ipv4(v4)
+            // Darwin accepts leading-zero IPv4 components in inet_pton.
+            guard self.text == text else { throw invalid }
+            return
+        }
+        var v6 = in6_addr()
+        guard inet_pton(AF_INET6, text, &v6) == 1 else { throw invalid }
+        try withUnsafeBytes(of: &v6) { bytes in
+            if bytes[0] == 0xfe && bytes[1] & 0xc0 == 0x80 {
+                throw LaunchFailure("\(setting): link-local IPv6 requires a scope, which is not supported. Use a non-link-local IP.")
+            }
+            let compatible = bytes.prefix(12).allSatisfy { $0 == 0 }
+            let loopback = bytes.prefix(15).allSatisfy { $0 == 0 } && bytes[15] == 1
+            let mapped = bytes.prefix(10).allSatisfy { $0 == 0 } && bytes[10] == 0xff && bytes[11] == 0xff
+            guard bytes[0] != 0xff, !mapped, !compatible || loopback else { throw invalid }
+        }
+        self = .ipv6(v6)
+    }
+
+    var text: String {
+        var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        let size = socklen_t(buffer.count)
+        switch self {
+        case .ipv4(var address): _ = inet_ntop(AF_INET, &address, &buffer, size)
+        case .ipv6(var address): _ = inet_ntop(AF_INET6, &address, &buffer, size)
+        }
+        return String(cString: buffer)
+    }
+
+    enum Availability { case assigned, unassigned, ambiguous, broadcast, unknown }
+
+    static func availability(_ address: Self) -> Availability {
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0, let first = list else { return .unknown }
+        defer { freeifaddrs(first) }
+        var matches = 0, usable = false
+        for row in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            let entry = row.pointee
+            guard let local = entry.ifa_addr else { continue }
+            let up = entry.ifa_flags & UInt32(IFF_UP) != 0
+            switch address {
+            case .ipv4(let wanted) where Int32(local.pointee.sa_family) == AF_INET:
+                func ip(_ socket: UnsafePointer<sockaddr>) -> in_addr {
+                    UnsafeRawPointer(socket).load(as: sockaddr_in.self).sin_addr
+                }
+                if entry.ifa_flags & UInt32(IFF_BROADCAST) != 0, let broadcast = entry.ifa_dstaddr,
+                   Int32(broadcast.pointee.sa_family) == AF_INET, ip(broadcast).s_addr == wanted.s_addr {
+                    return .broadcast
+                }
+                if ip(local).s_addr == wanted.s_addr { matches += 1; usable = up }
+            case .ipv6(var wanted) where Int32(local.pointee.sa_family) == AF_INET6:
+                var socket = UnsafeRawPointer(local).load(as: sockaddr_in6.self)
+                if memcmp(&socket.sin6_addr, &wanted, MemoryLayout<in6_addr>.size) == 0 {
+                    matches += 1
+                    usable = up && socket.sin6_scope_id == 0
+                }
+            default: break
+            }
+        }
+        if matches > 1 { return .ambiguous }
+        return usable ? .assigned : .unassigned
+    }
+
+    func assignedText(setting: String, check: (Self) -> Availability) throws -> String {
+        let ip = text
+        switch check(self) {
+        case .assigned: return ip
+        case .unassigned: throw LaunchFailure("\(setting): \(ip) is not assigned to an active local interface.")
+        case .ambiguous: throw LaunchFailure("\(setting): \(ip) is assigned to multiple local interfaces; choose an unambiguous address.")
+        case .broadcast: throw LaunchFailure("\(setting): \(ip) is a broadcast address; choose a unicast IP.")
+        case .unknown: throw LaunchFailure("\(setting): could not read local interface addresses.")
+        }
+    }
+}
+
 enum CLIStateDirectory {
     static func open(home: String, create: Bool) throws -> Int32 {
         let unavailable = LaunchFailure("No live CLI owner or unsafe control state")
@@ -116,6 +205,7 @@ struct LaunchEnvironment {
     var cwd: String = FileManager.default.currentDirectoryPath
     var homebrewPrefixes = ["/opt/homebrew", "/usr/local"]
     var readBackendKey: () throws -> Data = BackendKey.keychainData
+    var bindAddressAvailability: (LocalBindAddress) -> LocalBindAddress.Availability = LocalBindAddress.availability
 
     func backendMode() throws -> BackendMode {
         switch env["LLAMA_SERVER_ALLOW_REMOTE"] {
@@ -255,10 +345,12 @@ enum WorkloadPreset: String, CaseIterable {
 struct GUISettings {
     static let batchSizes = [512, 1024, 2048, 4096]
     private static let batchKey = "batchSize"
+    private static let hostKey = "serverHost"
     private static let portKey = "serverPort"
     private static let tuningProfilesKey = "modelTuningProfiles"
 
     private(set) var batchSize = 2048
+    private(set) var serverHost = Bind.standard.host
     private(set) var serverPort = Bind.standard.port
     var contextSize = LaunchCore.contextSize
     var kvCacheType = LaunchCore.kvCacheType
@@ -272,6 +364,9 @@ struct GUISettings {
         var settings = GUISettings()
         if let size = defaults.object(forKey: batchKey) as? Int, batchSizes.contains(size) {
             settings.batchSize = size
+        }
+        if let stored = defaults.object(forKey: hostKey) {
+            settings.serverHost = stored as? String ?? ""
         }
         if let text = defaults.object(forKey: portKey) as? String,
            let port = try? Bind.tcpPort(text, setting: "Server Port") {
@@ -361,6 +456,23 @@ struct GUISettings {
         defaults.set(size, forKey: Self.batchKey)
     }
 
+    mutating func selectServerHost(_ text: String, defaults: UserDefaults = .standard,
+                                   check: (LocalBindAddress) -> LocalBindAddress.Availability) throws {
+        let setting = "Server Host"
+        serverHost = try LocalBindAddress(text, setting: setting).assignedText(setting: setting, check: check)
+        defaults.set(serverHost, forKey: Self.hostKey)
+    }
+
+    mutating func resetServerHost(defaults: UserDefaults = .standard) {
+        serverHost = Bind.standard.host
+        defaults.removeObject(forKey: Self.hostKey)
+    }
+
+    mutating func useEndpointPreferences(from applied: Self) {
+        serverHost = applied.serverHost
+        serverPort = applied.serverPort
+    }
+
     mutating func selectServerPort(_ text: String, defaults: UserDefaults = .standard) throws {
         let port = try Bind.tcpPort(text, setting: "Server Port")
         serverPort = port
@@ -373,6 +485,7 @@ struct GUISettings {
     }
 
     mutating func reset(defaults: UserDefaults = .standard) {
+        resetServerHost(defaults: defaults)
         resetServerPort(defaults: defaults)
         defaults.removeObject(forKey: Self.batchKey)
         defaults.removeObject(forKey: Self.tuningProfilesKey)
@@ -450,42 +563,48 @@ enum LaunchCore {
                           credential: try environment.credential(for: mode))
     }
 
-    enum PortSource: String {
-        case gui = "GUI setting", environment = "LLAMA_SERVER_PORT", custom = "Custom Flags"
-    }
-
     private typealias CustomIndices = (model: Int, host: Int?, port: Int?)
 
     private static func resolveEndpoint(_ profile: LaunchProfile, custom: [String], environment: LaunchEnvironment)
-        throws -> (endpoint: Bind, source: PortSource, mode: BackendMode, custom: CustomIndices?) {
-        let settings: GUISettings?
-        if case .gui(let gui) = profile { settings = gui } else { settings = nil }
-        // Validate environment even when Custom Flags override both fields.
-        let endpoint = try environment.endpoint(defaultPort: settings?.serverPort ?? Bind.standard.port)
-        let mode = try environment.backendMode()
-        let source: PortSource = environment.env["LLAMA_SERVER_PORT"] == nil ? .gui : .environment
-        if settings != nil, !custom.isEmpty {
-            let (resolved, model, host, port) = try customOptions(custom, defaultingTo: endpoint, mode: mode)
-            return (resolved, port == nil ? source : .custom, mode, (model, host, port))
+        throws -> (endpoint: Bind, hostSource: String, portSource: String, mode: BackendMode, custom: CustomIndices?) {
+        guard case .gui(let settings) = profile else {
+            return (try environment.endpoint(), "", "", try environment.backendMode(), nil)
         }
-        return (endpoint, source, mode, nil)
+        // Validate explicit environment syntax even when Custom Flags override it.
+        let envHost = "LLAMA_SERVER_HOST", envPort = "LLAMA_SERVER_PORT", flags = "Custom Flags"
+        let address = try environment.env[envHost].map { try LocalBindAddress($0, setting: envHost, allowLocalhost: true) }
+        let port = try environment.env[envPort].map { try Bind.tcpPort($0, setting: envPort) }
+        let mode = try environment.backendMode()
+        let indices = custom.isEmpty ? nil : try customOptions(custom, mode: mode)
+        let hostSource = indices?.host != nil ? flags : address == nil ? "Server Host" : envHost
+        let portSource = indices?.port != nil ? flags : port == nil ? "Server Port" : envPort
+        let effectiveAddress: LocalBindAddress
+        if let i = indices?.host {
+            effectiveAddress = try LocalBindAddress(custom[i + 1], setting: "\(flags) --host", allowLocalhost: true)
+        } else {
+            effectiveAddress = try address ?? LocalBindAddress(settings.serverHost, setting: hostSource)
+        }
+        let effectivePort = try indices?.port.map { try Bind.tcpPort(custom[$0 + 1], setting: "\(flags) --port") }
+            ?? port ?? settings.serverPort
+        let ip = try effectiveAddress.assignedText(setting: indices?.host == nil ? hostSource : "\(flags) --host",
+                                                    check: environment.bindAddressAvailability)
+        return (Bind(host: ip, port: effectivePort), hostSource, portSource, mode, indices)
     }
 
     static func guiEndpoint(_ settings: GUISettings, custom: [String] = [], environment: LaunchEnvironment)
-        throws -> (endpoint: Bind, source: PortSource) {
+        throws -> (endpoint: Bind, hostSource: String, portSource: String) {
         let resolved = try resolveEndpoint(.gui(settings), custom: custom, environment: environment)
-        return (resolved.endpoint, resolved.source)
+        return (resolved.endpoint, resolved.hostSource, resolved.portSource)
     }
 
-    private static func customOptions(_ args: [String], defaultingTo fallback: Bind, mode: BackendMode) throws -> (Bind, Int, Int?, Int?) {
+    private static func customOptions(_ args: [String], mode: BackendMode) throws -> CustomIndices {
         guard mode == .local else {
-            throw LaunchFailure("Custom Flags are unavailable with an authenticated loopback backend. Use generated settings instead.")
+            throw LaunchFailure("Custom Flags are unavailable with an authenticated backend. Use generated settings instead.")
         }
         guard !args.contains(where: { $0.utf8.contains(0) }) else {
             throw LaunchFailure("Custom Flags cannot contain NUL bytes.")
         }
         var model: Int?, host: Int?, port: Int?
-        var address = fallback.host, number = fallback.port
         var i = 0
         while i < args.count {
             let token = args[i]
@@ -502,10 +621,8 @@ enum LaunchCore {
                     throw LaunchFailure("\(setting) requires exactly one value and cannot be repeated.")
                 }
                 if token == "--host" {
-                    address = try Bind.loopbackHost(args[i + 1], setting: setting)
                     host = i
                 } else {
-                    number = try Bind.tcpPort(args[i + 1], setting: setting)
                     port = i
                 }
                 i += 2
@@ -515,7 +632,7 @@ enum LaunchCore {
                 let name = token.prefix(while: { $0 != "=" }).replacingOccurrences(of: "_", with: "-")
                 switch name {
                 case "--host", "-host", "--port", "-port", "--unix-socket", "--socket", "--service-sock":
-                    throw LaunchFailure("Custom Flags: use only --host ADDRESS and --port PORT for a loopback TCP endpoint.")
+                    throw LaunchFailure("Custom Flags: use only --host ADDRESS and --port PORT for a TCP endpoint.")
                 case "--api-key", "--api-key-file", "--api-keys", "--api-keys-file",
                      "--tools", "--server-tools", "--builtin-tools", "--enable-tools", "--tools-runtime",
                      "-ag", "--agent", "--ui-agent", "--allow-unauthenticated-tools",
@@ -539,7 +656,7 @@ enum LaunchCore {
             i += 1
         }
         guard let model else { throw LaunchFailure("Custom Flags require a local model path (-m or --model).") }
-        return (Bind(host: address, port: number), model, host, port)
+        return (model, host, port)
     }
 
     // Also used to seed the editor, which need not have a main model or server yet.
@@ -547,7 +664,7 @@ enum LaunchCore {
                              custom: [String] = [], environment: LaunchEnvironment) throws -> [String] {
         let resolved = try resolveEndpoint(.gui(settings), custom: custom, environment: environment)
         guard resolved.mode == .local else {
-            throw LaunchFailure("Custom Flags are unavailable with an authenticated loopback backend. Use generated settings instead.")
+            throw LaunchFailure("Custom Flags are unavailable with an authenticated backend. Use generated settings instead.")
         }
         let existingDraft = draftPath.flatMap { isRegularFile($0) ? $0 : nil }
         return arguments(.gui(settings), modelPath: modelPath, draftPath: existingDraft, endpoint: resolved.endpoint)

@@ -12,7 +12,7 @@ xcrun swiftc -target "$target" -D PROBE_TEST -o "$tmp/inventory-tests" \
     LaunchCore.swift ProbeClient.swift ServerInventory.swift tests/InventoryTests.swift
 xcrun swiftc -target "$target" -D PROBE_TEST -D MENU_TEST -o "$tmp/menu-observability" \
     LaunchCore.swift OwnedChild.swift ProbeClient.swift ServerInventory.swift Tailnet.swift GatewayPublication.swift \
-    TailnetGateway.swift TailnetRelay.swift MenuGateway.swift MenuPortGuard.swift MenuNetworkRun.swift MenuObservation.swift \
+    MenuObservation.swift \
     llama-menu.swift tests/MenuObservability.swift -framework Cocoa
 if [[ ${1:-} == --build-only ]]; then exit 0; fi
 profile='(version 1)(allow default)(deny network*)(deny signal)

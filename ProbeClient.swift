@@ -47,20 +47,50 @@ enum Health: Equatable, Sendable {
 extension Bind {
     // Check kernel bindability as well as HTTP: a raw TCP listener may never
     // answer /health, and a wildcard listener may cover this exact address.
-    func launchAvailability() async -> Health {
-        if let failure = bindFailure() { return .failed(failure) }
-        return await ProbeClient(baseURL: URL(string: "http://\(self)")!).health()
+    func launchAvailability(explicitGUIBind: Bool = false) async -> Health {
+        let address: LocalBindAddress
+        if explicitGUIBind {
+            guard let checked = try? LocalBindAddress(host, setting: "Host") else { return .failed(.bindFailed(EINVAL)) }
+            address = checked
+        } else if host == "::1" {
+            address = .ipv6(in6addr_loopback)
+        } else {
+            var ip = in_addr()
+            guard host.hasPrefix("127."), inet_pton(AF_INET, host, &ip) == 1 else { return .failed(.bindFailed(EINVAL)) }
+            address = .ipv4(ip)
+        }
+        guard let url = URL(string: "http://\(self)") else { return .failed(.bindFailed(EINVAL)) }
+        return await Self.launchAvailability(explicitGUIBind: explicitGUIBind,
+                                             bind: { bindFailure(at: address, reuseAddress: $0) },
+                                             health: { await ProbeClient(baseURL: url).health() })
     }
 
-    private func bindFailure() -> ProbeError? {
-        let family = host == "::1" ? AF_INET6 : AF_INET
+    static func launchAvailability(explicitGUIBind: Bool, bind: (Bool) -> ProbeError?,
+                                   health: () async -> Health) async -> Health {
+        guard let failure = bind(!explicitGUIBind) else { return await health() }
+        guard explicitGUIBind, failure == .occupied else { return .failed(failure) }
+
+        // TIME_WAIT can block the exclusive bind after restart. Reuse alone
+        // is not proof: BSD may allow it alongside a wildcard listener.
+        // Both bind tests close their sockets before the exact-address probe.
+        guard bind(true) == nil, await health() == .failed(.refused) else { return .failed(.occupied) }
+        return .failed(.refused)
+    }
+
+    private func bindFailure(at address: LocalBindAddress, reuseAddress: Bool) -> ProbeError? {
+        let family: Int32
+        switch address {
+        case .ipv4: family = AF_INET
+        case .ipv6: family = AF_INET6
+        }
         let fd = socket(family, SOCK_STREAM, 0)
         guard fd >= 0 else { return .bindFailed(errno) }
         defer { close(fd) }
-        // Match normal server restarts through TIME_WAIT, but never share a listener.
-        var reuse: Int32 = 1
-        guard setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout.size(ofValue: reuse))) == 0 else {
-            return .bindFailed(errno)
+        if reuseAddress {
+            var reuse: Int32 = 1
+            guard setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout.size(ofValue: reuse))) == 0 else {
+                return .bindFailed(errno)
+            }
         }
         func test<T>(_ address: inout T) -> ProbeError? {
             let length = socklen_t(MemoryLayout<T>.size)
@@ -73,21 +103,22 @@ extension Bind {
             }
             return nil
         }
-        if family == AF_INET6 {
-            var address = sockaddr_in6()
-            address.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
-            address.sin6_family = sa_family_t(AF_INET6)
-            address.sin6_port = port.bigEndian
-            address.sin6_addr = in6addr_loopback
-            return test(&address)
+        switch address {
+        case .ipv6(let ip):
+            var socket = sockaddr_in6()
+            socket.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            socket.sin6_family = sa_family_t(AF_INET6)
+            socket.sin6_port = port.bigEndian
+            socket.sin6_addr = ip
+            return test(&socket)
+        case .ipv4(let ip):
+            var socket = sockaddr_in()
+            socket.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            socket.sin_family = sa_family_t(AF_INET)
+            socket.sin_port = port.bigEndian
+            socket.sin_addr = ip
+            return test(&socket)
         }
-        var address = sockaddr_in()
-        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        address.sin_family = sa_family_t(AF_INET)
-        address.sin_port = port.bigEndian
-        // Never try a wildcard socket even if an unvalidated Bind reaches here.
-        guard host.hasPrefix("127."), inet_pton(AF_INET, host, &address.sin_addr) == 1 else { return .bindFailed(EINVAL) }
-        return test(&address)
     }
 }
 
@@ -172,7 +203,10 @@ final class ProbeClient: Sendable {
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
         configuration.urlCredentialStorage = nil
-        configuration.connectionProxyDictionary = [:]
+        configuration.connectionProxyDictionary = [
+            "HTTPEnable": 0, "HTTPSEnable": 0, "SOCKSEnable": 0,
+            "ProxyAutoConfigEnable": 0, "ProxyAutoDiscoveryEnable": 0,
+        ]
         session = URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
     }
 

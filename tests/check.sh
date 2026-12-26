@@ -4,7 +4,7 @@ run_menu_fixture() {
     shift 2
     xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -D MENU_TEST -o "$tmp/menu-tests" \
         LaunchCore.swift OwnedChild.swift ProbeClient.swift ServerInventory.swift Tailnet.swift GatewayPublication.swift \
-        TailnetGateway.swift TailnetRelay.swift MenuGateway.swift MenuPortGuard.swift MenuNetworkRun.swift MenuObservation.swift \
+        TailnetGateway.swift TailnetRelay.swift MenuObservation.swift \
         llama-menu.swift tests/MenuTests.swift -framework Cocoa
     if [[ -n "$fixture" ]]; then
         LLAMA_SERVER_BIN=/bin/bash LLAMA_MODELS_DIR="$tmp" "$tmp/menu-tests" "$tmp" "$fixture"
@@ -61,6 +61,16 @@ run_bundle_rebuild_fixture() {
     echo 'PASS: protected output paths refused and tracked template unchanged'
 }
 
+run_probe_fixture() {
+    local tmp=$1 mode=$2
+    xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -o "$tmp/probe-tests" LaunchCore.swift ProbeClient.swift tests/ProbeTests.swift
+    if [[ "$mode" == --offline ]]; then
+        "$tmp/probe-tests" --offline
+    else
+        /usr/bin/python3 tests/fixture.py "$tmp" "$tmp/probe-tests" "$tmp"
+    fi
+}
+
 run_checks() (
 set -eu
 unset LLAMA_SERVER_ALLOW_REMOTE
@@ -82,12 +92,7 @@ if [[ "$offline" == --offline ]]; then
 else
     sandbox-exec -p "$profile" "$tmp/child-tests"
 fi
-xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -o "$tmp/probe-tests" LaunchCore.swift ProbeClient.swift tests/ProbeTests.swift
-if [[ "$offline" == --offline ]]; then
-    "$tmp/probe-tests" --offline
-else
-    /usr/bin/python3 tests/fixture.py "$tmp" "$tmp/probe-tests" "$tmp"
-fi
+run_probe_fixture "$tmp" "$offline"
 bash build.sh "$tmp/build"
 echo 'PASS: macOS 14 Cocoa app and launch helper compiled'
 if [[ "$offline" == --offline ]]; then

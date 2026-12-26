@@ -34,6 +34,12 @@ extension Bind {
         return host == "0.0.0.0" || host == "::" || other.host == "0.0.0.0" || other.host == "::"
     }
 
+    // Explicit GUI binds do not use the loopback projection for wildcards.
+    var directURL: URL? {
+        guard port != 0, (try? LocalBindAddress(host, setting: "Host")) != nil else { return nil }
+        return URL(string: "http://\(self)")
+    }
+
     var url: URL? {
         let target = destination
         if target.host != "::1" {
@@ -124,6 +130,13 @@ struct Observation: Hashable, Sendable {
         guard let target, destination == target, !sockets.isEmpty else { return false }
         return sockets.allSatisfy { $0.bind == target }
     }
+    func probeURL(owner: RuntimeID?, ownedEndpoint: Bind?) -> URL? {
+        if runtime == owner, let ownedEndpoint {
+            return isBound(to: ownedEndpoint) ? ownedEndpoint.directURL : nil
+        }
+        return destination?.url
+    }
+
     var address: String {
         guard let destination else { return "no observed listener" }
         return sockets.first(where: { $0.bind != destination })?.bind.description ?? destination.description
@@ -206,7 +219,9 @@ struct Inventory: Sendable {
             }
 
             // Other executables can answer a shared socket, but never become rows.
-            let candidates = result.processes.values.joined().filter { $0.bind.url != nil }
+            let candidates = result.processes.flatMap { id, listeners in
+                listeners.filter { $0.bind.url != nil || (id == owner && $0.bind.directURL != nil) }
+            }
             guard !candidates.isEmpty else { return result }
             for id in others {
                 let listeners = Listener.all(id.pid)
@@ -220,12 +235,14 @@ struct Inventory: Sendable {
     }
 
     // Only a unique, unchanged socket set may carry a sample across an await.
-    static func unique(_ rows: [Observation]) -> Set<Observation> {
+    static func unique(_ rows: [Observation], owner: RuntimeID? = nil, ownedEndpoint: Bind? = nil) -> Set<Observation> {
         let groups = Dictionary(grouping: rows, by: { $0.destination?.port })
         return Set(rows.filter { row in
-            guard !row.contested, let target = row.destination, target.url != nil else { return false }
+            guard !row.contested, let target = row.destination,
+                  row.probeURL(owner: owner, ownedEndpoint: ownedEndpoint) != nil else { return false }
+            let explicitOwner = row.runtime == owner && ownedEndpoint != nil
             return !groups[target.port, default: []].contains { other in
-                other.runtime != row.runtime && other.sockets.contains { socket in
+                (other.runtime != row.runtime || (explicitOwner && other != row)) && other.sockets.contains { socket in
                     row.sockets.contains(where: socket.overlaps)
                 }
             }
@@ -233,8 +250,9 @@ struct Inventory: Sendable {
     }
 
     static func reconcile(_ samples: [Observation: Health], current: [Observation],
-                          fallback: Health? = nil, target: Bind? = .standard) -> Inventory {
-        let eligible = unique(current)
+                          fallback: Health? = nil, target: Bind? = .standard,
+                          owner: RuntimeID? = nil, ownedEndpoint: Bind? = nil) -> Inventory {
+        let eligible = unique(current, owner: owner, ownedEndpoint: ownedEndpoint)
         let rows = current.map { Row(observation: $0, health: eligible.contains($0) ? samples[$0] : nil) }
         let claimed = target.map { endpoint in current.contains { $0.claims(endpoint) } } ?? false
         return Inventory(rows: rows, fallback: claimed ? nil : fallback)
@@ -244,21 +262,22 @@ struct Inventory: Sendable {
     // its child on the cooperative executor, not during AppKit event handling.
     static func poll(childPID: pid_t?, target: Bind?) async -> (RuntimeID?, Inventory) {
         let owner = childPID.flatMap(RuntimeID.read)
-        return (owner, await poll(owner: owner, target: target))
+        return (owner, await poll(owner: owner, target: target, explicitGUIBind: true))
     }
 
     static func poll(owner: RuntimeID?, target: Bind? = nil, transport: ProbeClient? = nil,
-                     ownerOnly: Bool = false) async -> Inventory {
+                     ownerOnly: Bool = false, explicitGUIBind: Bool = false) async -> Inventory {
+        let ownedEndpoint = explicitGUIBind ? target : nil
         let before = Snapshot.capture(owner: owner).observations
         let fallbackURL = target.flatMap { endpoint in
-            before.contains { $0.claims(endpoint) } ? nil : endpoint.url
+            before.contains { $0.claims(endpoint) } ? nil : (explicitGUIBind ? endpoint.directURL : endpoint.url)
         }
         async let fallback = fallbackURL.map { transport ?? ProbeClient(baseURL: $0) }?.health()
         let samples = await withTaskGroup(of: (Observation, Health).self) { group in
-            for observation in unique(before) {
+            for observation in unique(before, owner: owner, ownedEndpoint: ownedEndpoint) {
                 // Startup needs the other owners for ambiguity checks only.
                 guard !ownerOnly || observation.runtime == owner,
-                      let url = observation.destination?.url else { continue }
+                      let url = observation.probeURL(owner: owner, ownedEndpoint: ownedEndpoint) else { continue }
                 group.addTask { (observation, await ProbeClient(baseURL: url).health()) }
             }
             var results: [Observation: Health] = [:]
@@ -268,7 +287,17 @@ struct Inventory: Sendable {
         let occupancy = await fallback
         guard !Task.isCancelled else { return Inventory() }
         let after = Snapshot.capture(owner: owner).observations
-        return reconcile(samples, current: after, fallback: occupancy, target: target)
+        return reconcile(samples, current: after, fallback: occupancy, target: target,
+                         owner: owner, ownedEndpoint: ownedEndpoint)
+    }
+
+    static func ownsBind(_ endpoint: Bind, owner: RuntimeID, in rows: [Observation]) -> Bool {
+        var found = false
+        for row in rows where row.claims(endpoint) {
+            guard row.runtime == owner, row.isBound(to: endpoint), !row.contested else { return false }
+            found = true
+        }
+        return found
     }
 
     enum AuthenticationProof { case verified, unverified, changed }
@@ -280,11 +309,17 @@ struct Inventory: Sendable {
     }
 
     static func proveAuthentication(for observation: Observation, owner: RuntimeID, endpoint: Bind,
-                                    key: BackendKey, stillOwned: () -> Bool = { true }) async -> AuthenticationProof {
+                                    key: BackendKey, explicitGUIBind: Bool = false,
+                                    stillOwned: () -> Bool = { true }) async -> AuthenticationProof {
         func matches() -> Bool {
-            matchesOwnedSocket(observation, owner: owner, endpoint: endpoint) && stillOwned()
+            if explicitGUIBind {
+                guard !Task.isCancelled, stillOwned() else { return false }
+                let rows = Snapshot.capture(owner: owner).observations
+                return ObservationChoice(rows, owner: owner, ownedEndpoint: endpoint).selection?.observation == observation
+            }
+            return matchesOwnedSocket(observation, owner: owner, endpoint: endpoint) && stillOwned()
         }
-        guard let url = endpoint.url, matches() else { return .changed }
+        guard let url = explicitGUIBind ? endpoint.directURL : endpoint.url, matches() else { return .changed }
         var allowed = true
         let verified = await ProbeClient(baseURL: url).verifiesBackendKey(key) {
             allowed = matches()
@@ -304,7 +339,7 @@ enum ObservationChoice: Equatable, Sendable {
 
     init(_ rows: [Observation], owner: RuntimeID?, ownedEndpoint: Bind?) {
         let candidates = rows.filter {
-            if let ownedEndpoint { return $0.runtime == owner && $0.destination == ownedEndpoint }
+            if let ownedEndpoint { return $0.runtime == owner && $0.isBound(to: ownedEndpoint) }
             return $0.destination?.url != nil
         }
         guard let row = candidates.first else { self = .none; return }
@@ -312,7 +347,7 @@ enum ObservationChoice: Equatable, Sendable {
               !rows.contains(where: { other in
                   other != row && other.sockets.contains { socket in row.sockets.contains(where: socket.overlaps) }
               }) else { self = .ambiguous; return }
-        guard row.destination?.url != nil else { self = .none; return }
+        guard row.probeURL(owner: owner, ownedEndpoint: ownedEndpoint) != nil else { self = .none; return }
         self = .selected(ObservationSelection(observation: row, ownedEndpoint: ownedEndpoint))
     }
 
@@ -325,6 +360,7 @@ enum ObservationChoice: Equatable, Sendable {
 struct ObservationSelection: Equatable, Sendable {
     let observation: Observation
     let ownedEndpoint: Bind?
+    var url: URL? { observation.probeURL(owner: observation.runtime, ownedEndpoint: ownedEndpoint) }
 
     struct Details: Sendable {
         let metrics: Result<Metrics, ProbeError>
@@ -347,7 +383,7 @@ struct ObservationSelection: Equatable, Sendable {
     func details(key: BackendKey?, configuration: URLSessionConfiguration? = nil,
                  observations: ((RuntimeID?) -> [Observation])? = nil) async -> Details? {
         guard key == nil || observation.isBound(to: ownedEndpoint),
-              let url = observation.destination?.url, matchesInventory(observations) else { return nil }
+              let url, matchesInventory(observations) else { return nil }
         let probe = ProbeClient(baseURL: url, bearer: key?.value, configuration: configuration ?? .ephemeral)
         async let metrics = Self.read { try await probe.metrics() }
         async let models = Self.read { ProbeClient.singleModelID(try await probe.models()) }

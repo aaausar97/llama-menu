@@ -203,7 +203,7 @@ llama-menu displays the latest performance data from the selected listener:
 - `● ModelName loading...` — server starting
 - `○ Stopped` — no server
 
-**Metrics readout** (in Advanced → 📊 Metrics for the app’s server, next to the **External (read-only)** row for an external server):
+**Metrics readout** (live in **Settings & Inspection…**; also in **Advanced Settings → 📊 Metrics** for the app’s server or beside the **External (read-only)** row in the menu):
 - `Gen: 33 tok/s` — generation throughput
 - `Prompt: 120 tok/s` — prompt processing throughput
 - `Prompt total` and `Generated` — prompt and generated token totals since the server's last reset
@@ -225,7 +225,11 @@ Checks don't overlap. Missing measurements are not zero, but a reported zero is 
 - **Loading**: `● ModelName loading...` — server starting up
 - **Stopped**: `○ Stopped` — click a model to start
 
-### Quick Settings (always visible in Advanced)
+### Settings & Inspection
+
+Open **Settings & Inspection…** from the menu bar. Host and Port each have **Edit** and **Reset** buttons. Model tuning choices are directly below them, with other actions under **More Settings**. Make successive changes without navigating back through Advanced Settings. The listener, live metrics, and verified copy buttons stay in the same panel. Use Tab to move between controls and Escape or **Close** to dismiss it. The original **Advanced Settings** menu is still available.
+
+### Quick Settings
 - **Context Size** — pick 4K, 8K, 16K (default), 32K, 64K, 128K
 - **KV Cache** — pick F16, Q8_0 (default), Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL
 - **Batch Size** — pick 512, 1024, 2048 (default), or 4096 for the selected model.
@@ -257,8 +261,8 @@ Checks don't overlap. Missing measurements are not zero, but a reported zero is 
 
 ### Server Host and Server Port
 
-1. Open **Advanced Settings → Server Host → Edit Server Host…**. Keep `127.0.0.1` for local-only access, or enter one IP assigned to an active interface on this Mac. For example, enter `100.115.189.67` only if that exact IP is assigned locally. Enter IPv6 without brackets. DNS names, wildcards, multicast, broadcast, mapped IPv4 and scoped or link-local IPv6 are not accepted.
-2. Open **Advanced Settings → Server Port → Edit Server Port…** and enter an unused TCP port (`1`–`65535`, ASCII digits). The default is `11434`. Each control has its own reset; **Reset to Defaults** clears both.
+1. In **Settings & Inspection…**, choose **Edit** next to **Server Host**. Keep `127.0.0.1` for local-only access, or enter one IP assigned to an active interface on this Mac. For example, enter `100.115.189.67` only if that exact IP is assigned locally. Enter IPv6 without brackets. DNS names, wildcards, multicast, broadcast, mapped IPv4 and scoped or link-local IPv6 are not accepted.
+2. Choose **Edit** next to **Server Port** and enter an unused TCP port (`1`–`65535`, ASCII digits). The default is `11434`. Each row has its own **Reset** button; **Reset to Defaults** clears both. The same actions are also available under **Advanced Settings → Server Host** and **Server Port**.
 
 Saving leaves the running server and copy address unchanged. Choose a model or **Start Server** if stopped, or choose **Restart Server** to apply the saved address and port. Switching models while running keeps the previously applied Host/Port preferences. If the new address is unavailable or its port is occupied (including by a wildcard listener), the app normally refuses before stopping the current server. If it has to reuse its own socket, it checks ownership before stopping and checks for conflicts again after the child exits.
 
@@ -516,7 +520,7 @@ env -i HOME="$HOME" PATH=/usr/bin:/bin TMPDIR="$scratch" \
     "$scratch/build/llama-menu.app/Contents/MacOS/llama-menu"
 ```
 
-Verify the menu opens with **Server Host** `127.0.0.1`, **Server Port** `11434` (overridden to `49181` for the next launch), and no server running. Check that invalid Host input can be corrected, valid edits persist when reopening the app, and Quit exits. The offline fixtures and bundle signature do not establish real AppKit interaction or network reachability.
+Open **Settings & Inspection…** and verify **Server Host** is `127.0.0.1`, **Server Port** is `11434` (overridden to `49181` for the next launch), and no server is running. Edit Host and Port in succession on the same panel, check that invalid Host input can be corrected, then press Escape. Confirm valid edits persist when reopening the app and Quit exits. The offline fixtures and bundle signature do not establish logged-in menu interaction or network reachability.
 
 ### llama.cpp response assumptions
 

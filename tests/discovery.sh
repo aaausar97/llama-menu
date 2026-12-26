@@ -19,4 +19,23 @@ profile='(version 1)(allow default)(deny network*)(deny signal)
     (allow signal (target self) (target children))
     (allow network-bind network-inbound (local tcp "localhost:*"))
     (allow network-outbound (remote tcp "localhost:*"))'
+if [[ ${1:-} == --owned-direct ]]; then
+    [[ $# == 2 ]]
+    host=$2
+    # Profile literals are numeric IPv4 only, and the runner requires an exact local bind.
+    [[ $host =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]
+    [[ $host != 127.* && $host != 0.* ]]
+    # Seatbelt's IP socket filters accept only localhost or *. Limit the
+    # extra permission to one kernel-assigned port, and bind the exact IP.
+    port=$(/usr/bin/python3 -c 'import socket, sys
+with socket.socket() as s:
+    s.bind((sys.argv[1], 0))
+    print(s.getsockname()[1])' "$host")
+    profile="$profile
+        (allow network-bind network-inbound (local tcp \"*:$port\"))
+        (allow network-outbound (remote tcp \"*:$port\"))
+        (deny mach-lookup (global-name \"com.apple.cfprefsd.agent\")
+                          (global-name \"com.apple.cfprefsd.daemon\"))"
+    set -- "$@" "$port"
+fi
 /usr/bin/sandbox-exec -p "$profile" /usr/bin/python3 tests/discovery.py "$tmp" "$@"

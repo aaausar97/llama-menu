@@ -4,8 +4,13 @@ import Cocoa
 import Foundation
 
 @MainActor
-class AppDelegate: NSObject, NSApplicationDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem!
+    private weak var trackedStatusMenu: NSMenu?
+    private var pendingStatusMenu: NSMenu?
+    private var inspection: SettingsInspection?
+    private static let advancedTitle = "Advanced Settings"
+    private static let metricsTitle = "📊 Metrics"
     private var child: OwnedChild?
     private var changing = false
     private var blockedEndpoint: Bind?
@@ -133,14 +138,105 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.font = NSFont.systemFont(ofSize: 14)
         checkHealth()
         updateMenu()
-        Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.checkHealth() }
         }
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     // ─── MENU ────────────────────────────────────────────────────────────────────
 
-    @objc func updateMenu() { statusItem.menu = makeMenu() }
+    @objc func updateMenu() {
+        let snapshot = makeMenu()
+        if let trackedStatusMenu {
+            pendingStatusMenu = snapshot
+            updateTrackedTelemetry(trackedStatusMenu, from: snapshot)
+        } else {
+            installStatusMenu(snapshot)
+        }
+        if let inspection, inspection.panel.isVisible { inspection.update(from: snapshot) }
+    }
+
+    private func installStatusMenu(_ menu: NSMenu) {
+        pendingStatusMenu = nil
+        menu.delegate = self
+        statusItem.menu = menu
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        if menu === statusItem?.menu { trackedStatusMenu = menu }
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        guard menu === trackedStatusMenu else { return }
+        trackedStatusMenu = nil
+        // Finish AppKit's tracking and action dispatch before swapping the tree.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, trackedStatusMenu == nil, let pendingStatusMenu else { return }
+            installStatusMenu(pendingStatusMenu)
+        }
+    }
+
+    private static func ownedMetrics(in menu: NSMenu) -> NSMenu? {
+        menu.item(withTitle: advancedTitle)?.submenu?.item(withTitle: metricsTitle)?.submenu
+    }
+
+    // Keep AppKit's highlighted item and open submenus intact. An action from
+    // this tree still validates the value it was originally offered.
+    private func updateTrackedTelemetry(_ tracking: NSMenu, from snapshot: NSMenu) {
+        guard let row = tracking.items.first(where: { $0.title.hasPrefix("This app  ") }),
+              let metrics = Self.ownedMetrics(in: tracking) else { return }
+
+        func update(_ item: NSMenuItem?, title: String) {
+            if let item, item.title != title { item.title = title }
+        }
+        let fresh = Self.ownedMetrics(in: snapshot)
+        if let status = snapshot.items.first { update(tracking.items.first, title: status.title) }
+        update(row, title: snapshot.items.first { $0.title.hasPrefix("This app  ") }?.title
+               ?? "This app  — no managed listener")
+
+        let readings = measurementLines(isRunning ? observation.metrics() : .unavailable)
+        for (item, title) in zip(metrics.items.suffix(readings.count), readings) { update(item, title: title) }
+        if metrics.items.count > readings.count {
+            update(metrics.items.first, title: fresh?.items.first { $0.title.hasPrefix("PID: ") }?.title
+                   ?? "No verified listener")
+        }
+
+        for kind in [CopyKind.apiEndpoint, .modelID] {
+            guard let item = tracking.item(withTitle: kind.title), let offered = item.representedObject as? CopyValue else { continue }
+            item.isEnabled = offered == snapshot.item(withTitle: kind.title)?.representedObject as? CopyValue
+        }
+    }
+
+    @objc private func showSettingsInspection() {
+        let surface = inspection ?? SettingsInspection(target: self)
+        inspection = surface
+        surface.update(from: makeMenu())
+        if let more = surface.more.menu { menuNeedsUpdate(more) }
+        surface.panel.makeKeyAndOrderFront(nil)
+        if NSApp.isRunning { NSApp.activate() }
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === inspection?.more.menu else { return }
+        let advanced = makeAdvancedMenu(configured: configuredEndpoint, metrics: nil)
+        let actions = advanced.items.filter { item in
+            if let submenu = item.submenu { return !SettingsInspection.directGroups.contains(submenu.title) }
+            return item.action != nil && item.action != #selector(revertModelTuning)
+        }
+        advanced.removeAllItems()
+        menu.items = [NSMenuItem(title: SettingsInspection.moreTitle, action: nil, keyEquivalent: "")] + actions
+    }
+
+    @objc private func chooseInspectionSetting(_ control: NSSegmentedControl) {
+        guard let item = inspection?.settingItem(for: control), let action = item.action else { return }
+        NSApp.sendAction(action, to: item.target, from: item)
+    }
+
+    @objc private func copyFromInspection(_ sender: NSButton) {
+        guard let item = inspection?.copyItem(for: sender) else { return }
+        copyObservedValue(item)
+    }
 
     private var canReplace: Bool { !changing && (!isRunning || (modelLoaded && child?.stopping == false)) }
     private func canLaunch(to endpoint: Bind?) -> Bool {
@@ -158,7 +254,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let switchSettings = settingsForLaunch(applyPending: false)
         let canSwitchModel = customFlags.isEmpty && !isRunning ? canLaunch :
             self.canLaunch(to: try? LaunchCore.guiEndpoint(switchSettings, environment: launchEnvironment).endpoint)
-        let displayedTuning = displayedModelTuning()
         let metrics = observation.metrics()
         var endpointRows = self.endpointRows
         if !isRunning, let idleFallback, idleFallback.target == next?.endpoint,
@@ -235,8 +330,41 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
-        // Advanced submenu
-        let adv = NSMenu(title: "Advanced Settings")
+        let ai = NSMenuItem(title: Self.advancedTitle, action: nil, keyEquivalent: "")
+        ai.submenu = makeAdvancedMenu(configured: configured, metrics: showingExternal ? nil : metrics)
+        menu.addItem(ai)
+        let inspect = menu.addItem(withTitle: "Settings & Inspection…", action: #selector(showSettingsInspection),
+                                   keyEquivalent: ",")
+        inspect.target = self
+
+        // Server control
+        menu.addItem(NSMenuItem.separator())
+        let ul = NSMenuItem(title: "Unload Model", action: #selector(unload), keyEquivalent: "u"); ul.target = self; menu.addItem(ul)
+        menu.addItem(NSMenuItem.separator())
+        let s = NSMenuItem(title: "Start Server", action: #selector(startServer), keyEquivalent: "s"); s.target = self; menu.addItem(s)
+        let x = NSMenuItem(title: "Stop Server", action: #selector(stopServer), keyEquivalent: "x"); x.target = self; menu.addItem(x)
+        let r = NSMenuItem(title: "Restart Server", action: #selector(restartServer), keyEquivalent: "r"); r.target = self; menu.addItem(r)
+        menu.addItem(NSMenuItem.separator())
+        let gateway = copyAssociation()
+        addCopyItem(.apiEndpoint, gateway: gateway, to: menu)
+        addCopyItem(.modelID, gateway: gateway, to: menu)
+        let wl = NSMenuItem(title: "Open Web Chat", action: #selector(openWeb), keyEquivalent: "w"); wl.target = self; menu.addItem(wl)
+        let ref = NSMenuItem(title: "Refresh", action: #selector(refresh), keyEquivalent: ""); ref.target = self; menu.addItem(ref)
+        let q = NSMenuItem(title: "Quit", action: #selector(quitApp), keyEquivalent: "q"); q.target = self; menu.addItem(q)
+
+        s.isEnabled = canLaunch && !isRunning
+        x.isEnabled = !changing && child?.stopping == false
+        ul.isEnabled = x.isEnabled
+        r.isEnabled = canLaunch && isRunning
+        wl.isEnabled = (ownedEndpoint ?? next?.endpoint)?.directURL != nil
+        return menu
+    }
+
+    private func makeAdvancedMenu(configured: Result<(endpoint: Bind, hostSource: String, portSource: String), Error>,
+                                  metrics: MenuObservation.Readout?) -> NSMenu {
+        let next = try? configured.get()
+        let displayedTuning = displayedModelTuning()
+        let adv = NSMenu(title: Self.advancedTitle)
         adv.autoenablesItems = false
         adv.addItem(toggleItem("Memory Lock", on: settings.useMlock, action: #selector(tMlock)))
         adv.addItem(toggleItem("High Priority", on: settings.useHighPrio, action: #selector(tPrio)))
@@ -387,14 +515,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let samplingItem = NSMenuItem(title: samplingTitle, action: nil, keyEquivalent: "")
         samplingItem.submenu = samplingMenu; adv.addItem(samplingItem)
 
-        if !showingExternal {
+        if let metrics {
             let metricsMenu = NSMenu(title: "Metrics")
             if let selected = observation.choice.selection {
                 let source = selected.observation
                 metricsMenu.addItem(withTitle: "PID: \(source.runtime.pid)  \(source.address)", action: nil, keyEquivalent: "")
             }
             addMeasurements(metrics, to: metricsMenu)
-            let metricsItem = NSMenuItem(title: "📊 Metrics", action: nil, keyEquivalent: "")
+            let metricsItem = NSMenuItem(title: Self.metricsTitle, action: nil, keyEquivalent: "")
             metricsItem.submenu = metricsMenu; adv.addItem(metricsItem)
         }
 
@@ -402,31 +530,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let cf = NSMenuItem(title: "Custom Flags...", action: #selector(customCmd), keyEquivalent: "e"); cf.target = self; adv.addItem(cf)
         cf.isEnabled = (try? launchEnvironment.backendMode()) == .local
         let rd = NSMenuItem(title: "Reset to Defaults", action: #selector(resetAll), keyEquivalent: ""); rd.target = self; adv.addItem(rd)
-
-        let ai = NSMenuItem(title: "Advanced Settings", action: nil, keyEquivalent: "")
-        ai.submenu = adv; menu.addItem(ai)
-
-        // Server control
-        menu.addItem(NSMenuItem.separator())
-        let ul = NSMenuItem(title: "Unload Model", action: #selector(unload), keyEquivalent: "u"); ul.target = self; menu.addItem(ul)
-        menu.addItem(NSMenuItem.separator())
-        let s = NSMenuItem(title: "Start Server", action: #selector(startServer), keyEquivalent: "s"); s.target = self; menu.addItem(s)
-        let x = NSMenuItem(title: "Stop Server", action: #selector(stopServer), keyEquivalent: "x"); x.target = self; menu.addItem(x)
-        let r = NSMenuItem(title: "Restart Server", action: #selector(restartServer), keyEquivalent: "r"); r.target = self; menu.addItem(r)
-        menu.addItem(NSMenuItem.separator())
-        let gateway = copyAssociation()
-        addCopyItem(.apiEndpoint, gateway: gateway, to: menu)
-        addCopyItem(.modelID, gateway: gateway, to: menu)
-        let wl = NSMenuItem(title: "Open Web Chat", action: #selector(openWeb), keyEquivalent: "w"); wl.target = self; menu.addItem(wl)
-        let ref = NSMenuItem(title: "Refresh", action: #selector(refresh), keyEquivalent: ""); ref.target = self; menu.addItem(ref)
-        let q = NSMenuItem(title: "Quit", action: #selector(quitApp), keyEquivalent: "q"); q.target = self; menu.addItem(q)
-
-        s.isEnabled = canLaunch && !isRunning
-        x.isEnabled = !changing && child?.stopping == false
-        ul.isEnabled = x.isEnabled
-        r.isEnabled = canLaunch && isRunning
-        wl.isEnabled = (ownedEndpoint ?? next?.endpoint)?.directURL != nil
-        return menu
+        return adv
     }
 
     func toggleItem(_ t: String, on: Bool, action: Selector) -> NSMenuItem {
@@ -874,19 +978,26 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func addMeasurements(_ metrics: MenuObservation.Readout, to menu: NSMenu) {
-        func measurement(_ label: String, _ value: String?, empty: String? = nil) {
-            menu.addItem(withTitle: "\(label): \(value ?? empty ?? metrics.emptyLabel)",
-                         action: nil, keyEquivalent: "").isEnabled = false
+        for title in measurementLines(metrics) {
+            menu.addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
+        }
+    }
+
+    private func measurementLines(_ metrics: MenuObservation.Readout) -> [String] {
+        func measurement(_ label: String, _ value: String?, empty: String? = nil) -> String {
+            "\(label): \(value ?? empty ?? metrics.emptyLabel)"
         }
         let rateStatus: String?
         if case .live(_, reset: true) = metrics { rateStatus = "checking after reset" } else { rateStatus = nil }
-        measurement("Gen", metrics.live?.generationRate.map { String(format: "%.0f tok/s", $0) }, empty: rateStatus)
-        measurement("Prompt", metrics.live?.promptRate.map { String(format: "%.0f tok/s", $0) }, empty: rateStatus)
-        measurement("Generated", metrics.live?.generated.map { "\($0) tokens" })
-        measurement("Prompt total", metrics.live?.promptTokens.map { "\($0) tokens" })
-        measurement("Processing", metrics.live?.processing.map(String.init))
-        measurement("Queued", metrics.live?.deferred.map(String.init))
-        measurement("Decodes", metrics.live?.decodes.map(String.init))
+        return [
+            measurement("Gen", metrics.live?.generationRate.map { String(format: "%.0f tok/s", $0) }, empty: rateStatus),
+            measurement("Prompt", metrics.live?.promptRate.map { String(format: "%.0f tok/s", $0) }, empty: rateStatus),
+            measurement("Generated", metrics.live?.generated.map { "\($0) tokens" }),
+            measurement("Prompt total", metrics.live?.promptTokens.map { "\($0) tokens" }),
+            measurement("Processing", metrics.live?.processing.map(String.init)),
+            measurement("Queued", metrics.live?.deferred.map(String.init)),
+            measurement("Decodes", metrics.live?.decodes.map(String.init)),
+        ]
     }
 
     private func addCopyItem(_ kind: CopyKind, gateway: GatewayAssociation?, to menu: NSMenu) {
@@ -1020,6 +1131,167 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     sa("Timeout", "Server not ready: \(result?.message ?? "unknown").")
                 }
             }
+        }
+    }
+
+    @MainActor private final class SettingsInspection {
+        private static let hostTitle = "Server Host"
+        private static let portTitle = "Server Port"
+        private static let tuningGroups = ["Context Size", "KV Cache", "Batch Size", "Parallel Slots", "Workload Presets"]
+        static let directGroups = [hostTitle, portTitle] + tuningGroups
+        static let moreTitle = "More Settings"
+
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 560, height: 510),
+                            styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        let more = NSPopUpButton(frame: .zero, pullsDown: true)
+        private let host = NSTextField(labelWithString: "")
+        private let port = NSTextField(labelWithString: "")
+        private let revert = NSButton(title: "Revert Model Tuning to Fallback", target: nil, action: nil)
+        private let pickers: [NSSegmentedControl]
+        private let readout = NSTextView.scrollableTextView()
+        private let endpoint = NSButton(title: CopyKind.apiEndpoint.title, target: nil, action: nil)
+        private let model = NSButton(title: CopyKind.modelID.title, target: nil, action: nil)
+        private var advanced: NSMenu?
+        private var endpointItem: NSMenuItem?
+        private var modelItem: NSMenuItem?
+
+        init(target: AppDelegate) {
+            pickers = Self.tuningGroups.map { title in
+                let control = NSSegmentedControl(frame: .zero)
+                control.setAccessibilityLabel(title)
+                control.target = target
+                control.action = #selector(chooseInspectionSetting(_:))
+                return control
+            }
+            panel.title = "Settings & Inspection"
+            panel.isReleasedWhenClosed = false
+            panel.hidesOnDeactivate = false
+            panel.minSize = NSSize(width: 540, height: 465)
+            panel.center()
+
+            func button(_ title: String, _ label: String, _ action: Selector) -> NSButton {
+                let button = NSButton(title: title, target: target, action: action)
+                button.setAccessibilityLabel(label)
+                return button
+            }
+            let editHost = button("Edit…", "Edit Server Host", #selector(editServerHost))
+            let resetHost = button("Reset", "Reset Server Host", #selector(resetServerHost))
+            let editPort = button("Edit…", "Edit Server Port", #selector(editServerPort))
+            let resetPort = button("Reset", "Reset Server Port", #selector(resetServerPort))
+            let binds = NSGridView(views: [[host, editHost, resetHost], [port, editPort, resetPort]])
+            binds.xPlacement = .leading
+            let tuning = NSGridView(views: zip(Self.tuningGroups, pickers).map { title, picker in
+                [NSTextField(labelWithString: title), picker]
+            })
+            tuning.xPlacement = .leading
+            tuning.rowSpacing = 4
+            revert.target = target
+            revert.action = #selector(revertModelTuning)
+            more.setAccessibilityLabel(Self.moreTitle)
+            more.menu?.delegate = target
+            more.menu?.autoenablesItems = false
+            let extras = NSStackView(views: [revert, more])
+            extras.spacing = 8
+            let settings = NSStackView(views: [binds, tuning, extras])
+            settings.orientation = .vertical
+            settings.alignment = .leading
+            settings.spacing = 8
+            for button in [endpoint, model] {
+                button.target = target
+                button.action = #selector(copyFromInspection(_:))
+            }
+            let close = NSButton(title: "Close", target: panel, action: #selector(NSWindow.close))
+            close.keyEquivalent = "\u{1b}"
+            close.keyEquivalentModifierMask = []
+
+            if let text = readout.documentView as? NSTextView {
+                text.isEditable = false
+                text.isSelectable = false
+                text.drawsBackground = false
+                text.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+                text.textContainerInset = NSSize(width: 6, height: 6)
+                text.setAccessibilityLabel("Listener and metrics")
+            }
+            readout.hasVerticalScroller = true
+            readout.borderType = .bezelBorder
+            let buttons = NSStackView(views: [endpoint, model, close])
+            buttons.spacing = 8
+            let content = panel.contentView!
+            for view in [settings, readout, buttons] {
+                view.translatesAutoresizingMaskIntoConstraints = false
+                content.addSubview(view)
+            }
+            NSLayoutConstraint.activate([
+                settings.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
+                settings.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+                settings.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor, constant: -12),
+                readout.topAnchor.constraint(equalTo: settings.bottomAnchor, constant: 10),
+                readout.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+                readout.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
+                readout.bottomAnchor.constraint(equalTo: buttons.topAnchor, constant: -12),
+                buttons.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+                buttons.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12),
+            ])
+            let keyViews: [NSView] = [editHost, resetHost, editPort, resetPort] + pickers + [revert, more, endpoint, model, close]
+            for (view, next) in zip(keyViews, keyViews.dropFirst()) { view.nextKeyView = next }
+            close.nextKeyView = editHost
+            panel.initialFirstResponder = editHost
+        }
+
+        private func group(_ title: String) -> NSMenuItem? {
+            advanced?.items.first { $0.submenu?.title == title }
+        }
+
+        func settingItem(for control: NSSegmentedControl) -> NSMenuItem? {
+            guard control.isEnabled, control.selectedSegment >= 0, let index = pickers.firstIndex(of: control),
+                  let choices = group(Self.tuningGroups[index])?.submenu,
+                  let item = choices.item(at: control.selectedSegment), item.isEnabled else { return nil }
+            return item
+        }
+
+        func update(from snapshot: NSMenu) {
+            advanced = snapshot.item(withTitle: AppDelegate.advancedTitle)?.submenu
+            let hostItem = group(Self.hostTitle), portItem = group(Self.portTitle)
+            if let title = hostItem?.title, host.stringValue != title { host.stringValue = title }
+            if let title = portItem?.title, port.stringValue != title { port.stringValue = title }
+            for (title, picker) in zip(Self.tuningGroups, pickers) {
+                guard let group = group(title), let choices = group.submenu else { continue }
+                let items = choices.items
+                if picker.segmentCount != items.count {
+                    picker.segmentCount = items.count
+                    for (index, item) in items.enumerated() {
+                        let label = item.title.hasSuffix(" ✓") ? String(item.title.dropLast(2)) : item.title
+                        picker.setLabel(label, forSegment: index)
+                    }
+                }
+                let selected = items.firstIndex { $0.title.hasSuffix(" ✓") } ?? -1
+                if picker.selectedSegment != selected { picker.selectedSegment = selected }
+                if picker.isEnabled != group.isEnabled { picker.isEnabled = group.isEnabled }
+            }
+            let canRevert = advanced?.items.first { $0.action == #selector(revertModelTuning) }?.isEnabled == true
+            if revert.isEnabled != canRevert { revert.isEnabled = canRevert }
+
+            if let text = readout.documentView as? NSTextView {
+                var lines = snapshot.items.prefix { !$0.isSeparatorItem }.map(\.title)
+                if let metrics = AppDelegate.ownedMetrics(in: snapshot) { lines += metrics.items.map(\.title) }
+                lines.append("")
+                for item in [hostItem, portItem] {
+                    if let items = item?.submenu?.items { lines += items.filter { $0.action == nil }.map(\.title) }
+                }
+                if let items = advanced?.items {
+                    lines += items.filter { !$0.isSeparatorItem && $0.action == nil && $0.submenu == nil }.map(\.title)
+                }
+                let value = lines.joined(separator: "\n")
+                if text.string != value { text.string = value }
+            }
+            endpointItem = snapshot.item(withTitle: CopyKind.apiEndpoint.title)
+            modelItem = snapshot.item(withTitle: CopyKind.modelID.title)
+            endpoint.isEnabled = endpointItem?.isEnabled == true
+            model.isEnabled = modelItem?.isEnabled == true
+        }
+
+        func copyItem(for sender: NSButton) -> NSMenuItem? {
+            sender === endpoint ? endpointItem : modelItem
         }
     }
 

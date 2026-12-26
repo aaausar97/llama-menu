@@ -11,7 +11,9 @@ if CommandLine.arguments.dropFirst().first == "-m" {
     address.sin_addr.s_addr = inet_addr("127.0.0.1")
     if env["MENU_FIXTURE"] != nil {
         let arguments = CommandLine.arguments
-        precondition(arguments[arguments.firstIndex(of: "--host")! + 1] == "127.0.0.1")
+        let host = arguments[arguments.firstIndex(of: "--host")! + 1]
+        precondition(host == env["LLAMA_SERVER_HOST"])
+        precondition(inet_pton(AF_INET, host, &address.sin_addr) == 1)
         address.sin_port = UInt16(arguments[arguments.firstIndex(of: "--port")! + 1])!.bigEndian
     }
     let size = socklen_t(address.sin_len)
@@ -29,9 +31,14 @@ for fd in descriptors {
     let duplicate = dup(fd) // A duplicate descriptor is not another endpoint.
     DispatchQueue.global().async {
         while true {
-            let client = accept(fd, nil, nil)
+            var peer = sockaddr_in()
+            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let client = withUnsafeMutablePointer(to: &peer) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(fd, $0, &length) }
+            }
             guard client >= 0 else { return }
             defer { close(client) }
+            if let host = env["MENU_DIRECT_HOST"], peer.sin_addr.s_addr != inet_addr(host) { continue }
             var buffer = [UInt8](repeating: 0, count: 4096)
             let n = read(client, &buffer, buffer.count)
             guard n > 0 else { continue }
@@ -73,10 +80,22 @@ for fd in descriptors {
             case "/health":
                 reply = ready ? "200 OK\r\n\r\n{\"status\":\"ok\"}" : "503 Service Unavailable\r\n\r\n"
             case "/metrics" where env["MENU_FIXTURE"] != nil:
-                reply = fixtureReply("METRICS_FILE")
+                if let override = env["MENU_METRICS_STATUS"],
+                   let status = try? String(contentsOfFile: override, encoding: .utf8) {
+                    reply = status == "503" ? "503 Service Unavailable\r\n\r\n" : "404 Not Found\r\n\r\n"
+                } else {
+                    reply = fixtureReply("METRICS_FILE")
+                }
             case "/v1/models" where env["MENU_FIXTURE"] != nil:
                 reply = fixtureReply("MODELS_FILE")
             default: reply = "404 Not Found\r\n\r\n"
+            }
+            if let log = env["MENU_DIRECT_LOG"], let route {
+                let fd = open(log, O_CREAT | O_APPEND | O_WRONLY, 0o600)
+                precondition(fd >= 0)
+                let record = "\(route) \(reply.prefix(3))\n"
+                record.utf8CString.withUnsafeBufferPointer { _ = write(fd, $0.baseAddress, $0.count - 1) }
+                close(fd)
             }
             let response = env["RAW"] != nil ? "not HTTP" : reply
             let data = Data("HTTP/1.0 \(response)".utf8)

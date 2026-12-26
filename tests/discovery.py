@@ -7,6 +7,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import unittest
 
 root = Path(sys.argv[1]).resolve()
@@ -85,6 +86,54 @@ def menu_observability():
             if kind == 'cli':
                 subprocess.run([helper, 'stop'], env=fixture, check=True, timeout=6)
     return not any(results)
+
+
+def owned_direct(hosts, port):
+    results = []
+    (root / 'fixture.gguf').touch()
+    for host in hosts:
+        with bound(port, host):
+            pass
+        home = root / host
+        home.mkdir(mode=0o700)
+        metrics, models, requests = home / 'metrics', home / 'models.json', home / 'requests'
+        models.write_text('{"data":[{"id":"direct-fixture"}]}')
+        fixture = dict(os.environ, HOME=str(home), CFFIXED_USER_HOME=str(home),
+                       LLAMA_MODELS_DIR=str(root), LLAMA_SERVER_BIN=str(root / 'llama-server'),
+                       LLAMA_SERVER_HOST=host, LLAMA_SERVER_PORT=str(port), FIXTURE_PIDS='',
+                       MENU_FIXTURE='1', MENU_DIRECT_HOST=host, MENU_DIRECT_LOG=str(requests),
+                       METRICS_FILE=str(metrics), MODELS_FILE=str(models),
+                       MENU_METRICS_STATUS=str(home / 'metrics-status'), PATH='/usr/bin:/bin')
+        for name in ('READY_GATE', 'BLOCK_PROOF', 'AUTH_VIOLATION', 'CLOSE_AFTER'):
+            fixture.pop(name, None)
+        stop = threading.Event()
+
+        def advance():
+            sample = 0
+            while not stop.is_set():
+                sample += 1
+                staged = metrics.with_suffix('.next')
+                staged.write_text(f'llamacpp:predicted_tokens_seconds {sample}\n'
+                                  f'llamacpp:tokens_predicted_total {100 * sample}\n')
+                staged.replace(metrics)
+                if stop.wait(0.5):
+                    return
+
+        producer = threading.Thread(target=advance)
+        producer.start()
+        try:
+            results.append(subprocess.run([root / 'menu-observability', 'direct'],
+                                          env=fixture, timeout=35).returncode)
+        finally:
+            stop.set()
+            producer.join()
+        routes = requests.read_text().splitlines() if requests.exists() else []
+        print(f'{host}:{port} owned fixture HTTP: {routes}', flush=True)
+    return not any(results)
+
+
+if len(sys.argv) == 5 and sys.argv[2] == '--owned-direct':
+    sys.exit(not owned_direct(('127.0.0.1', sys.argv[3]), int(sys.argv[4])))
 
 
 if sys.argv[2:] == ['--menu-only']:

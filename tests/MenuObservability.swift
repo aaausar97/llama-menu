@@ -2,7 +2,8 @@ import Cocoa
 
 @MainActor
 private final class FixtureMenu: AppDelegate {
-    var rendered: NSMenu?
+    private var headlessMenu: NSMenu?
+    var rendered: NSMenu? { statusItem?.menu ?? headlessMenu }
     var failure: String?
     var ownedListener: Observation?
     override func inventory(childPID: pid_t?, target: Bind?) async -> (RuntimeID?, Inventory) {
@@ -10,7 +11,10 @@ private final class FixtureMenu: AppDelegate {
         ownedListener = report.preferred(owner)?.observation
         return (owner, report)
     }
-    override func updateMenu() { rendered = makeMenu() }
+    override func updateMenu() {
+        if statusItem == nil { headlessMenu = makeMenu() }
+        else { super.updateMenu() }
+    }
     override func sa(_ title: String, _ message: String) { failure = "\(title): \(message)" }
 
     var titles: [String] { rendered?.items.map(\.title) ?? [] }
@@ -32,6 +36,7 @@ struct MenuObservability {
 
     @MainActor static func run() throws {
         let env = ProcessInfo.processInfo.environment
+        if CommandLine.arguments[1] == "direct" { try runDirect(env); return }
         let gui = CommandLine.arguments[1] == "gui"
         let kind = gui ? "GUI-owned" : "CLI read-only"
         let suite = "llama-menu-observability.\(UUID())"
@@ -196,5 +201,171 @@ struct MenuObservability {
         try wait("disabled copy actions after listener disappeared") { !item(api).isEnabled && !item(model).isEnabled }
         if gui { try assertNoAuthViolation() }
         print("PASS: \(kind) retained copy items cannot write after the listener disappears")
+    }
+
+    @MainActor private static func runDirect(_ env: [String: String]) throws {
+        let app = NSApplication.shared
+        let host = env["LLAMA_SERVER_HOST"]!
+        let target = Bind(host: host, port: UInt16(env["LLAMA_SERVER_PORT"]!)!)
+        let suite = "llama-menu-direct.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var copied: [String] = []
+        let menu = FixtureMenu(preferences: defaults, clipboard: { copied.append($0) })
+        let savedPort = target.port == 23000 ? "23001" : "23000"
+        try menu.settings.selectServerPort(savedPort, defaults: defaults)
+        let tracking = RunLoop.Mode.eventTracking
+        let trackingMode = CFRunLoopMode(tracking.rawValue as CFString)
+        let loop = CFRunLoopGetMain()
+        // Model a native AppKit tracking mode, not a click in a logged-in status menu.
+        CFRunLoopAddCommonMode(loop, trackingMode)
+        let keepAlive = Timer(timeInterval: 60, repeats: true) { _ in }
+        RunLoop.main.add(keepAlive, forMode: tracking)
+        defer { keepAlive.invalidate() }
+        func wait(_ mode: RunLoop.Mode = .default, _ seconds: Int = 7, _ condition: () -> Bool) -> Bool {
+            let deadline = ContinuousClock.now + .seconds(seconds)
+            while !condition(), menu.failure == nil, ContinuousClock.now < deadline {
+                RunLoop.main.run(mode: mode, before: Date().addingTimeInterval(0.025))
+            }
+            return condition()
+        }
+        func require(_ condition: Bool, _ reason: String) throws {
+            if !condition {
+                throw Failure(message: "\(target) \(reason); \(menu.failure ?? ""); \(menu.titles); \(menu.measurements)")
+            }
+        }
+        func rate() -> Int {
+            guard let title = menu.measurements.first(where: { $0.hasPrefix("Gen: ") }),
+                  title.hasSuffix(" tok/s") else { return 0 }
+            return Int(title.split(separator: " ")[1]) ?? 0
+        }
+        func assertSample(after previous: Int) -> Bool {
+            let value = rate()
+            return value > previous &&
+                menu.measurements.contains("Generated: \(100 * value) tokens") &&
+                menu.titles[0].hasSuffix("~\(value) tok/s")
+        }
+        menu.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        defer {
+            menu.stopServer()
+            _ = wait { !menu.isRunning }
+            if let item = menu.statusItem { NSStatusBar.system.removeStatusItem(item) }
+        }
+        let launch = menu.rendered!.items.first { $0.title.hasPrefix("fixture.gguf (") }!
+        app.sendAction(launch.action!, to: launch.target, from: launch)
+        try require(wait { menu.modelLoaded && assertSample(after: 0) }, "initial owned direct sample never published")
+        try require(menu.ownedListener?.isBound(to: target) == true, "missing exact owned listener")
+        let initial = rate()
+        try require(wait { assertSample(after: initial) }, "closed menu did not advance without manual refresh")
+        let closed = rate()
+        print("PASS: \(target) exact owned socket and closed-menu periodic live samples \(initial) → \(closed)")
+        var failures: [String] = []
+        let tracked = menu.rendered!
+        tracked.delegate?.menuWillOpen?(tracked)
+        let advancedInTracking = wait(tracking) { assertSample(after: closed) }
+        tracked.delegate?.menuDidClose?(tracked)
+        if advancedInTracking && menu.rendered === tracked {
+            print("PASS: \(target) samples advanced on the same menu tree in AppKit event-tracking mode \(closed) → \(rate())")
+        } else {
+            failures.append("event tracking did not advance on the same menu tree (last value \(rate()) tok/s)")
+            let beforeResume = rate()
+            if wait(.default, 7, { assertSample(after: beforeResume) }) {
+                print("PASS: \(target) default run-loop mode resumed at \(rate()) tok/s")
+            }
+        }
+
+        let entry = menu.rendered!.item(withTitle: "Settings & Inspection…")
+        if let entry {
+            app.sendAction(entry.action!, to: entry.target, from: entry)
+            try verifyPanel(app, target: target, defaults: defaults, env: env, wait: { wait($0, $1, $2) },
+                            copied: { copied })
+        } else {
+            failures.append("no persistent settings and inspection surface")
+        }
+        try require(failures.isEmpty, failures.joined(separator: "; "))
+    }
+
+    @MainActor private static func verifyPanel(
+        _ app: NSApplication, target: Bind, defaults: UserDefaults, env: [String: String],
+        wait: (RunLoop.Mode, Int, () -> Bool) -> Bool, copied: @escaping () -> [String]
+    ) throws {
+        guard let panel = app.windows.first(where: { $0.title == "Settings & Inspection" }) as? NSPanel,
+              panel.isVisible, let content = panel.contentView else {
+            throw Failure(message: "settings action did not present a native panel")
+        }
+        func controls<T: NSView>(_ view: NSView, _: T.Type) -> [T] {
+            (view as? T).map { [$0] } ?? view.subviews.flatMap { controls($0, T.self) }
+        }
+        let buttons = controls(content, NSButton.self)
+        guard let context = controls(content, NSSegmentedControl.self).first(where: { $0.accessibilityLabel() == "Context Size" }),
+              let size = (0..<context.segmentCount).first(where: { context.label(forSegment: $0) == "8K" }),
+              let resetPort = buttons.first(where: { $0.accessibilityLabel() == "Reset Server Port" }) else {
+            throw Failure(message: "no directly reachable Context Size and Reset Server Port controls on the panel")
+        }
+        guard let readout = controls(content, NSTextView.self).first,
+              let endpoint = buttons.first(where: { $0.title == "Copy API Endpoint (/v1)" }),
+              let model = buttons.first(where: { $0.title == "Copy Advertised Model ID" }),
+              let close = buttons.first(where: { $0.title == "Close" }) else {
+            throw Failure(message: "native inspection controls missing")
+        }
+        func visible(_ control: NSControl) -> Bool {
+            panel.isVisible && control.window === panel && !control.isHiddenOrHasHiddenAncestor &&
+                !control.visibleRect.isEmpty
+        }
+        let path = env["LLAMA_MODELS_DIR"]! + "/fixture.gguf"
+        guard visible(context), visible(resetPort), context.isEnabled, resetPort.isEnabled,
+              GUISettings.load(for: path, defaults: defaults).modelTuning().contextSize != 8192,
+              GUISettings.load(from: defaults).serverPort != Bind.standard.port,
+              panel.makeFirstResponder(context), panel.firstResponder === context,
+              let action = context.action else {
+            throw Failure(message: "initial directly reachable settings or keyboard focus missing")
+        }
+
+        // Dispatch the native controls themselves, not any NSMenu actions.
+        context.selectedSegment = size
+        app.sendAction(action, to: context.target, from: context)
+        guard visible(context), panel.firstResponder === context, context.selectedSegment == size,
+              GUISettings.load(for: path, defaults: defaults).modelTuning().contextSize == 8192 else {
+            throw Failure(message: "direct context action did not save and retain focus")
+        }
+        guard visible(resetPort), panel.makeFirstResponder(resetPort), panel.firstResponder === resetPort else {
+            throw Failure(message: "port reset not reachable after context edit")
+        }
+        resetPort.performClick(nil)
+        guard visible(resetPort), panel.firstResponder === resetPort, context.selectedSegment == size,
+              controls(content, NSTextField.self).contains(where: { $0.stringValue == "Server Port: 11434" }),
+              GUISettings.load(from: defaults).serverPort == Bind.standard.port,
+              GUISettings.load(for: path, defaults: defaults).modelTuning().contextSize == 8192 else {
+            throw Failure(message: "direct port reset did not save and retain the panel context")
+        }
+        endpoint.performClick(nil)
+        guard wait(.default, 4, { copied() == ["http://\(target)/v1"] }), panel.isVisible else {
+            throw Failure(message: "endpoint copy did not stay on the panel")
+        }
+        model.performClick(nil)
+        guard wait(.default, 4, { copied() == ["http://\(target)/v1", "direct-fixture"] }),
+              panel.isVisible, close.keyEquivalent == "\u{1b}", panel.makeFirstResponder(context) else {
+            throw Failure(message: "second copy or keyboard access failed on the same panel")
+        }
+        let initial = readout.string
+        guard wait(.default, 7, { readout.string != initial && readout.string.contains("tok/s") }),
+              visible(context), visible(resetPort), panel.firstResponder === context, context.selectedSegment == size else {
+            throw Failure(message: "visible panel metrics did not advance while retaining the focused setting")
+        }
+        let status = URL(fileURLWithPath: env["MENU_METRICS_STATUS"]!)
+        try Data("503".utf8).write(to: status, options: .atomic)
+        guard wait(.default, 7, { readout.string.contains("Gen: stale") && !readout.string.contains("tok/s") }) else {
+            throw Failure(message: "panel kept the previous live rate after HTTP 503: \(readout.string)")
+        }
+        try Data("404".utf8).write(to: status, options: .atomic)
+        guard wait(.default, 7, { readout.string.contains("Gen: not supported") }) else {
+            throw Failure(message: "panel did not show disabled metrics after HTTP 404: \(readout.string)")
+        }
+        let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                      windowNumber: panel.windowNumber, context: nil, characters: "\u{1b}",
+                                      charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)!
+        panel.sendEvent(escape)
+        guard !panel.isVisible else { throw Failure(message: "Escape did not dismiss the panel") }
+        print("PASS: \(target) direct Context Size and Reset Server Port saved on one panel without opening a settings menu; focus survived telemetry, both copies worked, metrics showed live/stale/disabled, and Escape closed")
     }
 }

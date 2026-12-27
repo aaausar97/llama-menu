@@ -5,6 +5,12 @@ let env = ProcessInfo.processInfo.environment
 var descriptors: [Int32] = []
 if CommandLine.arguments.dropFirst().first == "-m" {
     let fd = socket(AF_INET, SOCK_STREAM, 0)
+    if env["MENU_DIRECT_HOST"] != nil {
+        // A replacement binds the same exact address after the old child exits,
+        // even when its completed HTTP requests have left TIME_WAIT sockets.
+        var reuse: Int32 = 1
+        precondition(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout.size(ofValue: reuse))) == 0)
+    }
     var address = sockaddr_in()
     address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
     address.sin_family = sa_family_t(AF_INET)

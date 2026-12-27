@@ -2,20 +2,34 @@ import Cocoa
 
 @MainActor
 private final class FixtureMenu: AppDelegate {
-    private var headlessMenu: NSMenu?
-    var rendered: NSMenu? { statusItem?.menu ?? headlessMenu }
+    var rendered: NSMenu?
     var failure: String?
     var ownedListener: Observation?
+    var inventoryCalls = 0
+    var modelLaunches = 0
+    var completedDetails = 0
+    var holdDetails = false
+    var heldDetails: CheckedContinuation<Void, Never>?
     override func inventory(childPID: pid_t?, target: Bind?) async -> (RuntimeID?, Inventory) {
+        inventoryCalls += 1
         let (owner, report) = await super.inventory(childPID: childPID, target: target)
         ownedListener = report.preferred(owner)?.observation
         return (owner, report)
     }
+    override func fetchDetails(for selection: ObservationSelection, key: BackendKey?) async -> ObservationSelection.Details? {
+        if holdDetails { await withCheckedContinuation { heldDetails = $0 } }
+        defer { completedDetails += 1 }
+        return await super.fetchDetails(for: selection, key: key)
+    }
     override func updateMenu() {
-        if statusItem == nil { headlessMenu = makeMenu() }
+        if statusItem == nil { rendered = makeMenu() }
         else { super.updateMenu() }
     }
     override func sa(_ title: String, _ message: String) { failure = "\(title): \(message)" }
+    override func switchModel(_ item: NSMenuItem) {
+        modelLaunches += 1
+        super.switchModel(item)
+    }
 
     var titles: [String] { rendered?.items.map(\.title) ?? [] }
     var measurements: [String] {
@@ -95,11 +109,12 @@ struct MenuObservability {
             menu.launchEnvironment.readBackendKey = { Data("fixture_only_Llama_Backend_0123456789".utf8) }
             let choice = menu.rendered!.items.first { $0.title.hasPrefix("fixture.gguf (") }!
             NSApplication.shared.sendAction(choice.action!, to: choice.target, from: choice)
-            try wait("checking authenticated ownership") {
-                menu.ownedListener != nil && menu.titles.contains { $0.hasPrefix("This app  ") && $0.hasSuffix("backend authentication not verified") }
+            try wait("authenticated owned listener reporting loading") {
+                menu.ownedListener != nil && menu.measurements.contains("Gen: checking") &&
+                    menu.titles.contains { $0.hasPrefix("This app  ") && $0.hasSuffix("backend authentication not verified") }
             }
-            guard !item(api).isEnabled, !item(model).isEnabled, menu.measurements.contains("Gen: checking") else {
-                throw Failure(message: "loading server had copy values or no checking state")
+            guard !item(api).isEnabled, !item(model).isEnabled else {
+                throw Failure(message: "loading server had copy values")
             }
             try verifyNoCopy(item(api), item(model))
             try assertNoAuthViolation()
@@ -229,72 +244,33 @@ struct MenuObservability {
             }
             return condition()
         }
-        func require(_ condition: Bool, _ reason: String) throws {
-            if !condition {
-                throw Failure(message: "\(target) \(reason); \(menu.failure ?? ""); \(menu.titles); \(menu.measurements)")
-            }
-        }
-        func rate() -> Int {
-            guard let title = menu.measurements.first(where: { $0.hasPrefix("Gen: ") }),
-                  title.hasSuffix(" tok/s") else { return 0 }
-            return Int(title.split(separator: " ")[1]) ?? 0
-        }
-        func assertSample(after previous: Int) -> Bool {
-            let value = rate()
-            return value > previous &&
-                menu.measurements.contains("Generated: \(100 * value) tokens") &&
-                menu.titles[0].hasSuffix("~\(value) tok/s")
-        }
         menu.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
         defer {
+            menu.holdDetails = false
+            menu.heldDetails?.resume()
             menu.stopServer()
             _ = wait { !menu.isRunning }
             if let item = menu.statusItem { NSStatusBar.system.removeStatusItem(item) }
         }
-        let launch = menu.rendered!.items.first { $0.title.hasPrefix("fixture.gguf (") }!
-        app.sendAction(launch.action!, to: launch.target, from: launch)
-        try require(wait { menu.modelLoaded && assertSample(after: 0) }, "initial owned direct sample never published")
-        try require(menu.ownedListener?.isBound(to: target) == true, "missing exact owned listener")
-        let initial = rate()
-        try require(wait { assertSample(after: initial) }, "closed menu did not advance without manual refresh")
-        let closed = rate()
-        print("PASS: \(target) exact owned socket and closed-menu periodic live samples \(initial) → \(closed)")
-        var failures: [String] = []
-        let tracked = menu.rendered!
-        tracked.delegate?.menuWillOpen?(tracked)
-        let advancedInTracking = wait(tracking) { assertSample(after: closed) }
-        tracked.delegate?.menuDidClose?(tracked)
-        if advancedInTracking && menu.rendered === tracked {
-            print("PASS: \(target) samples advanced on the same menu tree in AppKit event-tracking mode \(closed) → \(rate())")
-        } else {
-            failures.append("event tracking did not advance on the same menu tree (last value \(rate()) tok/s)")
-            let beforeResume = rate()
-            if wait(.default, 7, { assertSample(after: beforeResume) }) {
-                print("PASS: \(target) default run-loop mode resumed at \(rate()) tok/s")
-            }
+        guard let primary = menu.statusItem.button, let action = primary.action,
+              app.sendAction(action, to: primary.target, from: primary),
+              let panel = app.windows.first(where: { $0 is NSPanel && $0.isVisible && $0.title == "Settings & Inspection" }) as? NSPanel,
+              let content = panel.contentView, menu.statusItem.menu == nil else {
+            throw Failure(message: "\(target.host): primary status button did not open a persistent panel (tracking NSMenu attached: \(menu.statusItem.menu != nil))")
         }
 
-        let entry = menu.rendered!.item(withTitle: "Settings & Inspection…")
-        if let entry {
-            app.sendAction(entry.action!, to: entry.target, from: entry)
-            try verifyPanel(app, target: target, defaults: defaults, env: env, wait: { wait($0, $1, $2) },
-                            copied: { copied })
-        } else {
-            failures.append("no persistent settings and inspection surface")
-        }
-        try require(failures.isEmpty, failures.joined(separator: "; "))
-    }
-
-    @MainActor private static func verifyPanel(
-        _ app: NSApplication, target: Bind, defaults: UserDefaults, env: [String: String],
-        wait: (RunLoop.Mode, Int, () -> Bool) -> Bool, copied: @escaping () -> [String]
-    ) throws {
-        guard let panel = app.windows.first(where: { $0.title == "Settings & Inspection" }) as? NSPanel,
-              panel.isVisible, let content = panel.contentView else {
-            throw Failure(message: "settings action did not present a native panel")
-        }
         func controls<T: NSView>(_ view: NSView, _: T.Type) -> [T] {
             (view as? T).map { [$0] } ?? view.subviews.flatMap { controls($0, T.self) }
+        }
+        func invoke(_ control: NSControl) -> Bool {
+            guard let action = control.action else { return false }
+            return app.sendAction(action, to: control.target, from: control)
+        }
+        func sendKey(_ character: String, code: UInt16, repeatKey: Bool = false) {
+            let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                         windowNumber: panel.windowNumber, context: nil, characters: character,
+                                         charactersIgnoringModifiers: character, isARepeat: repeatKey, keyCode: code)!
+            panel.sendEvent(event)
         }
         let buttons = controls(content, NSButton.self)
         guard let context = controls(content, NSSegmentedControl.self).first(where: { $0.accessibilityLabel() == "Context Size" }),
@@ -303,18 +279,190 @@ struct MenuObservability {
             throw Failure(message: "no directly reachable Context Size and Reset Server Port controls on the panel")
         }
         guard let readout = controls(content, NSTextView.self).first,
+              let chat = controls(content, NSTextField.self).first(where: { $0.stringValue.hasPrefix("Web chat: ") }),
+              let table = controls(content, NSTableView.self).first,
+              let refreshServer = buttons.first(where: { $0.title == "Refresh Server" }),
+              let refreshChat = buttons.first(where: { $0.title == "Refresh Chat" }),
+              let browser = buttons.first(where: { $0.title == "Open Web Chat" }),
               let endpoint = buttons.first(where: { $0.title == "Copy API Endpoint (/v1)" }),
               let model = buttons.first(where: { $0.title == "Copy Advertised Model ID" }),
-              let close = buttons.first(where: { $0.title == "Close" }) else {
-            throw Failure(message: "native inspection controls missing")
+              let editPort = buttons.first(where: { $0.accessibilityLabel() == "Edit Server Port" }),
+              let close = buttons.first(where: { $0.title == "Close" }),
+              let more = controls(content, NSPopUpButton.self).first(where: { $0.accessibilityLabel() == "More Settings" }),
+              let moreMenu = more.menu else {
+            throw Failure(message: "native primary controls missing")
         }
-        func visible(_ control: NSControl) -> Bool {
-            panel.isVisible && control.window === panel && !control.isHiddenOrHasHiddenAncestor &&
-                !control.visibleRect.isEmpty
+        func visible(_ view: NSView) -> Bool {
+            panel.isVisible && view.window === panel && !view.isHiddenOrHasHiddenAncestor && !view.visibleRect.isEmpty
         }
+        func sameSurface() -> Bool {
+            panel.contentView === content && [readout, chat, table, refreshServer, refreshChat, browser].allSatisfy(visible) &&
+                app.windows.filter { $0.isVisible && $0.title == "Settings & Inspection" } == [panel]
+        }
+        func require(_ condition: Bool, _ reason: String) throws {
+            if !condition {
+                throw Failure(message: "\(target) \(reason); \(menu.failure ?? ""); \(chat.stringValue)\n\(readout.string)")
+            }
+        }
+        func cell(_ row: Int) -> NSTextField? {
+            table.view(atColumn: 0, row: row, makeIfNecessary: false) as? NSTextField
+        }
+        func requireCoreMetricsVisible() throws {
+            guard let layout = readout.layoutManager, let container = readout.textContainer else {
+                throw Failure(message: "\(target) readout has no text layout")
+            }
+            layout.ensureLayout(for: container)
+            let viewport = readout.visibleRect
+            let origin = readout.textContainerOrigin
+            let string = readout.string as NSString
+            for prefix in ["Gen: ", "Generated: "] {
+                let start = string.range(of: "\n" + prefix)
+                try require(start.location != NSNotFound, "\(prefix)missing from readout")
+                let line = string.lineRange(for: NSRange(location: start.location + 1, length: 0))
+                let glyphs = layout.glyphRange(forCharacterRange: line, actualCharacterRange: nil)
+                let rect = layout.boundingRect(forGlyphRange: glyphs, in: container).offsetBy(dx: origin.x, dy: origin.y)
+                try require(!rect.isEmpty && viewport.contains(rect),
+                            "\(prefix)clipped at initial layout (line \(rect), viewport \(viewport))")
+            }
+        }
+        func rate() -> Int {
+            let lines = readout.string.split(separator: "\n")
+            guard let gen = lines.first(where: { $0.hasPrefix("Gen: ") }), gen.hasSuffix(" tok/s"),
+                  let value = Int(gen.dropFirst(5).dropLast(6)),
+                  lines.contains("Generated: \(100 * value) tokens"),
+                  lines.contains(where: { $0.hasPrefix("This app  ") && $0.contains("\(target) — ready") }),
+                  menu.ownedListener?.isBound(to: target) == true else { return 0 }
+            return value
+        }
+
         let path = env["LLAMA_MODELS_DIR"]! + "/fixture.gguf"
+        try require(sameSurface() && table.numberOfRows == 1 && panel.makeFirstResponder(table),
+                    "primary panel, model table or focus missing")
+        guard let originalCell = cell(0) else { throw Failure(message: "initial model row missing") }
+        try requireCoreMetricsVisible()
+        sendKey("\r", code: 36)
+        try require(table.selectedRow == -1 && menu.modelLaunches == 0, "Return launched with no selected model")
+        table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        sendKey("\r", code: 36)
+        try require(menu.modelLaunches == 1, "Return did not dispatch exactly one model launch")
+        try require(wait { rate() > 0 } && sameSurface() && cell(0) === originalCell &&
+                    originalCell.stringValue.hasSuffix(" ✓") && table.selectedRow == 0 && panel.firstResponder === table,
+                    "owned model launch did not publish to the same focused table and readout")
+        try requireCoreMetricsVisible()
+        let initial = rate()
+        try require(wait { rate() > initial } && sameSurface() && panel.firstResponder === table && table.selectedRow == 0,
+                    "first periodic sample failed to render in the original open readout")
+        try requireCoreMetricsVisible()
+        let next = rate()
+        try require(wait(tracking) { rate() > next } && sameSurface() && cell(0) === originalCell &&
+                    panel.firstResponder === table && table.selectedRow == 0,
+                    "second periodic sample failed to render in event-tracking mode without changing model focus")
+        try requireCoreMetricsVisible()
+        print("PASS: \(target) Gen/Generated fit the initial panel viewport \(readout.visibleRect) without user scrolling; exact-bound samples \(initial) → \(next) → \(rate()) (last in event-tracking mode)")
+
+        let alternate = URL(fileURLWithPath: env["LLAMA_MODELS_DIR"]! + "/alternate.gguf")
+        try Data().write(to: alternate)
+        let beforeRescan = menu.completedDetails
+        try require(panel.makeFirstResponder(refreshServer) && invoke(refreshServer) && sameSurface() &&
+                    table.numberOfRows == 2 && table.selectedRow == 1 && panel.firstResponder === refreshServer &&
+                    wait(.default, 2) { menu.completedDetails > beforeRescan },
+                    "Refresh Server did not recheck and discover the added model without losing selection")
+        guard let refreshedCell = cell(1) else { throw Failure(message: "model row missing after rescan") }
+        let file = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
+        try file.truncate(atOffset: 2_000_000)
+        try file.close()
+        try require(panel.makeFirstResponder(table) && invoke(refreshServer) && sameSurface() &&
+                    cell(1) === refreshedCell && refreshedCell.stringValue.contains("(2 MB) ✓") &&
+                    panel.firstResponder === table && table.selectedRow == 1,
+                    "a model label change replaced its cell or lost focus")
+
+        // Let the second server refresh finish, then leave the chat refresh in flight while clicking both controls again.
+        try require(wait(.default, 2) { menu.completedDetails > beforeRescan + 1 }, "second Refresh Server did not check")
+        let inventoryCount = menu.inventoryCalls
+        menu.holdDetails = true
+        try require(panel.makeFirstResponder(refreshChat) && invoke(refreshChat) &&
+                    wait(.default, 2) { menu.heldDetails != nil } &&
+                    sameSurface() && menu.inventoryCalls == inventoryCount + 1 &&
+                    panel.firstResponder === refreshChat && table.selectedRow == 1 &&
+                    chat.stringValue == "Web chat: \(target.directURL!.absoluteString) — server ready",
+                    "Refresh Chat did not recheck the current address in place")
+        try require(invoke(refreshChat) && invoke(refreshServer) &&
+                    !wait(.default, 1) { menu.inventoryCalls != inventoryCount + 1 } &&
+                    sameSurface() && panel.firstResponder === refreshChat && table.selectedRow == 1,
+                    "overlapping refreshes started a second poll or reset focus")
+        let beforeRelease = menu.completedDetails
+        menu.holdDetails = false
+        menu.heldDetails?.resume()
+        menu.heldDetails = nil
+        try require(wait(.default, 2) { menu.completedDetails > beforeRelease }, "chat refresh did not complete")
+
+        let readyGate = URL(fileURLWithPath: env["READY_GATE"]!)
+        try FileManager.default.removeItem(at: readyGate)
+        try require(invoke(refreshChat) && wait(.default, 2) { chat.stringValue.hasSuffix(" — loading") } &&
+                    sameSurface() && panel.firstResponder === refreshChat && table.selectedRow == 1 &&
+                    !endpoint.isEnabled && !model.isEnabled,
+                    "Refresh Chat did not render loading or withhold copies at the same address")
+        let launches = menu.modelLaunches
+        try require(panel.makeFirstResponder(table), "could not focus the disabled model row")
+        sendKey("\r", code: 36)
+        try require(menu.modelLaunches == launches, "Return dispatched a disabled model launch")
+        try Data().write(to: readyGate)
+        try require(panel.makeFirstResponder(refreshChat) && invoke(refreshChat) &&
+                    wait(.default, 2) { rate() > 0 && endpoint.isEnabled && model.isEnabled } &&
+                    sameSurface() && panel.firstResponder === refreshChat && table.selectedRow == 1,
+                    "Refresh Chat did not render recovered readiness without losing focus")
+
+        try require(panel.makeFirstResponder(table), "model list lost keyboard access")
+        table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        guard let alternateCell = cell(0) else { throw Failure(message: "alternate model cell missing") }
+        sendKey("\r", code: 36, repeatKey: true)
+        try require(menu.modelLaunches == launches, "autorepeated Return dispatched a model launch")
+        for (index, key) in [("\r", UInt16(36)), ("\u{3}", UInt16(76))].enumerated() {
+            let owner = menu.ownedListener?.runtime
+            sendKey(key.0, code: key.1)
+            try require(menu.modelLaunches == launches + index + 1 &&
+                        wait { rate() > 0 && menu.currentModel == "alternate.gguf" && menu.ownedListener?.runtime != owner } &&
+                        sameSurface() && panel.firstResponder === table && table.selectedRow == 0 &&
+                        cell(0) === alternateCell && alternateCell.stringValue.hasSuffix(" ✓") &&
+                        cell(1) === refreshedCell && !refreshedCell.stringValue.hasSuffix(" ✓"),
+                        "switch or same-model launch did not retain the original surface, cells and selection")
+        }
+        print("PASS: \(target) Refresh Server rescanned; Refresh Chat rechecked without overlap; Return switched and keypad Enter relaunched; no selection, disabled launch and autorepeat ignored")
+
+        try require(visible(more) && panel.makeFirstResponder(more), "More Settings lost keyboard access")
+        moreMenu.delegate?.menuNeedsUpdate?(moreMenu)
+        try require(sameSurface() && panel.firstResponder === more && moreMenu.item(withTitle: "Custom Flags...")?.isEnabled == true &&
+                    moreMenu.item(withTitle: "Reset to Defaults")?.isEnabled == true,
+                    "More Settings could not prepare its actions on the same focused panel")
+
+        // A modal editor uses real AppKit dispatch; no physical events or real preferences.
+        let editedPort = target.port == 24000 ? "24001" : "24000"
+        var modalSaved = false
+        let modalDeadline = ContinuousClock.now + .seconds(2)
+        let saveTimer = Timer(timeInterval: 0.05, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                if ContinuousClock.now >= modalDeadline { app.abortModal(); return }
+                guard let modal = app.modalWindow, let view = modal.contentView,
+                      let field = controls(view, NSTextField.self).first(where: { $0.isEditable }),
+                      let save = controls(view, NSButton.self).first(where: { $0.title == "Save" }) else { return }
+                menu.applicationDidResignActive(Notification(name: NSApplication.didResignActiveNotification))
+                field.stringValue = editedPort
+                modalSaved = sameSurface()
+                save.performClick(nil)
+            }
+        }
+        RunLoop.main.add(saveTimer, forMode: .modalPanel)
+        let editDispatched = invoke(editPort)
+        saveTimer.invalidate()
+        try require(editDispatched && modalSaved && sameSurface() &&
+                    GUISettings.load(from: defaults).serverPort == UInt16(editedPort) &&
+                    controls(content, NSTextField.self).contains(where: { $0.stringValue == "Server Port: \(editedPort)" }) &&
+                    readout.string.contains("Next launch port: \(target.port) (LLAMA_SERVER_PORT)") && rate() > 0,
+                    "modal port editor did not save on the same panel or changed the active endpoint")
+
+        let tuningPath = alternate.path
         guard visible(context), visible(resetPort), context.isEnabled, resetPort.isEnabled,
-              GUISettings.load(for: path, defaults: defaults).modelTuning().contextSize != 8192,
+              GUISettings.load(for: tuningPath, defaults: defaults).modelTuning().contextSize != 8192,
               GUISettings.load(from: defaults).serverPort != Bind.standard.port,
               panel.makeFirstResponder(context), panel.firstResponder === context,
               let action = context.action else {
@@ -325,7 +473,7 @@ struct MenuObservability {
         context.selectedSegment = size
         app.sendAction(action, to: context.target, from: context)
         guard visible(context), panel.firstResponder === context, context.selectedSegment == size,
-              GUISettings.load(for: path, defaults: defaults).modelTuning().contextSize == 8192 else {
+              GUISettings.load(for: tuningPath, defaults: defaults).modelTuning().contextSize == 8192 else {
             throw Failure(message: "direct context action did not save and retain focus")
         }
         guard visible(resetPort), panel.makeFirstResponder(resetPort), panel.firstResponder === resetPort else {
@@ -335,37 +483,46 @@ struct MenuObservability {
         guard visible(resetPort), panel.firstResponder === resetPort, context.selectedSegment == size,
               controls(content, NSTextField.self).contains(where: { $0.stringValue == "Server Port: 11434" }),
               GUISettings.load(from: defaults).serverPort == Bind.standard.port,
-              GUISettings.load(for: path, defaults: defaults).modelTuning().contextSize == 8192 else {
+              GUISettings.load(for: tuningPath, defaults: defaults).modelTuning().contextSize == 8192 else {
             throw Failure(message: "direct port reset did not save and retain the panel context")
         }
         endpoint.performClick(nil)
-        guard wait(.default, 4, { copied() == ["http://\(target)/v1"] }), panel.isVisible else {
+        guard wait(.default, 4, { copied == ["http://\(target)/v1"] }), sameSurface() else {
             throw Failure(message: "endpoint copy did not stay on the panel")
         }
         model.performClick(nil)
-        guard wait(.default, 4, { copied() == ["http://\(target)/v1", "direct-fixture"] }),
+        guard wait(.default, 4, { copied == ["http://\(target)/v1", "direct-fixture"] }),
               panel.isVisible, close.keyEquivalent == "\u{1b}", panel.makeFirstResponder(context) else {
             throw Failure(message: "second copy or keyboard access failed on the same panel")
         }
-        let initial = readout.string
-        guard wait(.default, 7, { readout.string != initial && readout.string.contains("tok/s") }),
-              visible(context), visible(resetPort), panel.firstResponder === context, context.selectedSegment == size else {
-            throw Failure(message: "visible panel metrics did not advance while retaining the focused setting")
-        }
+        let last = rate()
+        try require(wait { rate() > last } && sameSurface() && visible(context) &&
+                    panel.firstResponder === context && context.selectedSegment == size,
+                    "telemetry displaced focused settings or selection")
         let status = URL(fileURLWithPath: env["MENU_METRICS_STATUS"]!)
         try Data("503".utf8).write(to: status, options: .atomic)
         guard wait(.default, 7, { readout.string.contains("Gen: stale") && !readout.string.contains("tok/s") }) else {
             throw Failure(message: "panel kept the previous live rate after HTTP 503: \(readout.string)")
         }
         try Data("404".utf8).write(to: status, options: .atomic)
-        guard wait(.default, 7, { readout.string.contains("Gen: not supported") }) else {
+        try Data(#"{"data":[{"id":"a"},{"id":"b"}]}"#.utf8)
+            .write(to: URL(fileURLWithPath: env["MODELS_FILE"]!), options: .atomic)
+        guard wait(.default, 7, { readout.string.contains("Gen: not supported") && !model.isEnabled }),
+              sameSurface(), endpoint.isEnabled else {
             throw Failure(message: "panel did not show disabled metrics after HTTP 404: \(readout.string)")
         }
-        let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
-                                      windowNumber: panel.windowNumber, context: nil, characters: "\u{1b}",
-                                      charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)!
-        panel.sendEvent(escape)
-        guard !panel.isVisible else { throw Failure(message: "Escape did not dismiss the panel") }
-        print("PASS: \(target) direct Context Size and Reset Server Port saved on one panel without opening a settings menu; focus survived telemetry, both copies worked, metrics showed live/stale/disabled, and Escape closed")
+        sendKey("\u{1b}", code: 53)
+        try require(!panel.isVisible, "Escape did not dismiss the panel")
+        try require(invoke(primary) && sameSurface() && invoke(close) && !panel.isVisible,
+                    "Close did not dismiss the original panel")
+        try require(invoke(primary) && sameSurface(), "status button rebuilt the panel")
+        menu.applicationDidResignActive(Notification(name: NSApplication.didResignActiveNotification))
+        try require(!panel.isVisible, "deactivation did not dismiss the panel")
+        try FileManager.default.removeItem(at: status)
+        let beforeClosedPoll = menu.completedDetails
+        try require(wait { menu.completedDetails > beforeClosedPoll } && !panel.isVisible &&
+                    invoke(primary) && sameSurface() && rate() > 0,
+                    "closed panel did not keep polling or present the updated sample on reopen")
+        print("PASS: \(target) modal port edit, direct settings, both copies, live/stale/disabled readout, Escape, Close and deactivation on one panel")
     }
 }

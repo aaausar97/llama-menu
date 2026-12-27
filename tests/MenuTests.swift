@@ -431,7 +431,7 @@ struct MenuTests {
         require(menu.serverURL == "http://127.0.0.1:8001" &&
                 menu.rendered?.item(withTitle: api)?.isEnabled == false,
                 "idle fallback did not use saved port or made an unverified port copyable")
-        invoke(menu.rendered!.item(withTitle: "Refresh")!)
+        invoke(menu.rendered!.item(withTitle: "Refresh Server")!)
         respond(.ready)
         require(menu.title.contains("127.0.0.1:8001") && menu.inventoryTarget == loopback,
                 "refreshed fallback health did not use saved port")
@@ -458,7 +458,7 @@ struct MenuTests {
         menu.gateProof = true
         menu.updateMenu()
         require(advanced("Custom Flags...")?.isEnabled == false, "auth enabled Custom Flags")
-        invoke(menu.rendered!.item(withTitle: "Refresh")!)
+        invoke(menu.rendered!.item(withTitle: "Refresh Server")!)
         respond(.failed(.refused))
         require(menu.rendered?.item(withTitle: "Start Server")?.isEnabled == true, "free configured port did not restore Start")
         let beforeAuth = history()

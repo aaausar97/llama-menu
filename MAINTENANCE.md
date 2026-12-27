@@ -2,6 +2,13 @@
 
 Keep the newest five dated entries here. See [README.md](README.md) for setup and checks.
 
+## 2026-12-26 — Primary status panel
+
+- Clicking the status icon now opens one persistent **Settings & Inspection** panel. **Refresh Server** checks readiness and rescans models; **Refresh Chat** checks server readiness for the displayed URL without opening it. The separate **Open Web Chat** action is unchanged.
+- Baseline `bash tests/discovery.sh --owned-direct 10.0.0.48` exited 1 on both addresses: `primary status button did not open a persistent panel (tracking NSMenu attached: true)`.
+- GREEN (exit 0) on both exact binds: the same visible text view rendered periodic samples `3 → 9 → 17` on loopback and `1 → 9 → 17` on the assigned IPv4. Both refreshes, readiness changes, repeated model launches, the modal port edit, verified copies, stale/disabled states, and dismissal passed with native AppKit controls.
+- `bash tests/discovery.sh`, `bash tests/check.sh --offline`, `bash tests/tailnet.sh --menu-endpoint`, and `bash tests/tailnet.sh --bundle-rebuild` all exited 0 using a physical scratch parent. AppKit actions and key events were programmatic; no logged-in pointer/menu, browser, or live-service smoke ran.
+
 ## 2026-12-26 — t_5c065a16 (owned telemetry and persistent inspection)
 
 - Owned metrics poll in common run-loop modes. During menu tracking the owned readout updates without replacing the open menu tree. The original `bash tests/discovery.sh --owned-direct <assigned-IPv4>` RED (exit 1) showed both exact-bound fixtures delivering live measurements while closed, freezing in event tracking, and resuming in default mode. GREEN (exit 0) advanced both in tracking on the same menu tree.
@@ -25,10 +32,3 @@ Keep the newest five dated entries here. See [README.md](README.md) for setup an
 ## 2026-12-20 — t_d3f4cffc
 
 - Introduced the GUI Server Port preference and port-only reset. Sandbox RED: `tests/check.sh --offline` failed at “saved GUI port selected in generated launch”; GREEN: `tests/check.sh --offline` and `tests/tailnet.sh --gateway` exited 0.
-
-## 2026-12-20 — t_0d314793
-
-- A verified external listener now shows its public model ID and measurements next to its read-only row. The menu distinguishes ambiguous or unverified listeners, disabled metrics, authentication, and failed or stale samples. Public details do not establish readiness or confer control.
-- A model ID advertised while a listener was loading stays visible but is not copyable. Local model copy needs details fetched and accepted under ready health in the current continuous ready phase; leaving ready or changing identity clears that gate, independent of the readout. Gateway copy and endpoint copy availability are unchanged. The headless menu fixture holds the ready details batch and, with the loading model and metrics still shown, checks the copy stays disabled and writes nothing until release. Before the fix it failed `loading model ID was copyable while ready details were held` (exit 133, trap); afterwards `tests/check.sh --offline` and `tests/tailnet.sh --gateway` exited 0.
-- RSS, CPU and uptime remain out of scope: process-only rows show identity without additional cross-process sampling or implied token measurements.
-- The bounded offline menu tracer failed on the missing primary-menu readout before production changes (exit 1) and passed after the readout was added (exit 0).

@@ -13,7 +13,7 @@ Running local LLMs on macOS shouldn't be complicated. **llama-menu** gives you t
 - Uses **zero background resources** when idle (no daemon, no process)
 - Gives you **direct control** over llama.cpp launch flags, with one explicitly selected bind address
 - **Auto-swaps models** seamlessly — agents like Pi, Claude Code, and Hermes keep working when you switch
-- Scans `~/.models/` automatically — drop in a `.gguf` file and it appears in the menu
+- Scans `~/.models/` automatically when you open the status panel — drop in a `.gguf` file to add a model
 - Applies **Apple Silicon optimizations** out of the box (Flash Attention, KV cache quantization, wired memory)
 - Shows **live performance metrics** — token throughput, generation speed, and more
 
@@ -30,13 +30,12 @@ Running local LLMs on macOS shouldn't be complicated. **llama-menu** gives you t
 
 ## Features
 
-- 🤖 Menu bar icon with live status: model name, generation speed, idle time
+- 🤖 Menu bar icon opens one native panel with live model status, generation speed and idle time
 - **Zero-config model management** — just drop `.gguf` files into `~/.models/`
-- **One-click model switching** — click any model in the menu to launch/switch immediately
+- **One-click model switching** — click a model in the panel, or select it and press Return
 - **Live performance metrics** — token throughput and counts for the app’s server or one verified external listener
 - **Seamless agent integration** — Pi, Claude Code, and other agents keep working when you swap models (inspired by llama-swap)
-- **Context Size** picker (4K–128K) — pop-out submenu
-- **KV Cache Type** picker (F16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL) — pop-out submenu
+- **Context Size** (4K–128K) and **KV Cache Type** (F16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL) controls
 - **Per-model tuning** — Context, KV Cache, Batch Size, and Parallel Slots are saved by model path for the next generated launch/restart; **Revert Model Tuning to Fallback** restores that model to legacy defaults (including legacy global Batch fallback when no profile exists)
 - **Workload Presets** — quick snapshots for Single Request and Concurrent Requests, then fine-tune individual values
 - **Server Host** and **Server Port** — save a bind address and port without interrupting a running server
@@ -47,43 +46,33 @@ Running local LLMs on macOS shouldn't be complicated. **llama-menu** gives you t
 - **Custom Flags** — edit replacement llama-server arguments while still validating the listener (supersedes generated model tuning while set)
 - **Unload Model** — stops server, frees RAM
 - **Open Web Chat** — opens the app-owned server address, or the configured address if stopped
-- **Refresh** — re-scans `~/.models/` for new files
+- **Refresh Server** — rechecks the server and rescans for models
+- **Refresh Chat** — rechecks server readiness for the displayed web chat address without opening a browser; it does not send a chat request
 - Server does NOT auto-start on launch — you control when models load
 - Auto-unloads model from RAM after 3 minutes of idle time
 
-## Screenshot
+## Status Panel
 
 ```
-🤖 ● Qwen3.5-9B-Q4_K_M.gguf ~33 tok/s
-─────────────────────────────────────────────
+Settings & Inspection
+Web chat: http://127.0.0.1:11434 — server ready
+[Refresh Server] [Refresh Chat] [Open Web Chat]
+
+● Qwen3.5-9B-Q4_K_M.gguf ~33 tok/s
+This app  PID: 1234  127.0.0.1:11434 — ready
+Gen: 33 tok/s
+
+Models
 Qwen3.5-9B-Q4_K_M.gguf (5.3 GB) ✓
 gemma-4-12B-it-Q4_K_M.gguf (7.1 GB)
-google_gemma-4-26B-A4B-it-Q4_K_M.gguf (16 GB)
-─────────────────────────────────────────────
-Advanced Settings
-  Memory Lock: OFF
-  High Priority: OFF
-  Flash Attention: ON
-  ▸ Context: 16K        ← pop-out: 4K, 8K, 16K ✓, 32K, 64K, 128K
-  ▸ KV Cache: q8_0      ← pop-out: F16, Q8_0 ✓, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL
-  ▸ Batch Size: 2048     ← pop-out: 512, 1024, 2048 ✓, 4096
-  ▸ Server Host: 127.0.0.1
-  ▸ Server Port: 11434
-  ─────────────────────
-  ▸ Speculative Decoding
-    Enable
-    Draft: Qwen3.5-0.8B-Q4_K_M.gguf (553 MB)
-  ▸ Sampling: Standard    ← pop-out: Standard ✓, Reasoning, Creative, Structured
-  📊 Metrics              ← live performance data
-  ─────────────────────
-  Custom Flags...
-  Reset to Defaults
-─────────────────────────────────────────────
-Unload Model
-─────────────────────────────────────────────
-Start Server  Stop Server  Restart Server
-─────────────────────────────────────────────
-Open Web Chat  Refresh  Quit
+[Start Server] [Stop Server] [Restart Server] [Unload Model]
+
+Server Host: 127.0.0.1 [Edit…] [Reset]
+Server Port: 11434     [Edit…] [Reset]
+Context Size · KV Cache · Batch Size · Parallel Slots · Workload Presets
+[Revert Model Tuning to Fallback] [More Settings]
+
+[Copy API Endpoint (/v1)] [Copy Advertised Model ID] [Quit] [Close]
 ```
 
 ## Requirements
@@ -196,21 +185,21 @@ When you switch models in the menu bar, the next agent request uses the new mode
 
 llama-menu displays the latest performance data from the selected listener:
 
-**Status line** (always visible):
+**Status line** (at the top of the panel readout):
 - `● ModelName ~33 tok/s` — actively generating tokens
 - `● ModelName reading...` — processing prompt
 - `● ModelName idle 3m` — loaded but idle
 - `● ModelName loading...` — server starting
 - `○ Stopped` — no server
 
-**Metrics readout** (live in **Settings & Inspection…**; also in **Advanced Settings → 📊 Metrics** for the app’s server or beside the **External (read-only)** row in the menu):
+**Metrics readout** (live in **Settings & Inspection**, with the listener identity beside the measurements):
 - `Gen: 33 tok/s` — generation throughput
 - `Prompt: 120 tok/s` — prompt processing throughput
 - `Prompt total` and `Generated` — prompt and generated token totals since the server's last reset
 - `Processing` and `Queued` — active processing and deferred requests, when reported
 - `Decodes` — total decode iterations, when reported
 
-The menu checks readiness every 5 seconds (more often during app startup). Rows show **This app** or **External (read-only)**, with PID, observed address and readiness. If the app has no running server, it samples one verified numeric loopback listener, including a wildcard that covers loopback. It does not sample process-only or unverified endpoints, or choose between multiple eligible or overlapping listeners. The app never takes control of an external server.
+The app checks readiness every 5 seconds (more often while its server is starting). Rows show **This app** or **External (read-only)**, with PID, observed address and readiness. If the app has no running server, it samples one verified numeric loopback listener, including a wildcard that covers loopback. It does not sample process-only or unverified endpoints, or choose between multiple eligible or overlapping listeners. The app never takes control of an external server.
 
 External telemetry uses anonymous, read-only GETs without redirects. The menu can show a single printable ID from the current public `/v1/models` response and any public measurements even if readiness or another route is unavailable. Long IDs are shortened with an ellipsis in the menu, not when copied. A gateway's authenticated startup snapshot is used only for its copy action, not for the live readout. Copy still requires a ready listener and rechecks its identity. If `/metrics` is disabled or missing, add `--metrics` the next time you launch the server manually. If it requires authentication, `--metrics` is not a substitute for credentials, and the menu does not reuse a key.
 
@@ -227,7 +216,7 @@ Checks don't overlap. Missing measurements are not zero, but a reported zero is 
 
 ### Settings & Inspection
 
-Open **Settings & Inspection…** from the menu bar. Host and Port each have **Edit** and **Reset** buttons. Model tuning choices are directly below them, with other actions under **More Settings**. Make successive changes without navigating back through Advanced Settings. The listener, live metrics, and verified copy buttons stay in the same panel. Use Tab to move between controls and Escape or **Close** to dismiss it. The original **Advanced Settings** menu is still available.
+Click the menu bar icon to open **Settings & Inspection**. Model actions, refreshes and preference changes keep the same panel open. Host and Port each have **Edit** and **Reset** buttons. Model tuning choices are directly below them; memory, priority, flash attention, speculative decoding, sampling, Custom Flags and Reset to Defaults are under **More Settings**. Use Tab to move between controls and the arrow keys and Return in the model list. Click away, press Escape, or choose **Close** to dismiss the panel; **Quit** exits the app and stops its managed server.
 
 ### Quick Settings
 - **Context Size** — pick 4K, 8K, 16K (default), 32K, 64K, 128K
@@ -236,33 +225,26 @@ Open **Settings & Inspection…** from the menu bar. Host and Port each have **E
 - **Parallel Slots** — keep **Automatic (native)** for llama-server defaults, or save an explicit 1, 2, or 4 slots for the selected model. Total context is shared across active slots.
 - **Workload Presets** — save a complete tuning snapshot per selected model (Single Request or Concurrent Requests), then override Context/KV/Batch/Parallel individually. **Revert Model Tuning to Fallback** removes only the selected model profile.
 - Model tuning edits are **save-only**. They never stop/restart the server, change endpoint/auth/tools/exposure/custom flags, or mutate the running child. They apply on the next explicit generated **Start Server** or **Restart Server**.
-- Selecting a model row is itself a launch action (or launch+switch when already running).
+- Clicking a model row or pressing Return on the selected row launches that model, even if it is already the running model. Moving the keyboard selection alone does not launch it.
 - **Memory Lock** — toggle --mlock on/off (OFF by default)
 - **High Priority** — toggle --prio 2 on/off (OFF by default)
 - **Flash Attention** — toggle -fa on/off (ON by default)
 
-### Speculative Decoding (hover to expand)
+### Speculative Decoding (in More Settings)
 - Enable/disable toggle
 - Pick draft model from available files in `~/.models/`
 - Requires a small draft model (e.g., Qwen3.5-0.8B)
 
-### Sampling Presets (hover to expand)
+### Sampling Presets (in More Settings)
 - **Standard** — balanced for general tasks (temp 0.7, top-p 0.9, top-k 40)
 - **Reasoning** — raw sampling for chain-of-thought models (temp 1.0, top-p 1.0, top-k 0). For QwQ, DeepSeek-R1, gpt-oss.
 - **Creative** — DRY + XTC for fiction/roleplay (temp 0.8, top-p 0.95)
 - **Structured** — low temp for JSON/grammar outputs (temp 0.3, top-p 0.7)
 
-### Metrics (hover to expand)
-- Live generation throughput (tok/s)
-- Live prompt processing throughput (tok/s)
-- Prompt and generated token totals
-- Processing and queued requests
-- Total decode calls
-
 ### Server Host and Server Port
 
-1. In **Settings & Inspection…**, choose **Edit** next to **Server Host**. Keep `127.0.0.1` for local-only access, or enter one IP assigned to an active interface on this Mac. For example, enter `100.115.189.67` only if that exact IP is assigned locally. Enter IPv6 without brackets. DNS names, wildcards, multicast, broadcast, mapped IPv4 and scoped or link-local IPv6 are not accepted.
-2. Choose **Edit** next to **Server Port** and enter an unused TCP port (`1`–`65535`, ASCII digits). The default is `11434`. Each row has its own **Reset** button; **Reset to Defaults** clears both. The same actions are also available under **Advanced Settings → Server Host** and **Server Port**.
+1. In **Settings & Inspection**, choose **Edit** next to **Server Host**. Keep `127.0.0.1` for local-only access, or enter one IP assigned to an active interface on this Mac. For example, enter `100.115.189.67` only if that exact IP is assigned locally. Enter IPv6 without brackets. DNS names, wildcards, multicast, broadcast, mapped IPv4 and scoped or link-local IPv6 are not accepted.
+2. Choose **Edit** next to **Server Port** and enter an unused TCP port (`1`–`65535`, ASCII digits). The default is `11434`. Each row has its own **Reset** button; **More Settings → Reset to Defaults** clears both.
 
 Saving leaves the running server and copy address unchanged. Choose a model or **Start Server** if stopped, or choose **Restart Server** to apply the saved address and port. Switching models while running keeps the previously applied Host/Port preferences. If the new address is unavailable or its port is occupied (including by a wildcard listener), the app normally refuses before stopping the current server. If it has to reuse its own socket, it checks ownership before stopping and checks for conflicts again after the child exits.
 
@@ -295,9 +277,10 @@ Optional authentication is configured separately. With the [Keychain opt-in](#na
 
 ### Other
 - **Open Web Chat** — opens the app-owned server address, or the configured address if stopped
-- **Copy API Endpoint (/v1)** — copies the verified listener's active HTTP URL, or HTTPS when one active, verified CLI gateway matches the selected read-only listener. The URL contains no credentials, query, or fragment. If the gateway changes while the menu is open, reopen or refresh it before copying; the old action won't silently switch to loopback.
+- **Copy API Endpoint (/v1)** — copies the verified listener's active HTTP URL, or HTTPS when one active, verified CLI gateway matches the selected read-only listener. The URL contains no credentials, query, or fragment. If the gateway changes, an already offered HTTPS copy action won't silently fall back to loopback. Wait for the readout to update or use **Refresh Server** before trying again.
 - **Copy Advertised Model ID** — copies one eligible ID from `/v1/models` exactly as advertised, not a filename or a configured default. Missing, failed, stale, or multi-model responses disable the action. For a published gateway this uses a bounded startup snapshot, which may be absent even when the gateway works.
-- **Refresh** — re-scans `~/.models/` for new files
+- **Refresh Server** — rechecks the server and rescans for models
+- **Refresh Chat** — rechecks server readiness for the displayed web chat address without opening a browser; it does not send a chat request
 
 ## Server Flags Explained
 
@@ -336,7 +319,7 @@ Applied automatically when you click "Start Server":
 | `--prio 2` | Higher scheduling priority. Reduces chance of inference threads being interrupted. OFF by default. |
 | `--sleep-idle-seconds 180` | Auto-unloads model from RAM after 3 minutes of no requests. Server stays running, model reloads on next request. |
 
-### Advanced Flags (in Advanced Settings submenu)
+### Advanced Flags (in Custom Flags)
 
 | Flag | Default | When to Use |
 |------|---------|-------------|
@@ -506,7 +489,7 @@ bash tests/check.sh --offline    # both builds and offline fixtures, always via 
 
 Set `TMPDIR` to a physical, existing scratch parent before running checks. The normal suite uses ephemeral loopback sockets. For socket-free checks, `bash tests/check.sh --offline` (equivalently `bash tests/tailnet.sh --check`) enters the same bounded sandbox as `bash tests/tailnet.sh --menu-endpoint`, `bash tests/tailnet.sh --gateway`, and `bash tests/tailnet.sh --bundle-rebuild`. The sandbox denies network and Mach lookup, restricts signals to self and children, blocks host home data outside the checkout and scratch, and confines writes to scratch. Offline checks build both release binaries and the integration helpers, without running socket fixtures, Tailscale, Caddy, real llama-server, or Keychain operations. The menu endpoint fixture injects address availability and socket observations; it doesn't establish live binding or reachability.
 
-`bash tests/discovery.sh --menu-only` runs the headless AppKit fixtures with an authenticated GUI launch and a separate read-only CLI launch. They use fake loopback servers, an injected test key, isolated preferences and a recording copy sink, not a live model, Keychain or the system clipboard.
+`bash tests/discovery.sh --menu-only` runs the headless AppKit fixtures with an authenticated GUI launch and a separate read-only CLI launch. They use fake loopback servers, an injected test key, isolated preferences and a recording copy sink, not a live model, Keychain or the system clipboard. `bash tests/discovery.sh --owned-direct <assigned-IPv4>` also exercises the native status panel with exact-bound fixtures on loopback and that local IPv4, using programmatic AppKit actions, key events and an event-tracking run-loop mode. It does not post desktop input, open a browser, or verify network reachability from another machine.
 
 **Logged-in debugger smoke test (disposable macOS VM only):** In a disconnected VM, log in to a fresh local test account with an empty home, no models, no Tailscale or Caddy, and no backend key. In a source copy in that VM (not a shared host directory), build and verify the local bundle, then run its executable from that account's GUI Terminal or attach a debugger to it:
 
@@ -520,7 +503,7 @@ env -i HOME="$HOME" PATH=/usr/bin:/bin TMPDIR="$scratch" \
     "$scratch/build/llama-menu.app/Contents/MacOS/llama-menu"
 ```
 
-Open **Settings & Inspection…** and verify **Server Host** is `127.0.0.1`, **Server Port** is `11434` (overridden to `49181` for the next launch), and no server is running. Edit Host and Port in succession on the same panel, check that invalid Host input can be corrected, then press Escape. Confirm valid edits persist when reopening the app and Quit exits. The offline fixtures and bundle signature do not establish logged-in menu interaction or network reachability.
+Click the status icon to open **Settings & Inspection**. Verify that **Server Host** is `127.0.0.1`, **Server Port** is `11434` (overridden to `49181` for the next launch), and no server is running. Use both refresh buttons in succession; neither should dismiss the panel or open a browser. Tab through the controls, open **More Settings**, and edit Host and Port in succession. Check that invalid Host input can be corrected without losing the panel. Verify that clicking away, **Close**, and Escape dismiss the panel, that valid edits persist when reopening the app, and that **Quit** exits. The fixtures and bundle signature do not establish logged-in pointer/menu interaction or network reachability.
 
 ### llama.cpp response assumptions
 
@@ -552,7 +535,7 @@ bash setup-wired-memory.sh
 ```
 
 ### Model loading hangs at ~75%
-Enable `--no-mmap` in Advanced Settings (workaround for a known Apple Silicon bug).
+Add `--no-mmap` using **More Settings → Custom Flags** (workaround for a known Apple Silicon bug).
 
 ### Server is slow
 - Make sure `-ngl 99` is set (GPU offload)

@@ -6,9 +6,9 @@ import Foundation
 @MainActor
 class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem!
-    private weak var trackedStatusMenu: NSMenu?
-    private var pendingStatusMenu: NSMenu?
     private var inspection: SettingsInspection?
+    private typealias ModelFile = (file: String, size: Int64)
+    private var modelFiles: (models: [ModelFile], drafts: [ModelFile])?
     private static let advancedTitle = "Advanced Settings"
     private static let metricsTitle = "📊 Metrics"
     private var child: OwnedChild?
@@ -65,38 +65,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // ─── SCAN ────────────────────────────────────────────────────────────────────
 
-    func scanModels() -> [(file: String, size: Int64)] {
-        var result: [(String, Int64)] = []
+    private func scanModelFiles() -> (models: [ModelFile], drafts: [ModelFile]) {
         let fm = FileManager.default
-        if let files = try? fm.contentsOfDirectory(atPath: modelsDir) {
-            for f in files {
-                if f.hasSuffix(".gguf") && !f.hasPrefix(".cache") && f != LaunchCore.defaultDraft {
-                    let path = "\(modelsDir)/\(f)"
-                    if let attr = try? fm.attributesOfItem(atPath: path),
-                       let size = attr[.size] as? Int64 {
-                        result.append((f, size))
-                    }
-                }
-            }
+        let directory = modelsDir
+        var models: [ModelFile] = [], drafts: [ModelFile] = []
+        for file in (try? fm.contentsOfDirectory(atPath: directory)) ?? [] {
+            guard file == LaunchCore.defaultDraft || (file.hasSuffix(".gguf") && !file.hasPrefix(".cache")),
+                  let size = (try? fm.attributesOfItem(atPath: "\(directory)/\(file)"))?[.size] as? Int64 else { continue }
+            if file == LaunchCore.defaultDraft { drafts.append((file, size)) }
+            else { models.append((file, size)) }
         }
-        return result.sorted(by: { $0.0 < $1.0 })
-    }
-
-    func scanDrafts() -> [(file: String, size: Int64)] {
-        var result: [(String, Int64)] = []
-        let fm = FileManager.default
-        if let files = try? fm.contentsOfDirectory(atPath: modelsDir) {
-            for f in files {
-                if f == LaunchCore.defaultDraft {
-                    let path = "\(modelsDir)/\(f)"
-                    if let attr = try? fm.attributesOfItem(atPath: path),
-                       let size = attr[.size] as? Int64 {
-                        result.append((f, size))
-                    }
-                }
-            }
-        }
-        return result
+        models.sort { $0.file < $1.file }
+        return (models, drafts)
     }
 
     func formatSize(_ bytes: Int64) -> String {
@@ -136,8 +116,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.title = "🤖"
         statusItem.button?.font = NSFont.systemFont(ofSize: 14)
+        statusItem.button?.setAccessibilityLabel("llama-menu")
+        statusItem.button?.target = self
+        statusItem.button?.action = #selector(toggleInspection)
         checkHealth()
-        updateMenu()
         let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.checkHealth() }
         }
@@ -147,79 +129,42 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // ─── MENU ────────────────────────────────────────────────────────────────────
 
     @objc func updateMenu() {
-        let snapshot = makeMenu()
-        if let trackedStatusMenu {
-            pendingStatusMenu = snapshot
-            updateTrackedTelemetry(trackedStatusMenu, from: snapshot)
-        } else {
-            installStatusMenu(snapshot)
+        guard let inspection, inspection.panel.isVisible else { return }
+        inspection.update(from: makeMenu(), chatStatus: chatStatus)
+    }
+
+    private var chatStatus: String {
+        guard let serverURL else { return "Web chat: no valid address configured" }
+        let state: String
+        if child?.stopping == true { state = "server stopping" }
+        else if child == nil { state = "configured address; no managed server" }
+        else if modelLoaded {
+            state = observation.choice.selection?.ownedEndpoint == ownedEndpoint
+                ? "server ready" : "server ready; listener not uniquely verified"
+        } else { state = lastHealth?.message ?? "checking server readiness" }
+        return "Web chat: \(serverURL) — \(state)"
+    }
+
+    @objc private func toggleInspection() {
+        if let inspection, inspection.panel.isVisible {
+            inspection.dismissUnlessEditing()
+            return
         }
-        if let inspection, inspection.panel.isVisible { inspection.update(from: snapshot) }
-    }
-
-    private func installStatusMenu(_ menu: NSMenu) {
-        pendingStatusMenu = nil
-        menu.delegate = self
-        statusItem.menu = menu
-    }
-
-    func menuWillOpen(_ menu: NSMenu) {
-        if menu === statusItem?.menu { trackedStatusMenu = menu }
-    }
-
-    func menuDidClose(_ menu: NSMenu) {
-        guard menu === trackedStatusMenu else { return }
-        trackedStatusMenu = nil
-        // Finish AppKit's tracking and action dispatch before swapping the tree.
-        DispatchQueue.main.async { [weak self] in
-            guard let self, trackedStatusMenu == nil, let pendingStatusMenu else { return }
-            installStatusMenu(pendingStatusMenu)
-        }
-    }
-
-    private static func ownedMetrics(in menu: NSMenu) -> NSMenu? {
-        menu.item(withTitle: advancedTitle)?.submenu?.item(withTitle: metricsTitle)?.submenu
-    }
-
-    // Keep AppKit's highlighted item and open submenus intact. An action from
-    // this tree still validates the value it was originally offered.
-    private func updateTrackedTelemetry(_ tracking: NSMenu, from snapshot: NSMenu) {
-        guard let row = tracking.items.first(where: { $0.title.hasPrefix("This app  ") }),
-              let metrics = Self.ownedMetrics(in: tracking) else { return }
-
-        func update(_ item: NSMenuItem?, title: String) {
-            if let item, item.title != title { item.title = title }
-        }
-        let fresh = Self.ownedMetrics(in: snapshot)
-        if let status = snapshot.items.first { update(tracking.items.first, title: status.title) }
-        update(row, title: snapshot.items.first { $0.title.hasPrefix("This app  ") }?.title
-               ?? "This app  — no managed listener")
-
-        let readings = measurementLines(isRunning ? observation.metrics() : .unavailable)
-        for (item, title) in zip(metrics.items.suffix(readings.count), readings) { update(item, title: title) }
-        if metrics.items.count > readings.count {
-            update(metrics.items.first, title: fresh?.items.first { $0.title.hasPrefix("PID: ") }?.title
-                   ?? "No verified listener")
-        }
-
-        for kind in [CopyKind.apiEndpoint, .modelID] {
-            guard let item = tracking.item(withTitle: kind.title), let offered = item.representedObject as? CopyValue else { continue }
-            item.isEnabled = offered == snapshot.item(withTitle: kind.title)?.representedObject as? CopyValue
-        }
-    }
-
-    @objc private func showSettingsInspection() {
         let surface = inspection ?? SettingsInspection(target: self)
         inspection = surface
-        surface.update(from: makeMenu())
-        if let more = surface.more.menu { menuNeedsUpdate(more) }
-        surface.panel.makeKeyAndOrderFront(nil)
+        modelFiles = scanModelFiles()
+        surface.update(from: makeMenu(), chatStatus: chatStatus)
         if NSApp.isRunning { NSApp.activate() }
+        surface.panel.makeKeyAndOrderFront(nil)
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        inspection?.dismissUnlessEditing()
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         guard menu === inspection?.more.menu else { return }
-        let advanced = makeAdvancedMenu(configured: configuredEndpoint, metrics: nil)
+        let advanced = makeAdvancedMenu(configured: configuredEndpoint, metrics: nil, drafts: modelFiles?.drafts ?? [])
         let actions = advanced.items.filter { item in
             if let submenu = item.submenu { return !SettingsInspection.directGroups.contains(submenu.title) }
             return item.action != nil && item.action != #selector(revertModelTuning)
@@ -233,9 +178,25 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.sendAction(action, to: item.target, from: item)
     }
 
-    @objc private func copyFromInspection(_ sender: NSButton) {
-        guard let item = inspection?.copyItem(for: sender) else { return }
-        copyObservedValue(item)
+    @objc private func performInspectionAction(_ sender: NSButton) {
+        if let item = inspection?.actionItem(named: sender.title) { dispatch(item) }
+    }
+
+    @objc private func launchClickedInspectionModel(_ sender: NSTableView) {
+        launchInspectionModel(at: sender.clickedRow)
+    }
+
+    @objc private func launchSelectedInspectionModel(_ sender: NSTableView) {
+        launchInspectionModel(at: sender.selectedRow)
+    }
+
+    private func launchInspectionModel(at row: Int) {
+        if let item = inspection?.modelItem(at: row) { dispatch(item) }
+    }
+
+    private func dispatch(_ item: NSMenuItem) {
+        guard item.isEnabled, let action = item.action else { return }
+        NSApp.sendAction(action, to: item.target, from: item)
     }
 
     private var canReplace: Bool { !changing && (!isRunning || (modelLoaded && child?.stopping == false)) }
@@ -247,7 +208,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func makeMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
-        let models = scanModels()
+        let files = modelFiles ?? scanModelFiles()
         let configured = configuredEndpoint
         let next = try? configured.get()
         let canLaunch = self.canLaunch(to: next?.endpoint)
@@ -318,12 +279,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(NSMenuItem.separator())
 
         // Model list with sizes
-        for m in models {
+        for m in files.models {
             let check = (isRunning && modelLoaded && currentModel == m.file) ? " ✓" : ""
             let item = NSMenuItem(title: "\(m.file) (\(formatSize(m.size)))\(check)", action: #selector(switchModel(_:)), keyEquivalent: "")
             item.target = self; item.representedObject = m.file; item.isEnabled = canSwitchModel; menu.addItem(item)
         }
-        if models.isEmpty {
+        if files.models.isEmpty {
             let i = NSMenuItem(title: "No .gguf files in \(modelsDir)", action: nil, keyEquivalent: "")
             i.isEnabled = false; menu.addItem(i)
         }
@@ -331,11 +292,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(NSMenuItem.separator())
 
         let ai = NSMenuItem(title: Self.advancedTitle, action: nil, keyEquivalent: "")
-        ai.submenu = makeAdvancedMenu(configured: configured, metrics: showingExternal ? nil : metrics)
+        ai.submenu = makeAdvancedMenu(configured: configured, metrics: showingExternal ? nil : metrics, drafts: files.drafts)
         menu.addItem(ai)
-        let inspect = menu.addItem(withTitle: "Settings & Inspection…", action: #selector(showSettingsInspection),
-                                   keyEquivalent: ",")
-        inspect.target = self
 
         // Server control
         menu.addItem(NSMenuItem.separator())
@@ -349,7 +307,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         addCopyItem(.apiEndpoint, gateway: gateway, to: menu)
         addCopyItem(.modelID, gateway: gateway, to: menu)
         let wl = NSMenuItem(title: "Open Web Chat", action: #selector(openWeb), keyEquivalent: "w"); wl.target = self; menu.addItem(wl)
-        let ref = NSMenuItem(title: "Refresh", action: #selector(refresh), keyEquivalent: ""); ref.target = self; menu.addItem(ref)
+        menu.addItem(withTitle: "Refresh Server", action: #selector(refreshServer), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Refresh Chat", action: #selector(checkHealth), keyEquivalent: "").target = self
         let q = NSMenuItem(title: "Quit", action: #selector(quitApp), keyEquivalent: "q"); q.target = self; menu.addItem(q)
 
         s.isEnabled = canLaunch && !isRunning
@@ -361,7 +320,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func makeAdvancedMenu(configured: Result<(endpoint: Bind, hostSource: String, portSource: String), Error>,
-                                  metrics: MenuObservation.Readout?) -> NSMenu {
+                                  metrics: MenuObservation.Readout?, drafts: [ModelFile]) -> NSMenu {
         let next = try? configured.get()
         let displayedTuning = displayedModelTuning()
         let adv = NSMenu(title: Self.advancedTitle)
@@ -483,7 +442,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         bindNote("Binding is not authentication; HTTP is not TLS.", in: adv)
 
         // Speculative decoding
-        let drafts = scanDrafts()
         if !drafts.isEmpty {
             adv.addItem(NSMenuItem.separator())
             let specMenu = NSMenu(title: "Speculative Decoding")
@@ -604,7 +562,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.accessoryView = field
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
-        while alert.runModal() == .alertFirstButtonReturn {
+        while runAlert(alert) == .alertFirstButtonReturn {
             do {
                 try save(field.stringValue)
                 updateMenu()
@@ -650,7 +608,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let i = NSTextField(frame: NSRect(x:0,y:0,width:500,height:60))
         i.stringValue = ArgumentText.render(seed)
         a.accessoryView = i; a.addButton(withTitle: "Start"); a.addButton(withTitle: "Cancel")
-        if a.runModal() == .alertFirstButtonReturn {
+        if runAlert(a) == .alertFirstButtonReturn {
             do {
                 launch(model: currentModel, flags: try ArgumentText.parse(i.stringValue), applyPending: false)
             } catch { sa("Invalid flags", error.localizedDescription) }
@@ -845,7 +803,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func openWeb() {
         if let serverURL, let url = URL(string: serverURL) { NSWorkspace.shared.open(url) }
     }
-    @objc func quitApp() { NSApp.terminate(nil) }
+    @objc func quitApp() {
+        inspection?.panel.close()
+        NSApp.terminate(nil)
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         prepareToQuit { sender.reply(toApplicationShouldTerminate: $0) }
@@ -1026,7 +987,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func refresh() {
+    @objc private func refreshServer() {
+        modelFiles = scanModelFiles()
         checkHealth()
         updateMenu()
     }
@@ -1134,26 +1096,41 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @MainActor private final class SettingsInspection {
+    private final class ModelTable: NSTableView {
+        var returnAction: Selector?
+
+        override func keyDown(with event: NSEvent) {
+            switch event.charactersIgnoringModifiers {
+            case "\r", "\u{3}":
+                if !event.isARepeat { sendAction(returnAction, to: target) }
+            default:
+                super.keyDown(with: event)
+            }
+        }
+    }
+
+    @MainActor private final class SettingsInspection: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
         private static let hostTitle = "Server Host"
         private static let portTitle = "Server Port"
         private static let tuningGroups = ["Context Size", "KV Cache", "Batch Size", "Parallel Slots", "Workload Presets"]
         static let directGroups = [hostTitle, portTitle] + tuningGroups
         static let moreTitle = "More Settings"
 
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 560, height: 510),
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 660, height: 708),
                             styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        var editing = false
         let more = NSPopUpButton(frame: .zero, pullsDown: true)
         private let host = NSTextField(labelWithString: "")
         private let port = NSTextField(labelWithString: "")
         private let revert = NSButton(title: "Revert Model Tuning to Fallback", target: nil, action: nil)
         private let pickers: [NSSegmentedControl]
         private let readout = NSTextView.scrollableTextView()
-        private let endpoint = NSButton(title: CopyKind.apiEndpoint.title, target: nil, action: nil)
-        private let model = NSButton(title: CopyKind.modelID.title, target: nil, action: nil)
-        private var advanced: NSMenu?
-        private var endpointItem: NSMenuItem?
-        private var modelItem: NSMenuItem?
+        private let chat = NSTextField(wrappingLabelWithString: "")
+        private let modelList = ModelTable()
+        private var modelItems: [NSMenuItem] = []
+        private var actionButtons: [NSButton] = []
+        private var snapshot: NSMenu?
+        private var advanced: NSMenu? { snapshot?.item(withTitle: AppDelegate.advancedTitle)?.submenu }
 
         init(target: AppDelegate) {
             pickers = Self.tuningGroups.map { title in
@@ -1163,10 +1140,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 control.action = #selector(chooseInspectionSetting(_:))
                 return control
             }
+            super.init()
             panel.title = "Settings & Inspection"
             panel.isReleasedWhenClosed = false
             panel.hidesOnDeactivate = false
-            panel.minSize = NSSize(width: 540, height: 465)
+            panel.delegate = self
+            panel.minSize = NSSize(width: 610, height: 610)
             panel.center()
 
             func button(_ title: String, _ label: String, _ action: Selector) -> NSButton {
@@ -1187,6 +1166,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             tuning.rowSpacing = 4
             revert.target = target
             revert.action = #selector(revertModelTuning)
+            more.addItem(withTitle: Self.moreTitle)
             more.setAccessibilityLabel(Self.moreTitle)
             more.menu?.delegate = target
             more.menu?.autoenablesItems = false
@@ -1196,13 +1176,43 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             settings.orientation = .vertical
             settings.alignment = .leading
             settings.spacing = 8
-            for button in [endpoint, model] {
-                button.target = target
-                button.action = #selector(copyFromInspection(_:))
+
+            func actionRow(_ titles: [String]) -> NSStackView {
+                let buttons = titles.map { NSButton(title: $0, target: target, action: #selector(performInspectionAction(_:))) }
+                actionButtons += buttons
+                let row = NSStackView(views: buttons)
+                row.spacing = 8
+                return row
             }
+            let refresh = actionRow(["Refresh Server", "Refresh Chat", "Open Web Chat"])
+            let server = actionRow(["Start Server", "Stop Server", "Restart Server", "Unload Model"])
+            let footer = actionRow([CopyKind.apiEndpoint.title, CopyKind.modelID.title, "Quit"])
             let close = NSButton(title: "Close", target: panel, action: #selector(NSWindow.close))
             close.keyEquivalent = "\u{1b}"
             close.keyEquivalentModifierMask = []
+            footer.addArrangedSubview(close)
+
+            let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("model"))
+            column.resizingMask = .autoresizingMask
+            modelList.addTableColumn(column)
+            modelList.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+            modelList.headerView = nil
+            modelList.usesAlternatingRowBackgroundColors = true
+            modelList.dataSource = self
+            modelList.delegate = self
+            modelList.target = target
+            modelList.action = #selector(launchClickedInspectionModel(_:))
+            modelList.returnAction = #selector(launchSelectedInspectionModel(_:))
+            modelList.setAccessibilityLabel("Models")
+            let modelScroll = NSScrollView()
+            modelScroll.borderType = .bezelBorder
+            modelScroll.hasVerticalScroller = true
+            modelScroll.documentView = modelList
+            let modelHelp = NSTextField(labelWithString: "Models — click or press Return to launch")
+            let bottom = NSStackView(views: [modelHelp, modelScroll, server, settings, footer])
+            bottom.orientation = .vertical
+            bottom.alignment = .leading
+            bottom.spacing = 8
 
             if let text = readout.documentView as? NSTextView {
                 text.isEditable = false
@@ -1214,28 +1224,87 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             readout.hasVerticalScroller = true
             readout.borderType = .bezelBorder
-            let buttons = NSStackView(views: [endpoint, model, close])
-            buttons.spacing = 8
             let content = panel.contentView!
-            for view in [settings, readout, buttons] {
+            for view in [chat, refresh, readout, bottom] {
                 view.translatesAutoresizingMaskIntoConstraints = false
                 content.addSubview(view)
             }
             NSLayoutConstraint.activate([
-                settings.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
-                settings.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
-                settings.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor, constant: -12),
-                readout.topAnchor.constraint(equalTo: settings.bottomAnchor, constant: 10),
-                readout.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
-                readout.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
-                readout.bottomAnchor.constraint(equalTo: buttons.topAnchor, constant: -12),
-                buttons.centerXAnchor.constraint(equalTo: content.centerXAnchor),
-                buttons.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12),
+                chat.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
+                chat.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+                chat.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
+                refresh.topAnchor.constraint(equalTo: chat.bottomAnchor, constant: 8),
+                refresh.leadingAnchor.constraint(equalTo: chat.leadingAnchor),
+                readout.topAnchor.constraint(equalTo: refresh.bottomAnchor, constant: 8),
+                readout.leadingAnchor.constraint(equalTo: chat.leadingAnchor),
+                readout.trailingAnchor.constraint(equalTo: chat.trailingAnchor),
+                readout.bottomAnchor.constraint(equalTo: bottom.topAnchor, constant: -8),
+                bottom.leadingAnchor.constraint(equalTo: chat.leadingAnchor),
+                bottom.trailingAnchor.constraint(equalTo: chat.trailingAnchor),
+                bottom.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12),
+                modelScroll.widthAnchor.constraint(equalTo: bottom.widthAnchor),
+                modelScroll.heightAnchor.constraint(equalToConstant: 96),
             ])
-            let keyViews: [NSView] = [editHost, resetHost, editPort, resetPort] + pickers + [revert, more, endpoint, model, close]
+            let settingKeys: [NSView] = [editHost, resetHost, editPort, resetPort] + pickers + [revert, more]
+            let keyViews = refresh.arrangedSubviews + [modelList] + server.arrangedSubviews + settingKeys + footer.arrangedSubviews
             for (view, next) in zip(keyViews, keyViews.dropFirst()) { view.nextKeyView = next }
-            close.nextKeyView = editHost
-            panel.initialFirstResponder = editHost
+            close.nextKeyView = keyViews.first
+            panel.initialFirstResponder = modelList
+        }
+
+        func windowDidResignKey(_ notification: Notification) { dismissUnlessEditing() }
+
+        func dismissUnlessEditing() {
+            if !editing && panel.isVisible { panel.orderOut(nil) }
+        }
+
+        func numberOfRows(in tableView: NSTableView) -> Int { modelItems.count }
+
+        func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
+            modelItem(at: row)?.action != nil
+        }
+
+        func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+            let cell = NSTextField(labelWithString: "")
+            cell.lineBreakMode = .byTruncatingMiddle
+            updateModelCell(cell, from: modelItems[row])
+            return cell
+        }
+
+        private func updateModelCell(_ cell: NSTextField, from item: NSMenuItem) {
+            if cell.stringValue != item.title { cell.stringValue = item.title }
+            cell.textColor = item.isEnabled ? .labelColor : .secondaryLabelColor
+        }
+
+        private func modelFile(_ item: NSMenuItem) -> String? { item.representedObject as? String }
+
+        func modelItem(at row: Int) -> NSMenuItem? {
+            modelItems.indices.contains(row) ? modelItems[row] : nil
+        }
+
+        private func updateModels(from snapshot: NSMenu) {
+            let items = snapshot.items.drop(while: { !$0.isSeparatorItem }).dropFirst().prefix { !$0.isSeparatorItem }
+            // Labels, checkmarks and enabled state are not structural changes.
+            // In particular do not reload the table or reselect on poll publication.
+            if items.count == modelItems.count &&
+                zip(items, modelItems).allSatisfy({ modelFile($0.0) == modelFile($0.1) }) {
+                for (row, item) in items.enumerated()
+                    where item.title != modelItems[row].title || item.isEnabled != modelItems[row].isEnabled {
+                    modelItems[row] = item
+                    if let cell = modelList.view(atColumn: 0, row: row, makeIfNecessary: false) as? NSTextField {
+                        updateModelCell(cell, from: item)
+                    }
+                }
+            } else {
+                let selectedFile = modelItem(at: modelList.selectedRow).flatMap(modelFile)
+                modelItems = Array(items)
+                modelList.reloadData()
+                if let selectedFile, let row = modelItems.firstIndex(where: { modelFile($0) == selectedFile }) {
+                    if modelList.selectedRow != row {
+                        modelList.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                    }
+                } else { modelList.deselectAll(nil) }
+            }
         }
 
         private func group(_ title: String) -> NSMenuItem? {
@@ -1249,8 +1318,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return item
         }
 
-        func update(from snapshot: NSMenu) {
-            advanced = snapshot.item(withTitle: AppDelegate.advancedTitle)?.submenu
+        func update(from snapshot: NSMenu, chatStatus: String) {
+            self.snapshot = snapshot
+            if chat.stringValue != chatStatus { chat.stringValue = chatStatus }
+            updateModels(from: snapshot)
             let hostItem = group(Self.hostTitle), portItem = group(Self.portTitle)
             if let title = hostItem?.title, host.stringValue != title { host.stringValue = title }
             if let title = portItem?.title, port.stringValue != title { port.stringValue = title }
@@ -1273,7 +1344,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
             if let text = readout.documentView as? NSTextView {
                 var lines = snapshot.items.prefix { !$0.isSeparatorItem }.map(\.title)
-                if let metrics = AppDelegate.ownedMetrics(in: snapshot) { lines += metrics.items.map(\.title) }
+                if let metrics = advanced?.item(withTitle: AppDelegate.metricsTitle)?.submenu {
+                    lines += metrics.items.map(\.title)
+                }
                 lines.append("")
                 for item in [hostItem, portItem] {
                     if let items = item?.submenu?.items { lines += items.filter { $0.action == nil }.map(\.title) }
@@ -1284,18 +1357,33 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let value = lines.joined(separator: "\n")
                 if text.string != value { text.string = value }
             }
-            endpointItem = snapshot.item(withTitle: CopyKind.apiEndpoint.title)
-            modelItem = snapshot.item(withTitle: CopyKind.modelID.title)
-            endpoint.isEnabled = endpointItem?.isEnabled == true
-            model.isEnabled = modelItem?.isEnabled == true
+            for button in actionButtons {
+                guard let item = actionItem(named: button.title) else { continue }
+                if button.isEnabled != item.isEnabled { button.isEnabled = item.isEnabled }
+                if button.keyEquivalent != item.keyEquivalent {
+                    button.keyEquivalent = item.keyEquivalent
+                    button.keyEquivalentModifierMask = item.keyEquivalentModifierMask
+                }
+            }
         }
 
-        func copyItem(for sender: NSButton) -> NSMenuItem? {
-            sender === endpoint ? endpointItem : modelItem
-        }
+        func actionItem(named title: String) -> NSMenuItem? { snapshot?.item(withTitle: title) }
     }
 
-    func sa(_ t: String, _ m: String) { DispatchQueue.main.async { let a = NSAlert(); a.messageText = t; a.informativeText = m; a.runModal() } }
+    private func runAlert(_ alert: NSAlert) -> NSApplication.ModalResponse {
+        let surface = inspection
+        let wasEditing = surface?.editing == true
+        surface?.editing = true
+        defer { surface?.editing = wasEditing }
+        return alert.runModal()
+    }
+
+    func sa(_ t: String, _ m: String) {
+        DispatchQueue.main.async {
+            let a = NSAlert(); a.messageText = t; a.informativeText = m
+            _ = self.runAlert(a)
+        }
+    }
 }
 
 #if !MENU_TEST

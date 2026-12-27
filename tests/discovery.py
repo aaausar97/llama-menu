@@ -63,7 +63,7 @@ def menu_observability():
         home.mkdir(mode=0o700)
         with bound() as spare:
             port = spare.getsockname()[1]
-        fixture = dict(os.environ, HOME=str(home), LLAMA_MODELS_DIR=str(root),
+        fixture = dict(os.environ, HOME=str(home), CFFIXED_USER_HOME=str(home), LLAMA_MODELS_DIR=str(root),
                        LLAMA_SERVER_BIN=str(root / 'llama-server'), LLAMA_SERVER_HOST='127.0.0.1',
                        LLAMA_SERVER_PORT=str(port), MENU_FIXTURE='1',
                        METRICS_FILE=str(metrics), MODELS_FILE=str(models), FIXTURE_PIDS='',
@@ -90,21 +90,23 @@ def menu_observability():
 
 def owned_direct(hosts, port):
     results = []
-    (root / 'fixture.gguf').touch()
     for host in hosts:
         with bound(port, host):
             pass
         home = root / host
         home.mkdir(mode=0o700)
         metrics, models, requests = home / 'metrics', home / 'models.json', home / 'requests'
+        ready = home / 'ready'
+        ready.touch()
+        (home / 'fixture.gguf').touch()
         models.write_text('{"data":[{"id":"direct-fixture"}]}')
         fixture = dict(os.environ, HOME=str(home), CFFIXED_USER_HOME=str(home),
-                       LLAMA_MODELS_DIR=str(root), LLAMA_SERVER_BIN=str(root / 'llama-server'),
+                       LLAMA_MODELS_DIR=str(home), LLAMA_SERVER_BIN=str(root / 'llama-server'),
                        LLAMA_SERVER_HOST=host, LLAMA_SERVER_PORT=str(port), FIXTURE_PIDS='',
                        MENU_FIXTURE='1', MENU_DIRECT_HOST=host, MENU_DIRECT_LOG=str(requests),
-                       METRICS_FILE=str(metrics), MODELS_FILE=str(models),
+                       METRICS_FILE=str(metrics), MODELS_FILE=str(models), READY_GATE=str(ready),
                        MENU_METRICS_STATUS=str(home / 'metrics-status'), PATH='/usr/bin:/bin')
-        for name in ('READY_GATE', 'BLOCK_PROOF', 'AUTH_VIOLATION', 'CLOSE_AFTER'):
+        for name in ('BLOCK_PROOF', 'AUTH_VIOLATION', 'CLOSE_AFTER'):
             fixture.pop(name, None)
         stop = threading.Event()
 
@@ -123,7 +125,7 @@ def owned_direct(hosts, port):
         producer.start()
         try:
             results.append(subprocess.run([root / 'menu-observability', 'direct'],
-                                          env=fixture, timeout=35).returncode)
+                                          env=fixture, timeout=48).returncode)
         finally:
             stop.set()
             producer.join()

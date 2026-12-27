@@ -16,6 +16,8 @@ xcrun swiftc -target "$target" -D PROBE_TEST -D MENU_TEST -o "$tmp/menu-observab
     llama-menu.swift tests/MenuObservability.swift -framework Cocoa
 if [[ ${1:-} == --build-only ]]; then exit 0; fi
 profile='(version 1)(allow default)(deny network*)(deny signal)
+    (deny mach-lookup (global-name "com.apple.cfprefsd.agent")
+                      (global-name "com.apple.cfprefsd.daemon"))
     (allow signal (target self) (target children))
     (allow network-bind network-inbound (local tcp "localhost:*"))
     (allow network-outbound (remote tcp "localhost:*"))'
@@ -33,9 +35,7 @@ with socket.socket() as s:
     print(s.getsockname()[1])' "$host")
     profile="$profile
         (allow network-bind network-inbound (local tcp \"*:$port\"))
-        (allow network-outbound (remote tcp \"*:$port\"))
-        (deny mach-lookup (global-name \"com.apple.cfprefsd.agent\")
-                          (global-name \"com.apple.cfprefsd.daemon\"))"
+        (allow network-outbound (remote tcp \"*:$port\"))"
     set -- "$@" "$port"
 fi
 /usr/bin/sandbox-exec -p "$profile" /usr/bin/python3 tests/discovery.py "$tmp" "$@"

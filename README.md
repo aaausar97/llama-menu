@@ -13,7 +13,7 @@ Running local LLMs on macOS shouldn't be complicated. **llama-menu** gives you t
 - Uses **zero background resources** when idle (no daemon, no process)
 - Gives you **direct control** over llama.cpp launch flags, with one explicitly selected bind address
 - **Auto-swaps models** seamlessly — agents like Pi, Claude Code, and Hermes keep working when you switch
-- Scans `~/.models/` automatically when you open the status panel — drop in a `.gguf` file to add a model
+- Scans `~/.models/` automatically when you open the menu bar dropdown — drop in a `.gguf` file to add a model
 - Applies **Apple Silicon optimizations** out of the box (Flash Attention, KV cache quantization, wired memory)
 - Shows **live performance metrics** — token throughput, generation speed, and more
 
@@ -30,9 +30,9 @@ Running local LLMs on macOS shouldn't be complicated. **llama-menu** gives you t
 
 ## Features
 
-- 🤖 Menu bar icon opens one native panel with live model status, generation speed and idle time
+- 🤖 Menu bar icon opens an attached dropdown with live model status, generation speed and idle time
 - **Zero-config model management** — just drop `.gguf` files into `~/.models/`
-- **One-click model switching** — click a model in the panel, or select it and press Return
+- **One-click model switching** — click a model in the dropdown, or select it and press Return
 - **Live performance metrics** — token throughput and counts for the app’s server or one verified external listener
 - **Seamless agent integration** — Pi, Claude Code, and other agents keep working when you swap models (inspired by llama-swap)
 - **Context Size** (4K–128K) and **KV Cache Type** (F16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL) controls
@@ -51,15 +51,14 @@ Running local LLMs on macOS shouldn't be complicated. **llama-menu** gives you t
 - Server does NOT auto-start on launch — you control when models load
 - Auto-unloads model from RAM after 3 minutes of idle time
 
-## Status Panel
+## Status Dropdown
 
 ```
-Settings & Inspection
 Web chat: http://127.0.0.1:11434 — server ready
 [Refresh Server] [Refresh Chat] [Open Web Chat]
 
 ● Qwen3.5-9B-Q4_K_M.gguf ~33 tok/s
-This app  PID: 1234  127.0.0.1:11434 — ready
+This app · 127.0.0.1:11434
 Gen: 33 tok/s
 
 Models
@@ -67,12 +66,8 @@ Qwen3.5-9B-Q4_K_M.gguf (5.3 GB) ✓
 gemma-4-12B-it-Q4_K_M.gguf (7.1 GB)
 [Start Server] [Stop Server] [Restart Server] [Unload Model]
 
-Server Host: 127.0.0.1 [Edit…] [Reset]
-Server Port: 11434     [Edit…] [Reset]
-Context Size · KV Cache · Batch Size · Parallel Slots · Workload Presets
-[Revert Model Tuning to Fallback] [More Settings]
-
-[Copy API Endpoint (/v1)] [Copy Advertised Model ID] [Quit] [Close]
+[Copy API Endpoint (/v1)] [Copy Advertised Model ID] [Quit]
+[Settings & Inspection…]
 ```
 
 ## Requirements
@@ -185,21 +180,24 @@ When you switch models in the menu bar, the next agent request uses the new mode
 
 llama-menu displays the latest performance data from the selected listener:
 
-**Status line** (at the top of the panel readout):
+**Status line** (at the top of the dropdown readout):
 - `● ModelName ~33 tok/s` — actively generating tokens
 - `● ModelName reading...` — processing prompt
 - `● ModelName idle 3m` — loaded but idle
 - `● ModelName loading...` — server starting
-- `○ Stopped` — no server
+- `○ Stopped` — no server detected
+- `Started outside llama-menu · read-only` — a `llama-server` process was detected that the app did not start
 
-**Metrics readout** (live in **Settings & Inspection**, with the listener identity beside the measurements):
+**Metrics readout** (live in the dropdown and **Settings & Inspection**, with listener identity beside the measurements):
 - `Gen: 33 tok/s` — generation throughput
 - `Prompt: 120 tok/s` — prompt processing throughput
 - `Prompt total` and `Generated` — prompt and generated token totals since the server's last reset
 - `Processing` and `Queued` — active processing and deferred requests, when reported
 - `Decodes` — total decode iterations, when reported
 
-The app checks readiness every 5 seconds (more often while its server is starting). Rows show **This app** or **External (read-only)**, with PID, observed address and readiness. If the app has no running server, it samples one verified numeric loopback listener, including a wildcard that covers loopback. It does not sample process-only or unverified endpoints, or choose between multiple eligible or overlapping listeners. The app never takes control of an external server.
+The app checks readiness every 5 seconds (more often while its server is starting). The compact dropdown shows **This app** for the managed server and shows the read-only status only when it detects a separate `llama-server` process. An occupied or unknown configured endpoint alone is not evidence of another `llama-server`. For PID, listener, and diagnostic details, open **Settings & Inspection**.
+
+If the app has no managed server, it samples one verified numeric loopback listener, including a wildcard that covers loopback. It does not sample process-only or unverified endpoints, or choose between multiple eligible or overlapping listeners. An independently started `llama-server` bound only to a non-loopback address can still show **No verified loopback listener**. It remains read-only and intentionally unsampled, even if another machine can reach it.
 
 External telemetry uses anonymous, read-only GETs without redirects. The menu can show a single printable ID from the current public `/v1/models` response and any public measurements even if readiness or another route is unavailable. Long IDs are shortened with an ellipsis in the menu, not when copied. A gateway's authenticated startup snapshot is used only for its copy action, not for the live readout. Copy still requires a ready listener and rechecks its identity. If `/metrics` is disabled or missing, add `--metrics` the next time you launch the server manually. If it requires authentication, `--metrics` is not a substitute for credentials, and the menu does not reuse a key.
 
@@ -212,13 +210,15 @@ Checks don't overlap. Missing measurements are not zero, but a reported zero is 
 - **Reading**: `● ModelName reading...` — processing prompt input
 - **Ready**: `● ModelName idle 3m` — loaded, waiting for requests
 - **Loading**: `● ModelName loading...` — server starting up
-- **Stopped**: `○ Stopped` — click a model to start
+- **Stopped**: `○ Stopped` — no server detected; click a model to start when the endpoint is free
 
 ### Settings & Inspection
 
-Click the menu bar icon to open **Settings & Inspection**. Model actions, refreshes and preference changes keep the same panel open. Host and Port each have **Edit** and **Reset** buttons. Model tuning choices are directly below them; memory, priority, flash attention, speculative decoding, sampling, Custom Flags and Reset to Defaults are under **More Settings**. Use Tab to move between controls and the arrow keys and Return in the model list. Click away, press Escape, or choose **Close** to dismiss the panel; **Quit** exits the app and stops its managed server.
+Click the menu bar icon to open the dropdown. Refresh the server or chat readiness and switch models without closing it. Only **Open Web Chat** opens your browser. Use Tab to move between controls, Up/Down to select a model, and Return to launch it. Click away, click the icon again, or press Escape to dismiss the dropdown. **Quit** exits the app and stops its managed server.
 
-### Quick Settings
+Choose **Settings & Inspection…** to close the dropdown and open the settings window. Host and Port each have **Edit** and **Reset** buttons, with model tuning directly below them. Memory, priority, flash attention, speculative decoding, sampling, Custom Flags and Reset to Defaults are under **More Settings**.
+
+### Model Tuning and Settings
 - **Context Size** — pick 4K, 8K, 16K (default), 32K, 64K, 128K
 - **KV Cache** — pick F16, Q8_0 (default), Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL
 - **Batch Size** — pick 512, 1024, 2048 (default), or 4096 for the selected model.
@@ -249,6 +249,8 @@ Click the menu bar icon to open **Settings & Inspection**. Model actions, refres
 Saving leaves the running server and copy address unchanged. Choose a model or **Start Server** if stopped, or choose **Restart Server** to apply the saved address and port. Switching models while running keeps the previously applied Host/Port preferences. If the new address is unavailable or its port is occupied (including by a wildcard listener), the app normally refuses before stopping the current server. If it has to reuse its own socket, it checks ownership before stopping and checks for conflicts again after the child exits.
 
 **Binding is not authentication; HTTP is not TLS.** Only use a non-loopback address on a network you trust and restrict access separately. Selecting a Host doesn't configure Tailscale, HTTPS, or access policy.
+
+A remote caller using a menu-owned server's exact non-loopback bind does not change its ownership. It still appears as **This app** and uses the same metrics display and server-reported counters as a managed loopback bind. The counters describe work on the server, not where callers connect from.
 
 **Upgrading from the draft GUI Tailnet feature:** The new app does not clean up legacy Serve routes or port reservations. If you previously shared a server, arrange cleanup separately and independently verify that the old route is gone and the reservation is released before reusing the endpoint.
 
@@ -489,7 +491,7 @@ bash tests/check.sh --offline    # both builds and offline fixtures, always via 
 
 Set `TMPDIR` to a physical, existing scratch parent before running checks. The normal suite uses ephemeral loopback sockets. For socket-free checks, `bash tests/check.sh --offline` (equivalently `bash tests/tailnet.sh --check`) enters the same bounded sandbox as `bash tests/tailnet.sh --menu-endpoint`, `bash tests/tailnet.sh --gateway`, and `bash tests/tailnet.sh --bundle-rebuild`. The sandbox denies network and Mach lookup, restricts signals to self and children, blocks host home data outside the checkout and scratch, and confines writes to scratch. Offline checks build both release binaries and the integration helpers, without running socket fixtures, Tailscale, Caddy, real llama-server, or Keychain operations. The menu endpoint fixture injects address availability and socket observations; it doesn't establish live binding or reachability.
 
-`bash tests/discovery.sh --menu-only` runs the headless AppKit fixtures with an authenticated GUI launch and a separate read-only CLI launch. They use fake loopback servers, an injected test key, isolated preferences and a recording copy sink, not a live model, Keychain or the system clipboard. `bash tests/discovery.sh --owned-direct <assigned-IPv4>` also exercises the native status panel with exact-bound fixtures on loopback and that local IPv4, using programmatic AppKit actions, key events and an event-tracking run-loop mode. It does not post desktop input, open a browser, or verify network reachability from another machine.
+`bash tests/discovery.sh --menu-only` runs the headless AppKit fixtures with an authenticated GUI launch and a separate read-only CLI launch. They use fake loopback servers, an injected test key, isolated preferences and a recording copy sink, not a live model, Keychain or the system clipboard. `bash tests/discovery.sh --owned-direct <assigned-IPv4>` requires an explicit IPv4 assigned to this Mac. It exercises the attached dropdown and explicit settings window with exact-bound fixtures on loopback and that IPv4. It uses programmatic AppKit actions and responder events, including a simulated event-tracking run-loop mode. Both fixtures are local; they do not post desktop input, open a browser, or demonstrate traffic from a second Mac.
 
 **Logged-in debugger smoke test (disposable macOS VM only):** In a disconnected VM, log in to a fresh local test account with an empty home, no models, no Tailscale or Caddy, and no backend key. In a source copy in that VM (not a shared host directory), build and verify the local bundle, then run its executable from that account's GUI Terminal or attach a debugger to it:
 
@@ -503,7 +505,7 @@ env -i HOME="$HOME" PATH=/usr/bin:/bin TMPDIR="$scratch" \
     "$scratch/build/llama-menu.app/Contents/MacOS/llama-menu"
 ```
 
-Click the status icon to open **Settings & Inspection**. Verify that **Server Host** is `127.0.0.1`, **Server Port** is `11434` (overridden to `49181` for the next launch), and no server is running. Use both refresh buttons in succession; neither should dismiss the panel or open a browser. Tab through the controls, open **More Settings**, and edit Host and Port in succession. Check that invalid Host input can be corrected without losing the panel. Verify that clicking away, **Close**, and Escape dismiss the panel, that valid edits persist when reopening the app, and that **Quit** exits. The fixtures and bundle signature do not establish logged-in pointer/menu interaction or network reachability.
+Click the status icon and verify the dropdown is attached to the icon and no settings window opens. Use both refresh buttons in succession; neither should dismiss it or open a browser. Tab through the controls, and verify that clicking away, clicking the status icon again, and pressing Escape each dismiss the dropdown without reopening it. Then choose **Settings & Inspection…** explicitly. Verify that **Server Host** is `127.0.0.1`, **Server Port** is `11434` (overridden to `49181` for the next launch), and no server is running. Open **More Settings** and edit Host and Port in succession. Check that invalid Host input can be corrected without losing the window, valid edits persist, **Close** and Escape dismiss settings, and **Quit** exits. The fixtures and bundle signature do not establish logged-in pointer/menu interaction or network reachability.
 
 ### llama.cpp response assumptions
 

@@ -2,6 +2,14 @@
 
 Keep the newest five dated entries here. See [README.md](README.md) for setup and checks.
 
+## 2026-12-27 — t_187bc8e1 (attached status dropdown)
+
+- The menu bar icon opens a transient dropdown. Refreshes, model launches and copies stay there with live metrics; Host/Port and tuning remain in the explicit **Settings & Inspection…** window.
+- The dropdown shows **Started outside llama-menu · read-only** only for a detected separate `llama-server`. A generic port conflict or unknown endpoint gets a neutral status. A detected process without a verified loopback listener stays read-only and is not sampled. **Settings & Inspection** retains detailed diagnostics.
+- Ownership regression RED: `bash tests/tailnet.sh --menu-endpoint` exited 1 on legacy external labels and false external telemetry for generic occupied/unknown endpoints. Coverage also checks stopped state, verified external telemetry, process-only and non-loopback observations, exit/stale clearance, and collision/copy protection.
+- GREEN: `bash tests/discovery.sh --owned-direct 10.0.0.48` exited 0 on loopback and the assigned IPv4. It checks in-place metrics, keyboard focus/selection, refreshes, copies, dismissal, and that only the explicit settings action opens the inspection window. Both are local AppKit fixtures with a local anchor host and programmatic dispatch, not second-Mac traffic or a logged-in visual check. No desktop input, browser or live service was used.
+- `bash tests/discovery.sh`, `bash tests/check.sh --offline`, `bash tests/tailnet.sh --menu-endpoint`, `bash tests/tailnet.sh --bundle-rebuild`, and `git diff --check` exited 0. `bash tests/discovery.sh --owned-direct` without the required IPv4 exited 2 with usage.
+
 ## 2026-12-26 — Primary status panel
 
 - Clicking the status icon now opens one persistent **Settings & Inspection** panel. **Refresh Server** checks readiness and rescans models; **Refresh Chat** checks server readiness for the displayed URL without opening it. The separate **Open Web Chat** action is unchanged.
@@ -28,7 +36,3 @@ Keep the newest five dated entries here. See [README.md](README.md) for setup an
 - Unified generated-launch tuning, menu edits, and Custom Flags editor seeding around the same persisted per-model tuning source. Revert now removes only the selected model profile, then reloads that model via `GUISettings.load(for:..., defaults:...)`, preserving the displayed legacy batch fallback.
 - Added a focused regression in `MenuTests` for: revert to fallback + legacy batch `512` + context-only edit must persist `512` (not hardcoded `2048`), and kept model-tuning unavailable messaging prioritized to the Custom Flags hint whenever Custom Flags are set.
 - Offline RED was `context-only edit after revert lost displayed legacy batch fallback`; final GREEN: `tests/check.sh --offline` and `tests/tailnet.sh --gateway` exited 0.
-
-## 2026-12-20 — t_d3f4cffc
-
-- Introduced the GUI Server Port preference and port-only reset. Sandbox RED: `tests/check.sh --offline` failed at “saved GUI port selected in generated launch”; GREEN: `tests/check.sh --offline` and `tests/tailnet.sh --gateway` exited 0.

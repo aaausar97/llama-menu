@@ -1,5 +1,9 @@
 #!/bin/bash
 set -eu
+if [[ ${1:-} == --owned-direct && $# -ne 2 ]]; then
+    echo 'Usage: bash tests/discovery.sh --owned-direct <assigned-IPv4>' >&2
+    exit 2
+fi
 unset LLAMA_SERVER_ALLOW_REMOTE
 tmp=$(mktemp -d "${TMPDIR:?}/llama-discovery.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
@@ -22,7 +26,6 @@ profile='(version 1)(allow default)(deny network*)(deny signal)
     (allow network-bind network-inbound (local tcp "localhost:*"))
     (allow network-outbound (remote tcp "localhost:*"))'
 if [[ ${1:-} == --owned-direct ]]; then
-    [[ $# == 2 ]]
     host=$2
     # Profile literals are numeric IPv4 only, and the runner requires an exact local bind.
     [[ $host =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]

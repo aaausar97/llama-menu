@@ -4,9 +4,17 @@ import Cocoa
 import Foundation
 
 @MainActor
-class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDelegate {
     var statusItem: NSStatusItem!
-    private var inspection: SettingsInspection?
+    private var inspection: StatusSurface?
+    private var dropdown: StatusSurface?
+    private lazy var statusPopover: NSPopover = {
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.animates = false
+        popover.delegate = self
+        return popover
+    }()
     private typealias ModelFile = (file: String, size: Int64)
     private var modelFiles: (models: [ModelFile], drafts: [ModelFile])?
     private static let advancedTitle = "Advanced Settings"
@@ -14,7 +22,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var child: OwnedChild?
     private var changing = false
     private var blockedEndpoint: Bind?
-    private var endpointRows: [String] = []
+    private var externalRows: [String] = []
+    private var ownedRows: [String] = []
     private var idleFallback: (target: Bind, health: Health)?
     private var preflight: Task<Void, Never>?
     var currentModel: String = ""
@@ -118,7 +127,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.button?.font = NSFont.systemFont(ofSize: 14)
         statusItem.button?.setAccessibilityLabel("llama-menu")
         statusItem.button?.target = self
-        statusItem.button?.action = #selector(toggleInspection)
+        statusItem.button?.action = #selector(toggleDropdown)
         checkHealth()
         let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.checkHealth() }
@@ -129,8 +138,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // ─── MENU ────────────────────────────────────────────────────────────────────
 
     @objc func updateMenu() {
-        guard let inspection, inspection.panel.isVisible else { return }
-        inspection.update(from: makeMenu(), chatStatus: chatStatus)
+        let visibleDropdown = dropdown != nil && statusPopover.isShown ? dropdown : nil
+        let visibleInspection = inspection?.panel?.isVisible == true ? inspection : nil
+        guard visibleDropdown != nil || visibleInspection != nil else { return }
+        let status = chatStatus
+        visibleDropdown?.update(from: makeDropdownMenu(), chatStatus: status)
+        visibleInspection?.update(from: makeMenu(), chatStatus: status)
     }
 
     private var chatStatus: String {
@@ -145,20 +158,64 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return "Web chat: \(serverURL) — \(state)"
     }
 
-    @objc private func toggleInspection() {
-        if let inspection, inspection.panel.isVisible {
-            inspection.dismissUnlessEditing()
+    @objc private func toggleDropdown() {
+        if statusPopover.isShown {
+            statusPopover.close()
             return
         }
-        let surface = inspection ?? SettingsInspection(target: self)
+        guard let button = statusItem.button, let anchor = button.window else { return }
+        let surface: StatusSurface
+        if let dropdown {
+            surface = dropdown
+        } else {
+            surface = StatusSurface(target: self, isInspection: false)
+            dropdown = surface
+            let controller = DropdownController()
+            controller.popover = statusPopover
+            controller.view = surface.content
+            statusPopover.contentViewController = controller
+            statusPopover.contentSize = surface.content.frame.size
+        }
+        modelFiles = scanModelFiles()
+        surface.update(from: makeDropdownMenu(), chatStatus: chatStatus)
+        statusPopover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        if statusPopover.isShown {
+            NotificationCenter.default.addObserver(self, selector: #selector(dropdownAnchorWillClose(_:)),
+                                                   name: NSWindow.willCloseNotification, object: anchor)
+            surface.focusModels()
+        }
+    }
+
+    @objc private func dropdownAnchorWillClose(_ notification: Notification) {
+        statusPopover.close()
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        NotificationCenter.default.removeObserver(self, name: NSWindow.willCloseNotification, object: nil)
+    }
+
+    func popoverShouldClose(_ popover: NSPopover) -> Bool {
+        // Let the status button's own action close it. If the transient
+        // popover consumes this as an outside click first, mouse-up reopens it.
+        guard let event = NSApp.currentEvent,
+              event.type == .leftMouseDown || event.type == .leftMouseUp,
+              let button = statusItem.button, let window = button.window else { return true }
+        let point = event.window?.convertPoint(toScreen: event.locationInWindow) ?? event.locationInWindow
+        return !button.bounds.contains(button.convert(window.convertPoint(fromScreen: point), from: nil))
+    }
+
+    @objc private func openInspection() {
+        statusPopover.close()
+        let surface = inspection ?? StatusSurface(target: self, isInspection: true)
         inspection = surface
         modelFiles = scanModelFiles()
         surface.update(from: makeMenu(), chatStatus: chatStatus)
         if NSApp.isRunning { NSApp.activate() }
-        surface.panel.makeKeyAndOrderFront(nil)
+        surface.panel?.makeKeyAndOrderFront(nil)
     }
 
     func applicationDidResignActive(_ notification: Notification) {
+        if dropdown != nil { statusPopover.close() }
         inspection?.dismissUnlessEditing()
     }
 
@@ -166,32 +223,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard menu === inspection?.more.menu else { return }
         let advanced = makeAdvancedMenu(configured: configuredEndpoint, metrics: nil, drafts: modelFiles?.drafts ?? [])
         let actions = advanced.items.filter { item in
-            if let submenu = item.submenu { return !SettingsInspection.directGroups.contains(submenu.title) }
+            if let submenu = item.submenu { return !StatusSurface.directGroups.contains(submenu.title) }
             return item.action != nil && item.action != #selector(revertModelTuning)
         }
         advanced.removeAllItems()
-        menu.items = [NSMenuItem(title: SettingsInspection.moreTitle, action: nil, keyEquivalent: "")] + actions
+        menu.items = [NSMenuItem(title: StatusSurface.moreTitle, action: nil, keyEquivalent: "")] + actions
     }
 
     @objc private func chooseInspectionSetting(_ control: NSSegmentedControl) {
         guard let item = inspection?.settingItem(for: control), let action = item.action else { return }
         NSApp.sendAction(action, to: item.target, from: item)
-    }
-
-    @objc private func performInspectionAction(_ sender: NSButton) {
-        if let item = inspection?.actionItem(named: sender.title) { dispatch(item) }
-    }
-
-    @objc private func launchClickedInspectionModel(_ sender: NSTableView) {
-        launchInspectionModel(at: sender.clickedRow)
-    }
-
-    @objc private func launchSelectedInspectionModel(_ sender: NSTableView) {
-        launchInspectionModel(at: sender.selectedRow)
-    }
-
-    private func launchInspectionModel(at row: Int) {
-        if let item = inspection?.modelItem(at: row) { dispatch(item) }
     }
 
     private func dispatch(_ item: NSMenuItem) {
@@ -205,7 +246,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return canReplace && (isRunning || blockedEndpoint != endpoint)
     }
 
-    func makeMenu() -> NSMenu {
+    func makeDropdownMenu() -> NSMenu { makeMenu(compact: true) }
+
+    func makeMenu() -> NSMenu { makeMenu(compact: false) }
+
+    private func makeMenu(compact: Bool) -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
         let files = modelFiles ?? scanModelFiles()
@@ -216,11 +261,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let canSwitchModel = customFlags.isEmpty && !isRunning ? canLaunch :
             self.canLaunch(to: try? LaunchCore.guiEndpoint(switchSettings, environment: launchEnvironment).endpoint)
         let metrics = observation.metrics()
-        var endpointRows = self.endpointRows
-        if !isRunning, let idleFallback, idleFallback.target == next?.endpoint,
-           let title = Inventory(fallback: idleFallback.health).fallbackTitle(at: idleFallback.target) {
-            endpointRows.append(title)
+        let externalStatus = externalRows.isEmpty ? nil : "Started outside llama-menu · read-only"
+        let fallback = !isRunning && idleFallback?.target == next?.endpoint ? idleFallback : nil
+        let fallbackStatus: String?
+        if let fallback, fallback.health.endpoint != .unavailable {
+            if compact {
+                let state = fallback.health.endpoint == .occupied ? "occupied" : "status unknown"
+                fallbackStatus = "Endpoint \(fallback.target) \(state)"
+            } else {
+                fallbackStatus = Inventory(fallback: fallback.health).fallbackTitle(at: fallback.target)
+            }
+        } else {
+            fallbackStatus = nil
         }
+        let endpointStatus = compact ? externalStatus ?? fallbackStatus : externalRows.first ?? fallbackStatus
 
         // Status — concise, fits in menu bar
         let statusTitle: String
@@ -230,8 +284,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             statusTitle = "Checking endpoint..."
         } else if !isRunning, case .failure(let error) = configured {
             statusTitle = error.localizedDescription
-        } else if !isRunning && !endpointRows.isEmpty {
-            statusTitle = endpointRows[0]
+        } else if !isRunning, let endpointStatus {
+            statusTitle = endpointStatus
         } else if modelLoaded {
             if let rate = metrics.live?.generationRate, rate > 0 {
                 statusTitle = String(format: "● %@ ~%.0f tok/s", currentModel, rate)
@@ -246,35 +300,54 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let status = lastHealth?.message ??
                 (ownedCredential == nil ? "checking readiness" : ProbeError.backendAuthenticationNotVerified.message)
             statusTitle = "● \(currentModel) \(status)..."
-        } else if polling != nil && idleFallback?.target != next?.endpoint {
+        } else if !compact && polling != nil && idleFallback?.target != next?.endpoint {
             statusTitle = "Checking endpoint..."
         } else {
             statusTitle = "○ Stopped"
         }
-        menu.addItem(NSMenuItem(title: statusTitle, action: nil, keyEquivalent: ""))
-        menu.items.first?.isEnabled = false
-        if ownedCredential != nil && modelLoaded {
-            menu.addItem(withTitle: "Auth: authenticated backend", action: nil, keyEquivalent: "").isEnabled = false
+        func addStatus(_ title: String) {
+            menu.addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
         }
-        let showingExternal = child == nil && !changing && !endpointRows.isEmpty
-        let selectedRow = showingExternal ? observation.choice.selection.map {
-            Inventory.Row(observation: $0.observation, health: observation.health).externalTitle
-        } : nil
-        for title in endpointRows {
-            if title != statusTitle {
-                menu.addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
+        addStatus(statusTitle)
+        let inspectingExternal = !isRunning && !changing && externalStatus != nil
+        let selection = inspectingExternal ? observation.choice.selection : nil
+        let legacyExternalReadout = !isRunning && !changing && (externalStatus != nil || fallbackStatus != nil)
+        if compact {
+            if let ownedEndpoint {
+                addStatus("This app · \(ownedEndpoint)")
+                addMeasurements(metrics, to: menu)
             }
-            if title == selectedRow { addExternalTelemetry(metrics, to: menu) }
-        }
-        if let child, !endpointRows.contains(where: { $0.hasPrefix("This app  ") }), let ownedEndpoint {
-            let status = child.stopping ? "stopping" : "checking readiness"
-            menu.addItem(withTitle: "This app  PID: \(child.pid)  \(ownedEndpoint) — \(status)",
-                         action: nil, keyEquivalent: "").isEnabled = false
-        }
-        if showingExternal && selectedRow == nil {
-            let reason = observation.choice == .ambiguous
-                ? "ambiguous listeners (multiple or overlapping sockets)" : "no verified loopback listener"
-            menu.addItem(withTitle: "Telemetry: \(reason)", action: nil, keyEquivalent: "").isEnabled = false
+            if let externalStatus {
+                if externalStatus != statusTitle { addStatus(externalStatus) }
+                if let selection {
+                    addStatus("\(selection.observation.address) — \(observation.health?.message ?? "unknown")")
+                    addExternalTelemetry(metrics, to: menu)
+                } else if inspectingExternal {
+                    addStatus(observation.choice == .ambiguous
+                              ? "Multiple or overlapping listeners" : "No verified loopback listener")
+                }
+            }
+            if let fallbackStatus, fallbackStatus != statusTitle { addStatus(fallbackStatus) }
+        } else {
+            if ownedCredential != nil && modelLoaded { addStatus("Auth: authenticated backend") }
+            let selectedRow = selection.map {
+                Inventory.Row(observation: $0.observation, health: observation.health).externalTitle
+            }
+            for title in externalRows {
+                if title != statusTitle { addStatus(title) }
+                if title == selectedRow { addExternalTelemetry(metrics, to: menu) }
+            }
+            for title in ownedRows { addStatus(title) }
+            if let fallbackStatus, fallbackStatus != statusTitle { addStatus(fallbackStatus) }
+            if let child, ownedRows.isEmpty, let ownedEndpoint {
+                let status = child.stopping ? "stopping" : "checking readiness"
+                addStatus("This app  PID: \(child.pid)  \(ownedEndpoint) — \(status)")
+            }
+            if legacyExternalReadout && selectedRow == nil {
+                let reason = observation.choice == .ambiguous
+                    ? "ambiguous listeners (multiple or overlapping sockets)" : "no verified loopback listener"
+                addStatus("Telemetry: \(reason)")
+            }
         }
         menu.addItem(NSMenuItem.separator())
 
@@ -291,12 +364,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
-        let ai = NSMenuItem(title: Self.advancedTitle, action: nil, keyEquivalent: "")
-        ai.submenu = makeAdvancedMenu(configured: configured, metrics: showingExternal ? nil : metrics, drafts: files.drafts)
-        menu.addItem(ai)
+        if !compact {
+            let ai = NSMenuItem(title: Self.advancedTitle, action: nil, keyEquivalent: "")
+            ai.submenu = makeAdvancedMenu(configured: configured, metrics: legacyExternalReadout ? nil : metrics, drafts: files.drafts)
+            menu.addItem(ai)
+            menu.addItem(NSMenuItem.separator())
+        }
 
         // Server control
-        menu.addItem(NSMenuItem.separator())
         let ul = NSMenuItem(title: "Unload Model", action: #selector(unload), keyEquivalent: "u"); ul.target = self; menu.addItem(ul)
         menu.addItem(NSMenuItem.separator())
         let s = NSMenuItem(title: "Start Server", action: #selector(startServer), keyEquivalent: "s"); s.target = self; menu.addItem(s)
@@ -702,7 +777,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     if child == nil {
                         if initial.endpoint == .occupied { blockedEndpoint = plan.endpoint }
                         idleFallback = (plan.endpoint, initial)
-                        endpointRows = []
+                        externalRows = []
                     }
                     let reason = initial.endpoint == .occupied ? "is occupied" : "could not be verified as free"
                     problem = "\(reason): \(initial.message)"
@@ -755,7 +830,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         polling = nil
         lastHealth = nil
         idleFallback = nil
-        endpointRows = []
+        externalRows = []
+        ownedRows = []
         observation = MenuObservation()
     }
 
@@ -804,7 +880,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let serverURL, let url = URL(string: serverURL) { NSWorkspace.shared.open(url) }
     }
     @objc func quitApp() {
-        inspection?.panel.close()
+        if dropdown != nil { statusPopover.close() }
+        inspection?.panel?.close()
         NSApp.terminate(nil)
     }
 
@@ -1039,7 +1116,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     let selected = authenticated && result != .ready ? .none : choice
                     let starting = child != nil && attempts > 1 && (result == nil || row?.health == .loading)
                     observation.observe(selected, health: result, starting: starting)
-                    endpointRows = titles + report.rows.filter { $0.observation.runtime == owner }.map {
+                    externalRows = titles
+                    ownedRows = report.rows.compactMap {
+                        guard $0.observation.runtime == owner else { return nil }
                         let health = authenticated ? ($0.observation == row?.observation ? result : nil) : $0.health
                         return "This app  \(Inventory.Row(observation: $0.observation, health: health).title)"
                     }
@@ -1079,7 +1158,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         if child == nil, let row, let index = titles.firstIndex(of: row.externalTitle) {
                             titles[index] = Inventory.Row(observation: row.observation, health: nil).externalTitle
                         }
-                        endpointRows = titles
+                        externalRows = titles
+                        ownedRows = []
                         lastHealth = key == nil ? nil : notVerified
                     }
                     updateMenu()
@@ -1096,10 +1176,59 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private final class DropdownController: NSViewController {
+        weak var popover: NSPopover?
+
+        override func cancelOperation(_ sender: Any?) { popover?.close() }
+    }
+
+    private static func handleDropdownKey(from view: NSView, event: NSEvent) -> Bool {
+        switch event.charactersIgnoringModifiers {
+        case "\u{1b}":
+            return view.tryToPerform(#selector(NSResponder.cancelOperation(_:)), with: view)
+        case "\t", "\u{19}":
+            let next = event.modifierFlags.contains(.shift) ? view.previousValidKeyView : view.nextValidKeyView
+            if let next { view.window?.makeFirstResponder(next) }
+            return true
+        default:
+            return false
+        }
+    }
+
+    private final class DropdownButton: NSButton {
+        // The dropdown has no text fields; keep its actions reachable by Tab
+        // even when system keyboard navigation is limited to text and lists.
+        override var canBecomeKeyView: Bool { isEnabled && !isHiddenOrHasHiddenAncestor }
+        override func keyDown(with event: NSEvent) {
+            if !AppDelegate.handleDropdownKey(from: self, event: event) { super.keyDown(with: event) }
+        }
+    }
+
     private final class ModelTable: NSTableView {
         var returnAction: Selector?
+        var isDropdown = false
+        private var pressedRow = -1
+
+        override func mouseDown(with event: NSEvent) {
+            guard isDropdown else { super.mouseDown(with: event); return }
+            pressedRow = -1
+            let row = row(at: convert(event.locationInWindow, from: nil))
+            guard event.clickCount == 1, row >= 0, delegate?.tableView?(self, shouldSelectRow: row) == true else { return }
+            window?.makeFirstResponder(self)
+            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            pressedRow = row
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            guard isDropdown else { super.mouseUp(with: event); return }
+            defer { pressedRow = -1 }
+            if pressedRow >= 0, pressedRow == selectedRow, pressedRow == row(at: convert(event.locationInWindow, from: nil)) {
+                sendAction(returnAction, to: target)
+            }
+        }
 
         override func keyDown(with event: NSEvent) {
+            if isDropdown && AppDelegate.handleDropdownKey(from: self, event: event) { return }
             switch event.charactersIgnoringModifiers {
             case "\r", "\u{3}":
                 if !event.isARepeat { sendAction(returnAction, to: target) }
@@ -1109,21 +1238,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @MainActor private final class SettingsInspection: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
+    @MainActor private final class StatusSurface: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
         private static let hostTitle = "Server Host"
         private static let portTitle = "Server Port"
         private static let tuningGroups = ["Context Size", "KV Cache", "Batch Size", "Parallel Slots", "Workload Presets"]
         static let directGroups = [hostTitle, portTitle] + tuningGroups
         static let moreTitle = "More Settings"
 
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 660, height: 708),
-                            styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        let content: NSView
+        let panel: NSPanel?
         var editing = false
-        let more = NSPopUpButton(frame: .zero, pullsDown: true)
-        private let host = NSTextField(labelWithString: "")
-        private let port = NSTextField(labelWithString: "")
-        private let revert = NSButton(title: "Revert Model Tuning to Fallback", target: nil, action: nil)
-        private let pickers: [NSSegmentedControl]
+        private weak var target: AppDelegate?
+        lazy var more = NSPopUpButton(frame: .zero, pullsDown: true)
+        private lazy var host = NSTextField(labelWithString: "")
+        private lazy var port = NSTextField(labelWithString: "")
+        private lazy var revert = NSButton(title: "Revert Model Tuning to Fallback", target: nil, action: nil)
+        private var pickers: [NSSegmentedControl] = []
         private let readout = NSTextView.scrollableTextView()
         private let chat = NSTextField(wrappingLabelWithString: "")
         private let modelList = ModelTable()
@@ -1132,7 +1262,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         private var snapshot: NSMenu?
         private var advanced: NSMenu? { snapshot?.item(withTitle: AppDelegate.advancedTitle)?.submenu }
 
-        init(target: AppDelegate) {
+        private func settingsControls(target: AppDelegate) -> (NSStackView, [NSView]) {
             pickers = Self.tuningGroups.map { title in
                 let control = NSSegmentedControl(frame: .zero)
                 control.setAccessibilityLabel(title)
@@ -1140,14 +1270,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 control.action = #selector(chooseInspectionSetting(_:))
                 return control
             }
-            super.init()
-            panel.title = "Settings & Inspection"
-            panel.isReleasedWhenClosed = false
-            panel.hidesOnDeactivate = false
-            panel.delegate = self
-            panel.minSize = NSSize(width: 610, height: 610)
-            panel.center()
-
             func button(_ title: String, _ label: String, _ action: Selector) -> NSButton {
                 let button = NSButton(title: title, target: target, action: action)
                 button.setAccessibilityLabel(label)
@@ -1176,9 +1298,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             settings.orientation = .vertical
             settings.alignment = .leading
             settings.spacing = 8
+            let keys: [NSView] = [editHost, resetHost, editPort, resetPort] + pickers + [revert, more]
+            return (settings, keys)
+        }
+
+        init(target: AppDelegate, isInspection: Bool) {
+            self.target = target
+            let frame = NSRect(x: 0, y: 0, width: isInspection ? 660 : 490, height: isInspection ? 708 : 438)
+            content = NSView(frame: frame)
+            panel = isInspection ? NSPanel(contentRect: frame, styleMask: [.titled, .closable, .resizable],
+                                           backing: .buffered, defer: false) : nil
+            super.init()
 
             func actionRow(_ titles: [String]) -> NSStackView {
-                let buttons = titles.map { NSButton(title: $0, target: target, action: #selector(performInspectionAction(_:))) }
+                let buttons = titles.map { title in
+                    let action = #selector(performAction(_:))
+                    return isInspection ? NSButton(title: title, target: self, action: action)
+                        : DropdownButton(title: title, target: self, action: action)
+                }
                 actionButtons += buttons
                 let row = NSStackView(views: buttons)
                 row.spacing = 8
@@ -1187,10 +1324,26 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let refresh = actionRow(["Refresh Server", "Refresh Chat", "Open Web Chat"])
             let server = actionRow(["Start Server", "Stop Server", "Restart Server", "Unload Model"])
             let footer = actionRow([CopyKind.apiEndpoint.title, CopyKind.modelID.title, "Quit"])
-            let close = NSButton(title: "Close", target: panel, action: #selector(NSWindow.close))
-            close.keyEquivalent = "\u{1b}"
-            close.keyEquivalentModifierMask = []
-            footer.addArrangedSubview(close)
+            let extra: NSView
+            let extraKeys: [NSView]
+            if let panel {
+                panel.contentView = content
+                panel.title = "Settings & Inspection"
+                panel.isReleasedWhenClosed = false
+                panel.hidesOnDeactivate = false
+                panel.delegate = self
+                panel.minSize = NSSize(width: 610, height: 610)
+                panel.center()
+                let close = NSButton(title: "Close", target: panel, action: #selector(NSWindow.close))
+                close.keyEquivalent = "\u{1b}"
+                close.keyEquivalentModifierMask = []
+                footer.addArrangedSubview(close)
+                (extra, extraKeys) = settingsControls(target: target)
+            } else {
+                let settings = DropdownButton(title: "Settings & Inspection…", target: target, action: #selector(openInspection))
+                extra = settings
+                extraKeys = [settings]
+            }
 
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("model"))
             column.resizingMask = .autoresizingMask
@@ -1200,16 +1353,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             modelList.usesAlternatingRowBackgroundColors = true
             modelList.dataSource = self
             modelList.delegate = self
-            modelList.target = target
-            modelList.action = #selector(launchClickedInspectionModel(_:))
-            modelList.returnAction = #selector(launchSelectedInspectionModel(_:))
+            modelList.isDropdown = !isInspection
+            modelList.target = self
+            modelList.action = #selector(launchClickedModel(_:))
+            modelList.returnAction = #selector(launchSelectedModel(_:))
             modelList.setAccessibilityLabel("Models")
             let modelScroll = NSScrollView()
             modelScroll.borderType = .bezelBorder
             modelScroll.hasVerticalScroller = true
             modelScroll.documentView = modelList
             let modelHelp = NSTextField(labelWithString: "Models — click or press Return to launch")
-            let bottom = NSStackView(views: [modelHelp, modelScroll, server, settings, footer])
+            let bottom = NSStackView(views: [modelHelp, modelScroll, server] + (isInspection ? [extra, footer] : [footer, extra]))
             bottom.orientation = .vertical
             bottom.alignment = .leading
             bottom.spacing = 8
@@ -1224,7 +1378,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             readout.hasVerticalScroller = true
             readout.borderType = .bezelBorder
-            let content = panel.contentView!
             for view in [chat, refresh, readout, bottom] {
                 view.translatesAutoresizingMaskIntoConstraints = false
                 content.addSubview(view)
@@ -1245,17 +1398,35 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 modelScroll.widthAnchor.constraint(equalTo: bottom.widthAnchor),
                 modelScroll.heightAnchor.constraint(equalToConstant: 96),
             ])
-            let settingKeys: [NSView] = [editHost, resetHost, editPort, resetPort] + pickers + [revert, more]
-            let keyViews = refresh.arrangedSubviews + [modelList] + server.arrangedSubviews + settingKeys + footer.arrangedSubviews
+            let quickKeys = refresh.arrangedSubviews + [modelList] + server.arrangedSubviews
+            let keyViews = quickKeys + (isInspection ? extraKeys + footer.arrangedSubviews : footer.arrangedSubviews + extraKeys)
             for (view, next) in zip(keyViews, keyViews.dropFirst()) { view.nextKeyView = next }
-            close.nextKeyView = keyViews.first
-            panel.initialFirstResponder = modelList
+            keyViews.last?.nextKeyView = keyViews.first
+            panel?.initialFirstResponder = modelList
+        }
+
+        func focusModels() {
+            guard let window = content.window else { return }
+            window.makeKey()
+            window.makeFirstResponder(modelList)
+        }
+
+        @objc private func performAction(_ sender: NSButton) {
+            if let item = actionItem(named: sender.title) { target?.dispatch(item) }
+        }
+
+        @objc private func launchClickedModel(_ sender: NSTableView) {
+            if let item = modelItem(at: sender.clickedRow) { target?.dispatch(item) }
+        }
+
+        @objc private func launchSelectedModel(_ sender: NSTableView) {
+            if let item = modelItem(at: sender.selectedRow) { target?.dispatch(item) }
         }
 
         func windowDidResignKey(_ notification: Notification) { dismissUnlessEditing() }
 
         func dismissUnlessEditing() {
-            if !editing && panel.isVisible { panel.orderOut(nil) }
+            if !editing { panel?.orderOut(nil) }
         }
 
         func numberOfRows(in tableView: NSTableView) -> Int { modelItems.count }
@@ -1323,8 +1494,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if chat.stringValue != chatStatus { chat.stringValue = chatStatus }
             updateModels(from: snapshot)
             let hostItem = group(Self.hostTitle), portItem = group(Self.portTitle)
-            if let title = hostItem?.title, host.stringValue != title { host.stringValue = title }
-            if let title = portItem?.title, port.stringValue != title { port.stringValue = title }
+            if panel != nil {
+                if let title = hostItem?.title, host.stringValue != title { host.stringValue = title }
+                if let title = portItem?.title, port.stringValue != title { port.stringValue = title }
+                let canRevert = advanced?.items.first { $0.action == #selector(revertModelTuning) }?.isEnabled == true
+                if revert.isEnabled != canRevert { revert.isEnabled = canRevert }
+            }
             for (title, picker) in zip(Self.tuningGroups, pickers) {
                 guard let group = group(title), let choices = group.submenu else { continue }
                 let items = choices.items
@@ -1339,20 +1514,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if picker.selectedSegment != selected { picker.selectedSegment = selected }
                 if picker.isEnabled != group.isEnabled { picker.isEnabled = group.isEnabled }
             }
-            let canRevert = advanced?.items.first { $0.action == #selector(revertModelTuning) }?.isEnabled == true
-            if revert.isEnabled != canRevert { revert.isEnabled = canRevert }
 
             if let text = readout.documentView as? NSTextView {
                 var lines = snapshot.items.prefix { !$0.isSeparatorItem }.map(\.title)
-                if let metrics = advanced?.item(withTitle: AppDelegate.metricsTitle)?.submenu {
-                    lines += metrics.items.map(\.title)
-                }
-                lines.append("")
-                for item in [hostItem, portItem] {
-                    if let items = item?.submenu?.items { lines += items.filter { $0.action == nil }.map(\.title) }
-                }
-                if let items = advanced?.items {
-                    lines += items.filter { !$0.isSeparatorItem && $0.action == nil && $0.submenu == nil }.map(\.title)
+                if let advanced {
+                    if let metrics = advanced.item(withTitle: AppDelegate.metricsTitle)?.submenu {
+                        lines += metrics.items.map(\.title)
+                    }
+                    lines.append("")
+                    for item in [hostItem, portItem] {
+                        if let items = item?.submenu?.items { lines += items.filter { $0.action == nil }.map(\.title) }
+                    }
+                    lines += advanced.items.filter {
+                        !$0.isSeparatorItem && $0.action == nil && $0.submenu == nil
+                    }.map(\.title)
                 }
                 let value = lines.joined(separator: "\n")
                 if text.string != value { text.string = value }

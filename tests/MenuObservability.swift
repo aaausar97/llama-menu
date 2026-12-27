@@ -7,6 +7,7 @@ private final class FixtureMenu: AppDelegate {
     var ownedListener: Observation?
     var inventoryCalls = 0
     var modelLaunches = 0
+    var webOpens = 0
     var completedDetails = 0
     var holdDetails = false
     var heldDetails: CheckedContinuation<Void, Never>?
@@ -26,6 +27,7 @@ private final class FixtureMenu: AppDelegate {
         else { super.updateMenu() }
     }
     override func sa(_ title: String, _ message: String) { failure = "\(title): \(message)" }
+    override func openWeb() { webOpens += 1 }
     override func switchModel(_ item: NSMenuItem) {
         modelLaunches += 1
         super.switchModel(item)
@@ -132,6 +134,12 @@ struct MenuObservability {
         if !gui {
             guard !menu.isRunning, !item("Stop Server").isEnabled, !item("Restart Server").isEnabled,
                   !item("Unload Model").isEnabled else { throw Failure(message: "CLI child was adopted") }
+            let compact = menu.makeDropdownMenu().items.prefix { !$0.isSeparatorItem }.map(\.title)
+            guard compact.first == "Started outside llama-menu · read-only",
+                  compact.contains("Gen: 19 tok/s"),
+                  !compact.contains(where: { $0.hasPrefix("External (read-only)") }) else {
+                throw Failure(message: "real discovery did not render the compact read-only status and sample: \(compact)")
+            }
         }
         try verifyCopy(api, expected: endpoint + "/v1")
         try verifyCopy(model, expected: " advertised/opaque:β ")
@@ -214,7 +222,14 @@ struct MenuObservability {
         try verifyNoCopy(formerAPI, formerModel) // Deliberately before the next inventory poll.
         menu.checkHealth()
         try wait("disabled copy actions after listener disappeared") { !item(api).isEnabled && !item(model).isEnabled }
-        if gui { try assertNoAuthViolation() }
+        if gui {
+            try assertNoAuthViolation()
+        } else {
+            let compact = menu.makeDropdownMenu().items.prefix { !$0.isSeparatorItem }.map(\.title)
+            guard compact == ["Started outside llama-menu · read-only", "No verified loopback listener"] else {
+                throw Failure(message: "external fixture lost its socket but is still a read-only process: \(compact)")
+            }
+        }
         print("PASS: \(kind) retained copy items cannot write after the listener disappears")
     }
 
@@ -252,11 +267,10 @@ struct MenuObservability {
             _ = wait { !menu.isRunning }
             if let item = menu.statusItem { NSStatusBar.system.removeStatusItem(item) }
         }
-        guard let primary = menu.statusItem.button, let action = primary.action,
-              app.sendAction(action, to: primary.target, from: primary),
-              let panel = app.windows.first(where: { $0 is NSPanel && $0.isVisible && $0.title == "Settings & Inspection" }) as? NSPanel,
-              let content = panel.contentView, menu.statusItem.menu == nil else {
-            throw Failure(message: "\(target.host): primary status button did not open a persistent panel (tracking NSMenu attached: \(menu.statusItem.menu != nil))")
+        let settingsTitle = "Settings & Inspection"
+        let originalWindows = app.windows
+        func settingsWindow() -> NSWindow? {
+            app.windows.first { $0.isVisible && $0.title == settingsTitle }
         }
 
         func controls<T: NSView>(_ view: NSView, _: T.Type) -> [T] {
@@ -266,38 +280,82 @@ struct MenuObservability {
             guard let action = control.action else { return false }
             return app.sendAction(action, to: control.target, from: control)
         }
+        func button(_ title: String, in view: NSView) -> NSButton? {
+            controls(view, NSButton.self).first { $0.title == title }
+        }
+        var shownPopover: NSPopover?
+        let observer = NotificationCenter.default.addObserver(forName: NSPopover.didShowNotification,
+                                                               object: nil, queue: nil) { notification in
+            MainActor.assumeIsolated { shownPopover = notification.object as? NSPopover }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        guard let primary = menu.statusItem.button, let statusView = primary.superview else {
+            throw Failure(message: "\(target): no status button anchor")
+        }
+        // The menu bar's remote host isn't presented in this non-running fixture.
+        // Host the actual status button in a local nonactivating window for AppKit anchoring.
+        let statusFrame = primary.frame
+        let anchorWindow = NSPanel(contentRect: NSRect(x: 80, y: 560, width: 60, height: 36),
+                                   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        anchorWindow.ignoresMouseEvents = true
+        anchorWindow.isReleasedWhenClosed = false
+        primary.removeFromSuperview()
+        primary.frame = NSRect(origin: .zero, size: primary.bounds.size)
+        anchorWindow.contentView?.addSubview(primary)
+        anchorWindow.orderFront(nil)
+        defer {
+            anchorWindow.orderOut(nil)
+            primary.removeFromSuperview()
+            primary.frame = statusFrame
+            statusView.addSubview(primary)
+        }
+        guard invoke(primary) else {
+            throw Failure(message: "\(target): could not dispatch the status button target/action")
+        }
+        if settingsWindow() != nil {
+            throw Failure(message: "\(target.host): primary status button opened the standalone Settings & Inspection panel instead of the attached dropdown")
+        }
+        var otherVisibleWindows: [NSWindow] {
+            app.windows.filter { $0.isVisible && $0 !== primary.window && !originalWindows.contains($0) }
+        }
+        guard menu.statusItem.menu == nil, primary.window != nil,
+              wait(.default, 1, { shownPopover != nil }),
+              let popover = shownPopover, popover.behavior == .transient, popover.positioningRect == primary.bounds,
+              let dropdownContent = popover.contentViewController?.view, let dropdown = dropdownContent.window,
+              let settings = button("Settings & Inspection…", in: dropdownContent),
+              dropdown.frame.height < 520, dropdown.frame.width < 600 else {
+            throw Failure(message: "\(target): no compact native dropdown with an explicit settings row (anchor visible: \(anchorWindow.isVisible), rect: \(primary.visibleRect), popover: \(shownPopover != nil), new visible windows: \(otherVisibleWindows.map(\.frame)))")
+        }
+        var panel = dropdown
+        var content = dropdownContent
         func sendKey(_ character: String, code: UInt16, repeatKey: Bool = false) {
             let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
                                          windowNumber: panel.windowNumber, context: nil, characters: character,
                                          charactersIgnoringModifiers: character, isARepeat: repeatKey, keyCode: code)!
-            panel.sendEvent(event)
+            // The host is not active, so the popover cannot receive WindowServer key routing.
+            // Deliver to its real first responder; the settings panel still exercises its key equivalents.
+            if panel === dropdown { panel.firstResponder?.keyDown(with: event) }
+            else { panel.sendEvent(event) }
         }
-        let buttons = controls(content, NSButton.self)
-        guard let context = controls(content, NSSegmentedControl.self).first(where: { $0.accessibilityLabel() == "Context Size" }),
-              let size = (0..<context.segmentCount).first(where: { context.label(forSegment: $0) == "8K" }),
-              let resetPort = buttons.first(where: { $0.accessibilityLabel() == "Reset Server Port" }) else {
-            throw Failure(message: "no directly reachable Context Size and Reset Server Port controls on the panel")
-        }
-        guard let readout = controls(content, NSTextView.self).first,
-              let chat = controls(content, NSTextField.self).first(where: { $0.stringValue.hasPrefix("Web chat: ") }),
+        guard var readout = controls(content, NSTextView.self).first,
+              var chat = controls(content, NSTextField.self).first(where: { $0.stringValue.hasPrefix("Web chat: ") }),
               let table = controls(content, NSTableView.self).first,
-              let refreshServer = buttons.first(where: { $0.title == "Refresh Server" }),
-              let refreshChat = buttons.first(where: { $0.title == "Refresh Chat" }),
-              let browser = buttons.first(where: { $0.title == "Open Web Chat" }),
-              let endpoint = buttons.first(where: { $0.title == "Copy API Endpoint (/v1)" }),
-              let model = buttons.first(where: { $0.title == "Copy Advertised Model ID" }),
-              let editPort = buttons.first(where: { $0.accessibilityLabel() == "Edit Server Port" }),
-              let close = buttons.first(where: { $0.title == "Close" }),
-              let more = controls(content, NSPopUpButton.self).first(where: { $0.accessibilityLabel() == "More Settings" }),
-              let moreMenu = more.menu else {
+              let refreshServer = button("Refresh Server", in: content),
+              let refreshChat = button("Refresh Chat", in: content),
+              let browser = button("Open Web Chat", in: content),
+              var endpoint = button("Copy API Endpoint (/v1)", in: content),
+              var model = button("Copy Advertised Model ID", in: content) else {
             throw Failure(message: "native primary controls missing")
         }
         func visible(_ view: NSView) -> Bool {
             panel.isVisible && view.window === panel && !view.isHiddenOrHasHiddenAncestor && !view.visibleRect.isEmpty
         }
-        func sameSurface() -> Bool {
-            panel.contentView === content && [readout, chat, table, refreshServer, refreshChat, browser].allSatisfy(visible) &&
-                app.windows.filter { $0.isVisible && $0.title == "Settings & Inspection" } == [panel]
+        func sameSurface(allowing modal: NSWindow? = nil) -> Bool {
+            [readout, chat, endpoint, model].allSatisfy(visible) && menu.webOpens == 0 &&
+                otherVisibleWindows.allSatisfy { $0 === panel || $0 === modal } &&
+                (panel === dropdown
+                    ? popover.isShown && settingsWindow() == nil && [table, refreshServer, refreshChat, browser, settings].allSatisfy(visible)
+                    : settingsWindow() === panel && !popover.isShown)
         }
         func require(_ condition: Bool, _ reason: String) throws {
             if !condition {
@@ -330,16 +388,25 @@ struct MenuObservability {
             guard let gen = lines.first(where: { $0.hasPrefix("Gen: ") }), gen.hasSuffix(" tok/s"),
                   let value = Int(gen.dropFirst(5).dropLast(6)),
                   lines.contains("Generated: \(100 * value) tokens"),
-                  lines.contains(where: { $0.hasPrefix("This app  ") && $0.contains("\(target) — ready") }),
+                  (panel === dropdown
+                   ? lines.contains("This app · \(target)") && menu.modelLoaded
+                   : lines.contains(where: { $0.hasPrefix("This app  ") && $0.contains("\(target) — ready") })),
                   menu.ownedListener?.isBound(to: target) == true else { return 0 }
             return value
         }
 
         let path = env["LLAMA_MODELS_DIR"]! + "/fixture.gguf"
+        try require(panel.firstResponder === table, "dropdown did not initially focus the model list")
+        sendKey("\t", code: 48)
+        try require(panel.firstResponder is NSButton, "Tab did not move focus from the models to a quick control")
+        let firstQuickControl = panel.firstResponder
+        sendKey("\t", code: 48)
+        try require(panel.firstResponder is NSButton && panel.firstResponder !== firstQuickControl,
+                    "Tab did not continue across quick controls")
         try require(sameSurface() && table.numberOfRows == 1 && panel.makeFirstResponder(table),
                     "primary panel, model table or focus missing")
         guard let originalCell = cell(0) else { throw Failure(message: "initial model row missing") }
-        try requireCoreMetricsVisible()
+        try require(readout.string == "○ Stopped", "idle dropdown showed more than its stopped status")
         sendKey("\r", code: 36)
         try require(table.selectedRow == -1 && menu.modelLaunches == 0, "Return launched with no selected model")
         table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
@@ -358,7 +425,10 @@ struct MenuObservability {
                     panel.firstResponder === table && table.selectedRow == 0,
                     "second periodic sample failed to render in event-tracking mode without changing model focus")
         try requireCoreMetricsVisible()
-        print("PASS: \(target) Gen/Generated fit the initial panel viewport \(readout.visibleRect) without user scrolling; exact-bound samples \(initial) → \(next) → \(rate()) (last in event-tracking mode)")
+        try require(!readout.string.localizedCaseInsensitiveContains("external") &&
+                    !readout.string.contains("Started outside llama-menu"),
+                    "app-owned exact-bind fixture was rendered as external")
+        print("PASS: \(target) Gen/Generated fit the dropdown viewport \(readout.visibleRect) without scrolling; exact-bound samples \(initial) → \(next) → \(rate()) (last in event-tracking mode)")
 
         let alternate = URL(fileURLWithPath: env["LLAMA_MODELS_DIR"]! + "/alternate.gguf")
         try Data().write(to: alternate)
@@ -413,7 +483,11 @@ struct MenuObservability {
                     "Refresh Chat did not render recovered readiness without losing focus")
 
         try require(panel.makeFirstResponder(table), "model list lost keyboard access")
-        table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        sendKey("\u{f700}", code: 126)
+        try require(table.selectedRow == 0 && menu.modelLaunches == launches, "Up did not select without launching")
+        sendKey("\u{f701}", code: 125)
+        try require(table.selectedRow == 1 && menu.modelLaunches == launches, "Down did not select without launching")
+        sendKey("\u{f700}", code: 126)
         guard let alternateCell = cell(0) else { throw Failure(message: "alternate model cell missing") }
         sendKey("\r", code: 36, repeatKey: true)
         try require(menu.modelLaunches == launches, "autorepeated Return dispatched a model launch")
@@ -427,7 +501,76 @@ struct MenuObservability {
                         cell(1) === refreshedCell && !refreshedCell.stringValue.hasSuffix(" ✓"),
                         "switch or same-model launch did not retain the original surface, cells and selection")
         }
-        print("PASS: \(target) Refresh Server rescanned; Refresh Chat rechecked without overlap; Return switched and keypad Enter relaunched; no selection, disabled launch and autorepeat ignored")
+        let clicked = table.rect(ofRow: 1)
+        let point = table.convert(NSPoint(x: clicked.midX, y: clicked.midY), to: nil)
+        func mouseEvent(_ type: NSEvent.EventType) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                               windowNumber: dropdown.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        }
+        table.mouseDown(with: mouseEvent(.leftMouseDown))
+        try require(menu.modelLaunches == launches + 2, "mouse-down launched before model click completed")
+        table.mouseUp(with: mouseEvent(.leftMouseUp))
+        try require(menu.modelLaunches == launches + 3 &&
+                    wait { rate() > 0 && menu.currentModel == "fixture.gguf" } &&
+                    sameSurface() && table.selectedRow == 1 && panel.firstResponder === table,
+                    "model click did not launch on the same dropdown after keyboard launches (launches: \(menu.modelLaunches - launches), selected: \(table.selectedRow), hit: \(table.row(at: table.convert(point, from: nil))))")
+        print("PASS: \(target) Refresh Server rescanned; Refresh Chat rechecked without overlap; Tab, Up/Down, Return, keypad Enter and click worked on one dropdown")
+
+        endpoint.performClick(nil)
+        try require(wait(.default, 4) { copied == ["http://\(target)/v1"] } && sameSurface(),
+                    "endpoint copy did not stay on the dropdown")
+        model.performClick(nil)
+        try require(wait(.default, 4) { copied == ["http://\(target)/v1", "direct-fixture"] } && sameSurface(),
+                    "model copy did not stay on the dropdown")
+        copied.removeAll()
+        sendKey("\u{1b}", code: 53)
+        try require(wait(.default, 1) { !dropdown.isVisible } && settingsWindow() == nil,
+                    "Escape did not dismiss just the dropdown")
+        try require(invoke(primary) && wait(.default, 1) { sameSurface() }, "dropdown did not reopen")
+        try require(invoke(primary) && wait(.default, 1) { !dropdown.isVisible } && settingsWindow() == nil,
+                    "second status click did not dismiss just the dropdown")
+        try require(invoke(primary) && wait(.default, 1) { sameSurface() }, "dropdown did not reopen after toggle")
+        anchorWindow.close()
+        try require(wait(.default, 1) { !popover.isShown } && settingsWindow() == nil,
+                    "closing the positioning window did not dismiss just the dropdown")
+        anchorWindow.orderFront(nil)
+        try require(invoke(primary) && wait(.default, 1) { sameSurface() }, "dropdown did not recover after anchor closure")
+        menu.applicationDidResignActive(Notification(name: NSApplication.didResignActiveNotification))
+        try require(wait(.default, 1) { !dropdown.isVisible } && settingsWindow() == nil,
+                    "deactivation did not dismiss just the dropdown")
+        try require(invoke(primary) && wait(.default, 1) { sameSurface() } && invoke(settings) &&
+                    wait(.default, 1) { settingsWindow() != nil && !dropdown.isVisible },
+                    "explicit Settings & Inspection did not replace the dropdown with the settings panel")
+        panel = settingsWindow()!
+        content = panel.contentView!
+        let buttons = controls(content, NSButton.self)
+        guard let context = controls(content, NSSegmentedControl.self).first(where: { $0.accessibilityLabel() == "Context Size" }),
+              let size = (0..<context.segmentCount).first(where: { context.label(forSegment: $0) == "8K" }),
+              let resetPort = buttons.first(where: { $0.accessibilityLabel() == "Reset Server Port" }),
+              let editPort = buttons.first(where: { $0.accessibilityLabel() == "Edit Server Port" }),
+              let editHost = buttons.first(where: { $0.accessibilityLabel() == "Edit Server Host" }),
+              let resetHost = buttons.first(where: { $0.accessibilityLabel() == "Reset Server Host" }),
+              let close = button("Close", in: content),
+              let more = controls(content, NSPopUpButton.self).first(where: { $0.accessibilityLabel() == "More Settings" }),
+              let moreMenu = more.menu,
+              let settingsReadout = controls(content, NSTextView.self).first,
+              let settingsChat = controls(content, NSTextField.self).first(where: { $0.stringValue.hasPrefix("Web chat: ") }),
+              let settingsEndpoint = button("Copy API Endpoint (/v1)", in: content),
+              let settingsModel = button("Copy Advertised Model ID", in: content) else {
+            throw Failure(message: "explicit panel lost directly reachable settings or readout controls")
+        }
+        readout = settingsReadout
+        chat = settingsChat
+        endpoint = settingsEndpoint
+        model = settingsModel
+        try require(visible(editHost) && visible(resetHost) && editHost.isEnabled && resetHost.isEnabled &&
+                    controls(content, NSTextField.self).contains(where: { $0.stringValue == "Server Host: 127.0.0.1" }),
+                    "explicit settings lost the saved Host or its edit/reset controls")
+
+        func reopenSettings() -> Bool {
+            invoke(primary) && wait(.default, 1) { settings.window?.isVisible == true } &&
+                invoke(settings) && wait(.default, 1) { sameSurface() }
+        }
 
         try require(visible(more) && panel.makeFirstResponder(more), "More Settings lost keyboard access")
         moreMenu.delegate?.menuNeedsUpdate?(moreMenu)
@@ -447,7 +590,7 @@ struct MenuObservability {
                       let save = controls(view, NSButton.self).first(where: { $0.title == "Save" }) else { return }
                 menu.applicationDidResignActive(Notification(name: NSApplication.didResignActiveNotification))
                 field.stringValue = editedPort
-                modalSaved = sameSurface()
+                modalSaved = sameSurface(allowing: modal)
                 save.performClick(nil)
             }
         }
@@ -460,7 +603,7 @@ struct MenuObservability {
                     readout.string.contains("Next launch port: \(target.port) (LLAMA_SERVER_PORT)") && rate() > 0,
                     "modal port editor did not save on the same panel or changed the active endpoint")
 
-        let tuningPath = alternate.path
+        let tuningPath = path
         guard visible(context), visible(resetPort), context.isEnabled, resetPort.isEnabled,
               GUISettings.load(for: tuningPath, defaults: defaults).modelTuning().contextSize != 8192,
               GUISettings.load(from: defaults).serverPort != Bind.standard.port,
@@ -513,16 +656,20 @@ struct MenuObservability {
         }
         sendKey("\u{1b}", code: 53)
         try require(!panel.isVisible, "Escape did not dismiss the panel")
-        try require(invoke(primary) && sameSurface() && invoke(close) && !panel.isVisible,
+        try require(reopenSettings() && invoke(close) && !panel.isVisible,
                     "Close did not dismiss the original panel")
-        try require(invoke(primary) && sameSurface(), "status button rebuilt the panel")
+        try require(reopenSettings(), "explicit action did not reopen the original settings panel")
         menu.applicationDidResignActive(Notification(name: NSApplication.didResignActiveNotification))
         try require(!panel.isVisible, "deactivation did not dismiss the panel")
         try FileManager.default.removeItem(at: status)
         let beforeClosedPoll = menu.completedDetails
         try require(wait { menu.completedDetails > beforeClosedPoll } && !panel.isVisible &&
-                    invoke(primary) && sameSurface() && rate() > 0,
+                    reopenSettings() && rate() > 0,
                     "closed panel did not keep polling or present the updated sample on reopen")
-        print("PASS: \(target) modal port edit, direct settings, both copies, live/stale/disabled readout, Escape, Close and deactivation on one panel")
+        print("PASS: \(target) dropdown copies, Escape, status toggle, anchor closure and deactivation; explicit settings modal port edit, tuning, copies, live/stale/disabled readout and dismissal")
+        try require(invoke(close) && invoke(primary) && wait(.default, 1) { popover.isShown } &&
+                    invoke(browser) && menu.webOpens == 1 && popover.isShown && settingsWindow() == nil,
+                    "only explicit Open Web Chat should dispatch the browser action on the dropdown")
+        popover.close()
     }
 }

@@ -684,8 +684,89 @@ struct MenuTests {
         print("PASS: model tuning controls are save-only, explicit restart applies tuning, and generated launches restore A→B→A profiles")
     }
 
+    @MainActor private static func checkDropdownOwnership() {
+        let suite = "llama-menu-dropdown.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let menu = Menu(preferences: defaults)
+        menu.launchEnvironment.env["LLAMA_SERVER_HOST"] = "127.0.0.1"
+        menu.launchEnvironment.env["LLAMA_SERVER_PORT"] = "23456"
+        let bind = Bind(host: "127.0.0.1", port: 23456)
+        let runtime = RuntimeID(pid: 402, seconds: 10, micros: 1)
+        let listener = Observation(runtime: runtime, destination: bind, sockets: [Listener(bind: bind, generation: 1)])
+        let processOnly = Observation(runtime: runtime, destination: nil, sockets: [])
+        let nonLoopback = Bind(host: "192.0.2.1", port: bind.port)
+        let nonLoopbackListener = Observation(runtime: runtime, destination: nonLoopback,
+                                              sockets: [Listener(bind: nonLoopback, generation: 2)])
+        let external = "Started outside llama-menu · read-only"
+        let noListener = "No verified loopback listener"
+        let api = "Copy API Endpoint (/v1)"
+        let model = "Copy Advertised Model ID"
+        let manage = ["Stop Server", "Restart Server", "Unload Model"]
+        var failures = 0
+        func wait(_ done: () -> Bool) {
+            let deadline = Date().addingTimeInterval(2)
+            while !done() {
+                if Date() >= deadline { print("FAIL: dropdown inventory did not publish"); exit(1) }
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+            }
+        }
+        func poll(_ inventory: Inventory) {
+            let previous = menu.rendered
+            menu.injected = inventory
+            menu.checkHealth()
+            wait { menu.rendered != nil && menu.rendered !== previous }
+        }
+        func expect(_ state: String, _ check: ([String], (String) -> Bool) -> Bool) {
+            let compact = menu.makeDropdownMenu()
+            let lines = compact.items.prefix { !$0.isSeparatorItem }.map(\.title)
+            let enabled: (String) -> Bool = { compact.item(withTitle: $0)?.isEnabled == true }
+            if !check(lines, enabled) {
+                print("FAIL: compact dropdown \(state): \(lines)")
+                failures += 1
+            }
+        }
+        func stopped(_ lines: [String], _ enabled: (String) -> Bool) -> Bool {
+            lines == ["○ Stopped"] && enabled("Start Server") && !(manage + [api, model]).contains(where: enabled)
+        }
+
+        poll(Inventory(fallback: .failed(.refused)))
+        expect("no process", stopped)
+        poll(Inventory(rows: [.init(observation: listener, health: .ready)]))
+        wait { menu.metricsRequests.count == 1 }
+        menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 12, generated: 42))
+        wait { menu.rendered?.item(withTitle: model)?.isEnabled == true }
+        expect("verified external listener") { lines, enabled in
+            lines.first == external && lines.filter { $0 == external }.count == 1 &&
+                lines.contains("Gen: 12 tok/s") && lines.contains("Generated: 42 tokens") &&
+                enabled(api) && enabled(model) && !(manage + ["Start Server"]).contains(where: enabled)
+        }
+        poll(Inventory(fallback: .failed(.refused)))
+        expect("external exit clears status and stale samples", stopped)
+        for (state, observation) in [("process without a listener", processOnly),
+                                     ("independent non-loopback listener", nonLoopbackListener)] {
+            poll(Inventory(rows: [.init(observation: observation, health: nil)], fallback: .failed(.refused)))
+            expect(state) { lines, enabled in
+                lines == [external, noListener] && !(manage + [api, model]).contains(where: enabled)
+            }
+        }
+        for (state, health, title) in [("generic responding endpoint", Health.ready, "Endpoint \(bind) occupied"),
+                                       ("generic TCP conflict", .failed(.occupied), "Endpoint \(bind) occupied"),
+                                       ("unknown endpoint after conflict", .failed(.timeout), "Endpoint \(bind) status unknown")] {
+            poll(Inventory(fallback: health))
+            expect(state) { lines, enabled in
+                lines == [title] && !(manage + [api, model, "Start Server"]).contains(where: enabled)
+            }
+        }
+        poll(Inventory(fallback: .failed(.refused)))
+        expect("conflict clears after refusal", stopped)
+        if failures != 0 { exit(1) }
+        print("PASS: compact dropdown ownership, external sampling, stale clearance and neutral collision/unknown states")
+    }
+
     @MainActor static func main() throws {
         let root = CommandLine.arguments[1]
+        checkDropdownOwnership()
         if CommandLine.arguments.dropFirst(2).first == "endpoint" {
             try checkServerPort(in: root)
             return

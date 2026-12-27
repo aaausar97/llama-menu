@@ -170,7 +170,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         let visibleInspection = inspection?.panel?.isVisible == true ? inspection : nil
         guard visibleDropdown != nil || visibleInspection != nil else { return }
         let status = chatStatus
-        visibleDropdown?.update(from: makeDropdownMenu(), chatStatus: status)
+        if let visibleDropdown {
+            updateDropdown(visibleDropdown, chatStatus: status)
+        }
         visibleInspection?.update(from: makeMenu(), chatStatus: status)
     }
 
@@ -185,6 +187,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 ? "server ready" : "server ready; listener not uniquely verified"
         } else { state = primary.error ?? lastHealth?.message ?? "checking server readiness" }
         return "Web chat: \(serverURL) — \(state)"
+    }
+
+    private func updateDropdown(_ surface: StatusSurface, chatStatus: String) {
+        var size = StatusSurface.compactSize
+        // Keep both roles' compact measurement highlights visible without scrolling.
+        if combined { size.height += 56 }
+        if statusPopover.contentSize != size { statusPopover.contentSize = size }
+        surface.update(from: makeDropdownMenu(), chatStatus: chatStatus)
     }
 
     @objc private func toggleDropdown() {
@@ -203,10 +213,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             controller.popover = statusPopover
             controller.view = surface.content
             statusPopover.contentViewController = controller
-            statusPopover.contentSize = surface.content.frame.size
         }
         modelFiles = scanModelFiles()
-        surface.update(from: makeDropdownMenu(), chatStatus: chatStatus)
+        updateDropdown(surface, chatStatus: chatStatus)
         statusPopover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         if statusPopover.isShown {
             NotificationCenter.default.addObserver(self, selector: #selector(dropdownAnchorWillClose(_:)),
@@ -308,6 +317,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             fallbackStatus = nil
         }
         let endpointStatus = compact ? externalStatus ?? fallbackStatus : externalRows.first ?? fallbackStatus
+        let primaryRole = primary.plan?.role
+        let compactPrimaryMeasurements = measurementDisplay(metrics, role: primaryRole)
+        let compactEmbeddingsFirst = compact && combined && embeddings.child != nil && embeddings.plan?.endpoint != nil
 
         // Status — concise, fits in menu bar
         let statusTitle: String
@@ -320,7 +332,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         } else if !isRunning, let endpointStatus {
             statusTitle = endpointStatus
         } else if modelLoaded {
-            if let rate = metrics.live?.generationRate, rate > 0 {
+            if primaryRole != .embeddings, let rate = metrics.live?.generationRate, rate > 0 {
                 statusTitle = String(format: "● %@ ~%.0f tok/s", currentModel, rate)
             } else if let rate = metrics.live?.promptRate, rate > 0 {
                 statusTitle = "● \(currentModel) reading..."
@@ -348,7 +360,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         if compact {
             if let ownedEndpoint {
                 addStatus("This app · \(ownedEndpoint)")
-                addMeasurements(metrics, to: menu)
+                if !compactEmbeddingsFirst {
+                    for line in compactPrimaryMeasurements.all { addStatus(line) }
+                }
             }
             if let externalStatus {
                 if externalStatus != statusTitle { addStatus(externalStatus) }
@@ -391,8 +405,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                     addStatus("Embeddings · Authenticated backend")
                 }
                 if let id = embeddings.observation.modelID.flatMap(modelPreview) { addStatus("Embeddings · Model: \(id)") }
-                let lines = measurementLines(embeddings.observation.metrics())
-                for line in compact ? Array(lines[3...5]) : lines { addStatus("Embeddings · \(line)") }
+                let display = measurementDisplay(embeddings.observation.metrics(), role: .embeddings)
+                if compact, compactEmbeddingsFirst {
+                    for line in display.embeddingsHighlights { addStatus("Embeddings · \(line)") }
+                    if ownedEndpoint != nil {
+                        for line in compactPrimaryMeasurements.all { addStatus(line) }
+                    }
+                    for line in display.embeddingsDetails { addStatus("Embeddings · \(line)") }
+                } else {
+                    for line in display.all { addStatus("Embeddings · \(line)") }
+                }
             } else if combined && embeddings.error == nil {
                 addStatus("Embeddings · stopped")
             }
@@ -423,7 +445,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
 
         if !compact {
             let ai = NSMenuItem(title: Self.advancedTitle, action: nil, keyEquivalent: "")
-            ai.submenu = makeAdvancedMenu(configured: configured, metrics: legacyExternalReadout ? nil : metrics, drafts: files.drafts)
+            ai.submenu = makeAdvancedMenu(configured: configured, metrics: legacyExternalReadout ? nil : metrics,
+                                          role: isRunning ? primaryRole : nil, drafts: files.drafts)
             menu.addItem(ai)
             menu.addItem(NSMenuItem.separator())
         }
@@ -466,7 +489,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     }
 
     private func makeAdvancedMenu(configured: Result<(endpoint: Bind, hostSource: String, portSource: String), Error>,
-                                  metrics: MenuObservation.Readout?, drafts: [ModelFile]) -> NSMenu {
+                                  metrics: MenuObservation.Readout?, role: ServerRole? = nil, drafts: [ModelFile]) -> NSMenu {
         let next = try? configured.get()
         let displayedTuning = displayedModelTuning()
         let adv = NSMenu(title: Self.advancedTitle)
@@ -625,7 +648,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 let source = selected.observation
                 metricsMenu.addItem(withTitle: "PID: \(source.runtime.pid)  \(source.address)", action: nil, keyEquivalent: "")
             }
-            addMeasurements(metrics, to: metricsMenu)
+            addMeasurements(metrics, role: role, to: metricsMenu)
             let metricsItem = NSMenuItem(title: Self.metricsTitle, action: nil, keyEquivalent: "")
             metricsItem.submenu = metricsMenu; adv.addItem(metricsItem)
         }
@@ -1318,19 +1341,45 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         menu.addItem(withTitle: "Metrics: \(status)", action: nil, keyEquivalent: "").isEnabled = false
     }
 
-    private func addMeasurements(_ metrics: MenuObservation.Readout, to menu: NSMenu) {
-        for title in measurementLines(metrics) {
+    private enum MeasurementDisplay {
+        case standard([String])
+        case embeddings(highlights: [String], details: [String])
+
+        var all: [String] {
+            switch self {
+            case .standard(let lines): return lines
+            case .embeddings(let highlights, let details): return highlights + details
+            }
+        }
+
+        var embeddingsHighlights: [String] {
+            if case .embeddings(let highlights, _) = self { return highlights }
+            return []
+        }
+
+        var embeddingsDetails: [String] {
+            if case .embeddings(_, let details) = self { return details }
+            return []
+        }
+    }
+
+    private func addMeasurements(_ metrics: MenuObservation.Readout, role: ServerRole? = nil, to menu: NSMenu) {
+        for title in measurementDisplay(metrics, role: role).all {
             menu.addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
         }
     }
 
-    private func measurementLines(_ metrics: MenuObservation.Readout) -> [String] {
+    private func measurementDisplay(_ metrics: MenuObservation.Readout, role: ServerRole? = nil) -> MeasurementDisplay {
+        role == .embeddings ? embeddingsMeasurementDisplay(metrics) : standardMeasurementDisplay(metrics)
+    }
+
+    private func standardMeasurementDisplay(_ metrics: MenuObservation.Readout) -> MeasurementDisplay {
         func measurement(_ label: String, _ value: String?, empty: String? = nil) -> String {
             "\(label): \(value ?? empty ?? metrics.emptyLabel)"
         }
         let rateStatus: String?
         if case .live(_, reset: true) = metrics { rateStatus = "checking after reset" } else { rateStatus = nil }
-        return [
+        return .standard([
             measurement("Gen", metrics.live?.generationRate.map { String(format: "%.0f tok/s", $0) }, empty: rateStatus),
             measurement("Prompt", metrics.live?.promptRate.map { String(format: "%.0f tok/s", $0) }, empty: rateStatus),
             measurement("Generated", metrics.live?.generated.map { "\($0) tokens" }),
@@ -1338,7 +1387,34 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             measurement("Processing", metrics.live?.processing.map(String.init)),
             measurement("Queued", metrics.live?.deferred.map(String.init)),
             measurement("Decodes", metrics.live?.decodes.map(String.init)),
+        ])
+    }
+
+    private func embeddingsMeasurementDisplay(_ metrics: MenuObservation.Readout) -> MeasurementDisplay {
+        func measurement(_ label: String, _ value: String?, empty: String? = nil) -> String {
+            "\(label): \(value ?? empty ?? metrics.emptyLabel)"
+        }
+        let rateStatus: String?
+        if case .live(_, reset: true) = metrics { rateStatus = "checking after reset" } else { rateStatus = nil }
+        let sample = metrics.live
+        let inputTokens = sample?.promptTokens.flatMap { $0 > 0 ? "\($0) tokens" : nil }
+        let inputThroughput = sample?.promptRate.flatMap { rate in
+            if rate > 0 { return String(format: "%.0f tok/s", rate) }
+            if rate == 0, (sample?.promptTokens ?? 0) > 0 { return "0 tok/s" }
+            return nil
+        }
+        let highlights = [
+            measurement("Backend decode calls", sample?.decodes.map(String.init)),
+            measurement("Input tokens", inputTokens),
+            measurement("Input throughput", inputThroughput, empty: rateStatus),
         ]
+        let details = [
+            measurement("Generation", "n/a"),
+            measurement("Completed requests", nil, empty: "not reported"),
+            measurement("Processing now", sample?.processing.map(String.init)),
+            measurement("Queued now", sample?.deferred.map(String.init)),
+        ]
+        return .embeddings(highlights: highlights, details: details)
     }
 
     private func addCopyItem(_ kind: CopyKind, gateway: GatewayAssociation?, to menu: NSMenu, forEmbeddings: Bool = false) {
@@ -1621,6 +1697,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         private static let tuningGroups = ["Context Size", "KV Cache", "Batch Size", "Parallel Slots", "Workload Presets"]
         static let directGroups = [hostTitle] + tuningGroups
         static let moreTitle = "More Settings"
+        static let compactSize = NSSize(width: 490, height: 438)
 
         let content: NSView
         let panel: NSPanel?
@@ -1725,7 +1802,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
 
         init(target: AppDelegate, isInspection: Bool) {
             self.target = target
-            let frame = NSRect(x: 0, y: 0, width: isInspection ? 660 : 490, height: isInspection ? 750 : 438)
+            let frame = NSRect(origin: .zero, size: isInspection ? NSSize(width: 660, height: 750) : Self.compactSize)
             content = NSView(frame: frame)
             panel = isInspection ? NSPanel(contentRect: frame, styleMask: [.titled, .closable, .resizable],
                                            backing: .buffered, defer: false) : nil

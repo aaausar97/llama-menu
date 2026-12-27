@@ -2,6 +2,16 @@
 
 Keep the newest five dated entries here. See [README.md](README.md) for setup and checks.
 
+## 2026-12-27 — Embeddings decode/input telemetry semantics
+
+- Owned embeddings now use one role-specific telemetry layout in the compact dropdown, **Settings & Inspection**, and **Advanced Settings → 📊 Metrics**: `Generation: n/a`, `Input throughput`, `Input tokens`, `Backend decode calls` (from `llamacpp:n_decode_total`), `Completed requests: not reported`, plus `Processing now` and `Queued now`.
+- Legacy all-zero embeddings prompt fields are no longer rendered as measured zero activity before any positive input evidence. Missing/stale/disabled/reset states keep their own labels, rates are suppressed on reset, and genuine `Input throughput: 0 tok/s` is still shown when the same fresh sample reports positive cumulative input tokens.
+- `tests/MenuObservability.swift` now replays copied raw captures from b8500 `before.prom` and `after.prom` plus b13735 `metrics-3`, keeps the compact dropdown open, and checks glyph-bounds visibility for `Embeddings · Backend decode calls` and `Embeddings · Input tokens` inside the default viewport across successive periodic samples.
+- Single-role embeddings fixtures now inject nonzero generation counters/rates and still require generation suppression (`Generation: n/a`, no `Gen`/`Generated` rows or tok/s badge).
+- RED: `bash tests/discovery.sh --profile-ui` (with `TMPDIR` set to a physical scratch parent) exited 1 with `settings did not expose both live roles and verified actions`, showing the previous embeddings rows (`Gen`, `Prompt`, `Generated`, `Prompt total`, `Decodes`).
+- GREEN: `bash tests/discovery.sh --profile-ui`, `--wrong-role`, `--profile`, and `bash tests/check.sh --offline` (same physical `TMPDIR`) all exited 0.
+- Paired viewport re-review (`--profile-ui`): RED (1) clipped `Prompt total`; GREEN (0) kept all seven Chat rows and the three Embeddings highlights visible without scrolling across the initial b8500 sample and both periodic updates, and verified profile resizing on reuse.
+
 ## 2026-12-27 — Independent Chat and Embeddings launches
 
 - Individual Start and Restart check only the requested role’s model and listener. Configured ports must still differ, and a running sibling’s actual host and port are protected. **Start / Apply Pair** still checks both before replacing either.
@@ -29,10 +39,3 @@ Keep the newest five dated entries here. See [README.md](README.md) for setup an
 - Ownership regression RED: `bash tests/tailnet.sh --menu-endpoint` exited 1 on legacy external labels and false external telemetry for generic occupied/unknown endpoints. Coverage also checks stopped state, verified external telemetry, process-only and non-loopback observations, exit/stale clearance, and collision/copy protection.
 - GREEN: `bash tests/discovery.sh --owned-direct 10.0.0.48` exited 0 on loopback and the assigned IPv4. It checks in-place metrics, keyboard focus/selection, refreshes, copies, dismissal, and that only the explicit settings action opens the inspection window. Both are local AppKit fixtures with a local anchor host and programmatic dispatch, not second-Mac traffic or a logged-in visual check. No desktop input, browser or live service was used.
 - `bash tests/discovery.sh`, `bash tests/check.sh --offline`, `bash tests/tailnet.sh --menu-endpoint`, `bash tests/tailnet.sh --bundle-rebuild`, and `git diff --check` exited 0. `bash tests/discovery.sh --owned-direct` without the required IPv4 exited 2 with usage.
-
-## 2026-12-26 — Primary status panel
-
-- Clicking the status icon now opens one persistent **Settings & Inspection** panel. **Refresh Server** checks readiness and rescans models; **Refresh Chat** checks server readiness for the displayed URL without opening it. The separate **Open Web Chat** action is unchanged.
-- Baseline `bash tests/discovery.sh --owned-direct 10.0.0.48` exited 1 on both addresses: `primary status button did not open a persistent panel (tracking NSMenu attached: true)`.
-- GREEN (exit 0) on both exact binds: the same visible text view rendered periodic samples `3 → 9 → 17` on loopback and `1 → 9 → 17` on the assigned IPv4. Both refreshes, readiness changes, repeated model launches, the modal port edit, verified copies, stale/disabled states, and dismissal passed with native AppKit controls.
-- `bash tests/discovery.sh`, `bash tests/check.sh --offline`, `bash tests/tailnet.sh --menu-endpoint`, and `bash tests/tailnet.sh --bundle-rebuild` all exited 0 using a physical scratch parent. AppKit actions and key events were programmatic; no logged-in pointer/menu, browser, or live-service smoke ran.

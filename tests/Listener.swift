@@ -123,6 +123,10 @@ for fd in descriptors {
                 let value = try? String(contentsOfFile: profile! + "/\(key)-metrics", encoding: .utf8)
                 if value == "disabled" { reply = "404 Not Found\r\n\r\n" }
                 else if value == "stale" { reply = "503 Service Unavailable\r\n\r\n" }
+                else if let value,
+                        value.hasPrefix("llamacpp:") || value.hasPrefix("# HELP llamacpp:") || value.hasPrefix("# TYPE llamacpp:") {
+                    reply = "200 OK\r\n\r\n" + value
+                }
                 else {
                     let total = Int(value ?? "") ?? (embeddingModel ? 81 : 23)
                     reply = "200 OK\r\n\r\nllamacpp:prompt_tokens_total \(total)\nllamacpp:tokens_predicted_total \(embeddingModel ? 0 : 9)\n"

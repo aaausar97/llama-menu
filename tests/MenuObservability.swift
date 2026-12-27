@@ -207,6 +207,67 @@ struct MenuObservability {
                 }
             }
         }
+        func fixtureText(_ name: String) throws -> String {
+            try String(contentsOfFile: "tests/fixtures/\(name)", encoding: .utf8)
+        }
+        func lineRect(in textView: NSTextView, prefix: String) -> NSRect? {
+            guard let layout = textView.layoutManager, let container = textView.textContainer else { return nil }
+            layout.ensureLayout(for: container)
+            let text = textView.string as NSString
+            let start: Int
+            if text.range(of: prefix).location == 0 { start = 0 }
+            else {
+                let withNewline = text.range(of: "\n" + prefix)
+                guard withNewline.location != NSNotFound else { return nil }
+                start = withNewline.location + 1
+            }
+            let line = text.lineRange(for: NSRange(location: start, length: 0))
+            let glyphs = layout.glyphRange(forCharacterRange: line, actualCharacterRange: nil)
+            let origin = textView.textContainerOrigin
+            return layout.boundingRect(forGlyphRange: glyphs, in: container).offsetBy(dx: origin.x, dy: origin.y)
+        }
+        func assertVisible(_ prefixes: [String], in textView: NSTextView, label: String) throws {
+            let viewport = textView.visibleRect
+            for prefix in prefixes {
+                guard let rect = lineRect(in: textView, prefix: prefix), !rect.isEmpty, viewport.contains(rect) else {
+                    throw Failure(message: "\(label) missing or clipped line '\(prefix)' in viewport \(viewport):\n\(textView.string)")
+                }
+            }
+        }
+        let chatPrefixes = ["Gen: ", "Prompt: ", "Generated: ", "Prompt total: ", "Processing: ", "Queued: ", "Decodes: "]
+        func assertCompactVisibility(_ textView: NSTextView, label: String, decodes: Int,
+                                     input: String = "not reported", rate: String = "not reported") throws {
+            guard let clip = textView.enclosingScrollView?.contentView, clip.bounds.origin == .zero else {
+                throw Failure(message: "\(label) was not at default top scroll")
+            }
+            try assertVisible(chatPrefixes + [
+                "Embeddings · Backend decode calls: \(decodes)",
+                "Embeddings · Input tokens: \(input)",
+                "Embeddings · Input throughput: \(rate)",
+            ], in: textView, label: label)
+        }
+        func assertCompactOrdering(_ text: String) throws {
+            let lines = text.split(separator: "\n").map(String.init)
+            func index(_ prefix: String) -> Int? { lines.firstIndex { $0.hasPrefix(prefix) } }
+            guard let decode = index("Embeddings · Backend decode calls:"),
+                  let input = index("Embeddings · Input tokens:"),
+                  let inputRate = index("Embeddings · Input throughput:"),
+                  let firstChatMetric = lines.firstIndex(where: { line in
+                      !line.hasPrefix("Embeddings ·") && chatPrefixes.contains { line.hasPrefix($0) }
+                  }) else {
+                throw Failure(message: "compact ordering check missing expected rows:\n\(text)")
+            }
+            guard decode < firstChatMetric, input < firstChatMetric, inputRate < firstChatMetric else {
+                throw Failure(message: "embeddings highlights were not prioritized before chat metrics:\n\(text)")
+            }
+            let chatOrder = chatPrefixes.compactMap { prefix in
+                lines.firstIndex { line in !line.hasPrefix("Embeddings ·") && line.hasPrefix(prefix) }
+            }
+            guard chatOrder.count == chatPrefixes.count,
+                  zip(chatOrder, chatOrder.dropFirst()).allSatisfy({ $0 < $1 }) else {
+                throw Failure(message: "chat measurement ordering changed in compact readout:\n\(text)")
+            }
+        }
         guard let profile = popup("Server Profile"), profile.titleOfSelectedItem == "Single Server",
               portShown("Server Port", "11434", in: panel), button("Edit Server Port")?.isEnabled == true,
               button("Reset Server Port")?.isEnabled == true, button("Edit Embeddings Port") == nil,
@@ -259,6 +320,13 @@ struct MenuObservability {
         menu.launchEnvironment.readBackendKey = { Data("fixture_only_Llama_Backend_0123456789".utf8) }
         menu.controlledProfile = nil
         let hold = home.appending(path: "hold-chat")
+        let metricPath = home.appending(path: "embed-metrics")
+        let b8500Before = try fixtureText("embeddings-b8500-before.prom")
+        let b8500After = try fixtureText("embeddings-b8500-after.prom")
+        let b13735Modern = try fixtureText("embeddings-b13735-metrics-3.prom")
+        func writeEmbeddingsMetrics(_ text: String) throws {
+            try Data(text.utf8).write(to: metricPath, options: .atomic)
+        }
         try Data().write(to: hold)
         try Data().write(to: home.appending(path: "embed-ready"))
         start.performClick(nil)
@@ -266,14 +334,180 @@ struct MenuObservability {
               !readout.string.contains(":\(chatPort) — ready"), !chatStatus.stringValue.hasSuffix("server ready"),
               panel.isVisible else { throw Failure(message: "slow chat blocked embeddings or reported false readiness: \(readout.string)") }
         try FileManager.default.removeItem(at: hold)
-        guard wait({ readout.string.contains(":\(chatPort) — ready") && readout.string.contains("Embeddings · Prompt total: 81 tokens") }),
+        // Verbatim b8500 pre-request capture (copied into tracked fixture asset).
+        try writeEmbeddingsMetrics(b8500Before)
+        guard wait({
+            menu.checkHealth()
+            return readout.string.contains(":\(chatPort) — ready") &&
+                readout.string.contains("Embeddings · Backend decode calls: 0") &&
+                readout.string.contains("Embeddings · Input tokens: not reported") &&
+                readout.string.contains("Embeddings · Input throughput: not reported") &&
+                readout.string.contains("Embeddings · Completed requests: not reported") &&
+                readout.string.contains("Embeddings · Processing now: 0") &&
+                readout.string.contains("Embeddings · Queued now: 0") &&
+                readout.string.contains("Embeddings · Generation: n/a") &&
+                !readout.string.contains("Embeddings · Prompt total: 0 tokens") &&
+                !readout.string.contains("Embeddings · Gen:") &&
+                !readout.string.contains("Embeddings · Generated:") &&
+                readout.string.contains("Prompt total: 23 tokens")
+        }),
               button("Stop Embeddings")?.isEnabled == true, button("Restart Embeddings")?.isEnabled == true
         else { throw Failure(message: "settings did not expose both live roles and verified actions: \(readout.string)") }
         try checkCopies(chatPort, embedPort)
-        let metricPath = home.appending(path: "embed-metrics")
-        for (fixture, expected) in [("114", "114 tokens"), ("stale", "stale"), ("disabled", "not supported")] {
-            try Data(fixture.utf8).write(to: metricPath, options: .atomic)
-            guard wait({ menu.checkHealth(); return readout.string.contains("Embeddings · Prompt total: \(expected)") }),
+
+        var shownPopover: NSPopover?
+        let observer = NotificationCenter.default.addObserver(forName: NSPopover.didShowNotification,
+                                                               object: nil, queue: nil) { notification in
+            MainActor.assumeIsolated { shownPopover = notification.object as? NSPopover }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        guard let primary = menu.statusItem.button, let statusView = primary.superview,
+              let action = primary.action else { throw Failure(message: "no status button anchor") }
+        let statusFrame = primary.frame
+        let anchor = NSPanel(contentRect: NSRect(x: 80, y: 560, width: 60, height: 36),
+                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        primary.removeFromSuperview()
+        primary.frame.origin = .zero
+        anchor.contentView?.addSubview(primary)
+        anchor.orderFront(nil)
+        defer {
+            shownPopover?.close()
+            anchor.orderOut(nil)
+            primary.removeFromSuperview()
+            primary.frame = statusFrame
+            statusView.addSubview(primary)
+        }
+        guard app.sendAction(action, to: primary.target, from: primary), wait({ shownPopover != nil }),
+              let popover = shownPopover, let dropdownContent = popover.contentViewController?.view,
+              let dropdownReadout = views(dropdownContent, NSTextView.self).first else {
+            throw Failure(message: "no readout in the real compact dropdown")
+        }
+        guard abs((dropdownReadout.enclosingScrollView?.contentView.bounds.origin.y ?? 1) - 0) < 0.5 else {
+            throw Failure(message: "compact dropdown readout was not at default top scroll")
+        }
+        guard dropdownReadout.string.contains("Embeddings · Backend decode calls: 0"),
+              dropdownReadout.string.contains("Embeddings · Input tokens: not reported"),
+              dropdownReadout.string.contains("Embeddings · Input throughput: not reported"),
+              dropdownReadout.string.contains("Embeddings · Generation: n/a"),
+              !dropdownReadout.string.contains("Embeddings · Prompt total: 0 tokens"),
+              !dropdownReadout.string.contains("Embeddings · Gen:"),
+              !dropdownReadout.string.contains("Embeddings · Generated:") else {
+            throw Failure(message: "compact dropdown did not surface owned embeddings decode/input semantics:\n\(dropdownReadout.string)")
+        }
+        try assertCompactVisibility(dropdownReadout, label: "initial compact b8500 sample", decodes: 0)
+        try assertCompactOrdering(dropdownReadout.string)
+
+        // Verbatim b8500 post-request capture: decode 0 -> 3.
+        try writeEmbeddingsMetrics(b8500After)
+        let firstPeriodic = ContinuousClock.now + .seconds(8)
+        while !dropdownReadout.string.contains("Embeddings · Backend decode calls: 3") && ContinuousClock.now < firstPeriodic {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        guard popover.isShown, shownPopover === popover,
+              dropdownReadout.string.contains("Embeddings · Backend decode calls: 3"),
+              dropdownReadout.string.contains("Embeddings · Input tokens: not reported"),
+              dropdownReadout.string.contains("Prompt total: 23 tokens") else {
+            throw Failure(message: "owned embeddings decode did not advance on the same open compact dropdown")
+        }
+        try assertCompactVisibility(dropdownReadout, label: "first periodic compact b8500 update", decodes: 3)
+        try assertCompactOrdering(dropdownReadout.string)
+
+        // Verbatim modern positive-input capture (b13735 metrics-3 fixture).
+        try writeEmbeddingsMetrics(b13735Modern)
+        let secondPeriodic = ContinuousClock.now + .seconds(8)
+        while !dropdownReadout.string.contains("Embeddings · Input tokens: 34 tokens") && ContinuousClock.now < secondPeriodic {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        guard popover.isShown, shownPopover === popover,
+              dropdownReadout.string.contains("Embeddings · Backend decode calls: 3"),
+              dropdownReadout.string.contains("Embeddings · Input tokens: 34 tokens"),
+              dropdownReadout.string.contains("Embeddings · Input throughput: 1354 tok/s") else {
+            throw Failure(message: "modern positive input sample did not appear as a second periodic update on the same open compact dropdown")
+        }
+        try assertCompactVisibility(dropdownReadout, label: "second periodic compact b13735 update", decodes: 3,
+                                    input: "34 tokens", rate: "1354 tok/s")
+        try assertCompactOrdering(dropdownReadout.string)
+        let pairedSize = popover.contentSize
+        popover.close()
+        for (name, size) in [("Single Server", NSSize(width: 490, height: 438)), ("Chat + Embeddings", pairedSize)] {
+            shownPopover = nil
+            guard choose(name, in: profile), app.sendAction(action, to: primary.target, from: primary),
+                  wait({ shownPopover != nil }), shownPopover === popover, popover.contentSize == size else {
+                throw Failure(message: "\(name) did not restore the expected size \(size) on the reused dropdown: \(popover.contentSize)")
+            }
+            popover.close()
+        }
+
+        // Synthetic: same-sample positive cumulative with zero input rate must keep genuine zero.
+        try writeEmbeddingsMetrics("""
+            llamacpp:prompt_tokens_total 34
+            llamacpp:prompt_tokens_seconds 0
+            llamacpp:tokens_predicted_total 0
+            llamacpp:predicted_tokens_seconds 0
+            llamacpp:n_decode_total 4
+            llamacpp:requests_processing 0
+            llamacpp:requests_deferred 0
+            """)
+        guard wait({
+            menu.checkHealth()
+            return readout.string.contains("Embeddings · Input tokens: 34 tokens") &&
+                readout.string.contains("Embeddings · Input throughput: 0 tok/s") &&
+                readout.string.contains("Embeddings · Backend decode calls: 4")
+        }) else { throw Failure(message: "positive cumulative embeddings input did not preserve genuine zero throughput: \(readout.string)") }
+
+        // Synthetic: ensure processing/deferred are not swapped and use role-specific labels.
+        try writeEmbeddingsMetrics("""
+            llamacpp:prompt_tokens_total 34
+            llamacpp:prompt_tokens_seconds 0
+            llamacpp:tokens_predicted_total 0
+            llamacpp:predicted_tokens_seconds 0
+            llamacpp:n_decode_total 5
+            llamacpp:requests_processing 2
+            llamacpp:requests_deferred 7
+            """)
+        guard wait({
+            menu.checkHealth()
+            return readout.string.contains("Embeddings · Processing now: 2") &&
+                readout.string.contains("Embeddings · Queued now: 7") &&
+                !readout.string.contains("Embeddings · Processing now: 7") &&
+                !readout.string.contains("Embeddings · Queued now: 2")
+        }) else { throw Failure(message: "processing/deferred embeddings gauges were swapped or mislabeled: \(readout.string)") }
+
+        // Synthetic: missing prompt fields remain missing even with other gauges present.
+        try writeEmbeddingsMetrics("""
+            llamacpp:n_decode_total 6
+            llamacpp:requests_processing 0
+            llamacpp:requests_deferred 0
+            """)
+        guard wait({
+            menu.checkHealth()
+            return readout.string.contains("Embeddings · Backend decode calls: 6") &&
+                readout.string.contains("Embeddings · Input tokens: not reported") &&
+                readout.string.contains("Embeddings · Input throughput: not reported")
+        }) else { throw Failure(message: "missing embeddings input fields were not kept missing: \(readout.string)") }
+
+        // Synthetic reset: new totals win and old rates are suppressed.
+        try writeEmbeddingsMetrics("""
+            llamacpp:prompt_tokens_total 3
+            llamacpp:prompt_tokens_seconds 999
+            llamacpp:tokens_predicted_total 0
+            llamacpp:predicted_tokens_seconds 0
+            llamacpp:n_decode_total 1
+            llamacpp:requests_processing 0
+            llamacpp:requests_deferred 0
+            """)
+        guard wait({
+            menu.checkHealth()
+            return readout.string.contains("Embeddings · Input tokens: 3 tokens") &&
+                readout.string.contains("Embeddings · Input throughput: checking after reset") &&
+                readout.string.contains("Embeddings · Backend decode calls: 1")
+        }) else { throw Failure(message: "embeddings counter reset did not suppress carried rates: \(readout.string)") }
+
+        for (fixture, expected) in [("stale", "stale"), ("disabled", "not supported")] {
+            try writeEmbeddingsMetrics(fixture)
+            guard wait({ menu.checkHealth(); return readout.string.contains("Embeddings · Backend decode calls: \(expected)") }),
+                  !readout.string.contains("Embeddings · Input tokens: 3 tokens"),
+                  !readout.string.contains("Embeddings · Input throughput: checking after reset"),
                   readout.string.contains("Prompt total: 23 tokens"), panel.isVisible
             else { throw Failure(message: "metrics did not update in place or stale/disabled leaked across roles: \(readout.string)") }
         }
@@ -350,10 +584,32 @@ struct MenuObservability {
                         "wrong-role refresh did not finish")
             try require(logs().filter { $0.hasSuffix("/v1/chat/completions 501") }.count == 1,
                         "refresh replayed permanent wrong-role evidence or the initial probe was missing")
+            try Data("""
+                llamacpp:prompt_tokens_total 0
+                llamacpp:prompt_tokens_seconds 0
+                llamacpp:tokens_predicted_total 17
+                llamacpp:predicted_tokens_seconds 88
+                llamacpp:n_decode_total 1
+                llamacpp:requests_processing 0
+                llamacpp:requests_deferred 0
+                """.utf8).write(to: home.appending(path: "embed-metrics"), options: .atomic)
             try Data().write(to: home.appending(path: "embed-ready"))
             try send(embedding)
             try require(wait { ready(chatPort) && item(model)?.isEnabled == true } && item("Open Web Chat")?.isEnabled == false,
                         "single Auto embeddings was not ready, or offered web chat")
+            let embeddingMeasurements = menu.measurements
+            try require(embeddingMeasurements.contains("Generation: n/a") &&
+                        embeddingMeasurements.contains("Input throughput: not reported") &&
+                        embeddingMeasurements.contains("Input tokens: not reported") &&
+                        embeddingMeasurements.contains("Backend decode calls: 1") &&
+                        embeddingMeasurements.contains("Completed requests: not reported") &&
+                        embeddingMeasurements.contains("Processing now: 0") &&
+                        embeddingMeasurements.contains("Queued now: 0") &&
+                        !embeddingMeasurements.contains(where: {
+                            $0.hasPrefix("Gen: ") || $0.hasPrefix("Prompt: ") ||
+                                $0.hasPrefix("Generated: ") || $0.hasPrefix("Prompt total: ")
+                        }) && !(menu.titles.first?.contains("tok/s") ?? false),
+                        "single Auto embeddings still showed generation metrics or hid decode/input semantics")
             try copy(model, "fixture/embeddings:v1.5")
             try require(logs().filter { $0.contains(" \(embedding) /v1/") && $0.hasSuffix("/v1/embeddings 200") }.count == 1,
                         "single Auto model did not make exactly one actual embeddings probe")
@@ -409,7 +665,7 @@ struct MenuObservability {
         try copy("Copy Embeddings Endpoint (/v1)", "http://127.0.0.1:\(embedPort)/v1")
         try copy("Copy Embeddings Model ID", "fixture/embeddings:v1.5")
         try require(menu.measurements.contains("Prompt total: 23 tokens") &&
-                    menu.titles.contains("Embeddings · Prompt total: 81 tokens"), "metrics landed on the wrong role")
+                    menu.titles.contains("Embeddings · Input tokens: 81 tokens"), "metrics landed on the wrong role")
         let chatPath = "chat/completions", embedPath = "embeddings"
         try require(logs().filter { $0.hasSuffix("/v1/\(chatPath) 200") }.count == 1 &&
                     logs().filter { $0.hasSuffix("/v1/\(embedPath) 200") }.count == 1,
@@ -450,6 +706,13 @@ struct MenuObservability {
         try require(wait { stopped(secondChat) && !ready(chatPort) && item("Start Server")?.isEnabled == true } &&
                     ready(embedPort) && !stopped(secondEmbed),
                     "chat stop affected embeddings")
+        let compactAfterChatStop = menu.makeDropdownMenu().items.prefix { !$0.isSeparatorItem }.map(\.title)
+        let chatPrefixes = ["Gen: ", "Prompt: ", "Generated: ", "Prompt total: ", "Processing: ", "Queued: ", "Decodes: "]
+        try require(compactAfterChatStop.contains(where: { $0.hasPrefix("Embeddings · Backend decode calls:") }) &&
+                    !compactAfterChatStop.contains(where: { line in
+                        !line.hasPrefix("Embeddings ·") && chatPrefixes.contains { line.hasPrefix($0) }
+                    }),
+                    "compact dropdown showed phantom chat metrics after stopping chat with embeddings still running")
         try send("Start Server")
         try require(wait { ready(chatPort) }, "chat did not restart beside live embeddings")
         let beforeOccupiedRestart = pid(chatPort, "chat.gguf")!

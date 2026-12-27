@@ -205,26 +205,66 @@ In a second **Bash** terminal on the remote client, paste the four copied values
   read -r -s -p 'Backend token (empty if off): ' TOKEN
   printf '\n'
   request() {
+    local response status body
     if [[ -n $TOKEN ]]; then
-      /usr/bin/curl --noproxy '*' --fail-with-body --silent --show-error \
-        --header @<(printf 'Authorization: Bearer %s\n' "$TOKEN") --json "$2" "$1"
+      response="$('/usr/bin/curl' --noproxy '*' --silent --show-error \
+        --write-out $'\n%{http_code}' \
+        --header @<(printf 'Authorization: Bearer %s\n' "$TOKEN") --json "$2" "$1")"
     else
-      /usr/bin/curl --noproxy '*' --fail-with-body --silent --show-error --json "$2" "$1"
+      response="$('/usr/bin/curl' --noproxy '*' --silent --show-error \
+        --write-out $'\n%{http_code}' --json "$2" "$1")"
     fi
+    status="${response##*$'\n'}"
+    body="${response%$'\n'*}"
+    [[ $status == 200 ]] || {
+      printf '%s\n' "$body"
+      return 1
+    }
+    printf '%s\n' "$body"
   }
   for url in "$CHAT_URL" "$EMBED_URL"; do
     [[ $url =~ ^http://127\.0\.0\.1:[0-9]+/v1$ ]] || exit 2
   done
   chat_json="$(python3 -c 'import json,sys; print(json.dumps({"model":sys.argv[1],"messages":[{"role":"user","content":"Say hello."}],"max_tokens":32}))' "$CHAT_MODEL")"
-  embed_json="$(python3 -c 'import json,sys; print(json.dumps({"model":sys.argv[1],"input":"A sample sentence."}))' "$EMBED_MODEL")"
   request "$CHAT_URL/chat/completions" "$chat_json"
   printf '\n'
-  request "$EMBED_URL/embeddings" "$embed_json"
-  printf '\n'
+  inputs=(
+    'A sample sentence.'
+    'The quick brown fox jumps over the lazy dog.'
+    'Telemetry distinguishes input tokens from generated words and counts of HTTP requests.'
+  )
+  for i in "${!inputs[@]}"; do
+    embed_json="$(python3 -c 'import json,sys; print(json.dumps({"model":sys.argv[1],"input":sys.argv[2]}))' "$EMBED_MODEL" "${inputs[$i]}")"
+    request "$EMBED_URL/embeddings" "$embed_json"
+    printf '\n'
+    if [[ $i -lt 2 ]]; then /bin/sleep 6; fi
+  done
 )
 ```
 
-Expect a chat `choices[0].message` and a nonempty `data[0].embedding` vector, respectively. Stop the SSH session afterward. These are owner-run requests against real models from a second machine. The sandbox fixtures prove launch argv, actual-role checks, copy values and isolated loopback behavior; they do not prove real inference, signing provenance, Gatekeeper acceptance, SSH reachability or client integration. No Agent Harness edits are needed to run these checks.
+Expect a chat `choices[0].message`, then three embeddings responses with nonempty `data[0].embedding` vectors (the helper enforces exact HTTP 200). Keep the compact dropdown open while those three requests run, verify Chat remains unchanged after its baseline probe, and send no extra chat requests. Stop the SSH session afterward. These are owner-run requests against real models from a second machine. The sandbox fixtures prove launch argv, actual-role checks, copy values and isolated loopback behavior; they do not prove real inference, signing provenance, Gatekeeper acceptance, SSH reachability or client integration. No Agent Harness edits are needed to run these checks.
+
+To compare listener metrics, use the copied embeddings base URL converted to root metrics: `${EMBED_URL%/v1}/metrics` (not `/v1/metrics`). Run it after the app’s periodic poll (or repeat it) because throughput gauges are scrape-window-sensitive:
+
+```bash
+(
+  set -e
+  set +x
+  read -r -p 'Embeddings base URL (/v1): ' EMBED_URL
+  [[ $EMBED_URL =~ ^http://127\.0\.0\.1:[0-9]+/v1$ ]] || exit 2
+  read -r -s -p 'Backend token (empty if off): ' TOKEN
+  printf '\n'
+  metrics_url="${EMBED_URL%/v1}/metrics"
+  if [[ -n $TOKEN ]]; then
+    /usr/bin/curl --noproxy '*' --silent --show-error --write-out $'\n%{http_code}' \
+      --header @<(printf 'Authorization: Bearer %s\n' "$TOKEN") "$metrics_url"
+  else
+    /usr/bin/curl --noproxy '*' --silent --show-error --write-out $'\n%{http_code}' "$metrics_url"
+  fi
+)
+```
+
+Compare dropdown values to `llamacpp:n_decode_total` and, when reported, `llamacpp:prompt_tokens_total` / `llamacpp:prompt_tokens_seconds`. A sample with positive prompt total and `prompt_tokens_seconds 0` is still meaningful for that sample. Very brief processing bursts may not appear in a five-second gauge window.
 
 ## Seamless Model Switching (llama-swap inspired)
 
@@ -288,11 +328,11 @@ llama-menu displays the latest performance data from the selected listener:
 - `Started outside llama-menu · read-only` — a `llama-server` process was detected that the app did not start
 
 **Metrics readout** (live in the dropdown and **Settings & Inspection**, with listener identity beside the measurements):
-- `Gen: 33 tok/s` — generation throughput
-- `Prompt: 120 tok/s` — prompt processing throughput
-- `Prompt total` and `Generated` — prompt and generated token totals since the server's last reset
-- `Processing` and `Queued` — active processing and deferred requests, when reported
-- `Decodes` — total decode iterations, when reported
+- Chat listeners show `Gen`, `Prompt`, `Generated`, and `Prompt total` in the usual llama.cpp meaning.
+- Owned embeddings listeners show `Generation: n/a`, `Input throughput`, `Input tokens`, and `Backend decode calls` (`llamacpp:n_decode_total`).
+- Embeddings `Completed requests` is intentionally `not reported` (no proxy request counting).
+- Chat keeps `Processing` and `Queued`; owned embeddings use `Processing now` and `Queued now` for those instantaneous gauges, including real reported zeros.
+- Before any positive embeddings input accounting is observed, upstream `prompt_tokens_* = 0` is treated as `not reported` rather than inferred inactivity; once positive input totals are present, a reported `Input throughput: 0 tok/s` is shown as genuine zero.
 
 The app polls health and telemetry every five seconds (more often while starting). For owned servers, **ready** also requires a role probe on the current listener. External detection remains read-only: its health label reports `/health`, not proof of chat or embedding inference. An occupied or unknown endpoint alone is not evidence of another `llama-server`. For PID, listener, and diagnostic details, open **Settings & Inspection**.
 

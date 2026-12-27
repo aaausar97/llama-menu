@@ -19,7 +19,8 @@ private final class Wire: URLProtocol {
         }
         let (path, bearer, code, body) = step
         let url = request.url!
-        precondition(url == Self.baseURL.appending(path: path) && request.httpMethod == "GET")
+        let method = ["v1/chat/completions", "v1/embeddings"].contains(path) ? "POST" : "GET"
+        precondition(url == Self.baseURL.appending(path: path) && request.httpMethod == method)
         precondition(request.value(forHTTPHeaderField: "Authorization") == bearer.map { "Bearer \($0)" })
         precondition(request.value(forHTTPHeaderField: "Cookie") == nil)
         if code == 0 {
@@ -73,6 +74,57 @@ struct ProbeTests {
         await check("CLI stops on a bind conflict", gui: false, reuse: .occupied,
                     expected: .failed(.occupied), calls: ["reuse"])
         print("PASS: GUI TIME_WAIT fallback requires exact HTTP refusal; conflicts, timeouts and CLI policy preserved")
+    }
+
+    private static func checkRoles(_ probe: ProbeClient) async throws {
+        let id = " a/B:C.gguf "
+        let listed: Wire.Step = ("v1/models", "test-token", 200, #"{"data":[{"id":" a/B:C.gguf "}]}"#)
+        let chat = #"{"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"z"}}]}"#
+        let eos = #"{"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}]}"#
+        let reasoning = #"{"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","reasoning_content":"z","content":null}}]}"#
+        let embeddings = #"{"data":[{"index":0,"embedding":[1,0.2,-0.4]}]}"#
+        func verify(_ role: ServerRole, _ steps: [Wire.Step], expected: ProbeError? = nil, allow: Int = 2) async throws {
+            Wire.steps = steps
+            var checks = 0
+            do {
+                let advertised = try await probe.verifyRole(role) {
+                    checks += 1
+                    return checks <= allow
+                }
+                precondition(expected == nil && advertised == id)
+            } catch let error as ProbeError {
+                precondition(error == expected, "unexpected role result: \(error)")
+            }
+            let expectedChecks = steps.count + (expected == .cancelled ? 1 : 0)
+            precondition(checks == expectedChecks && Wire.steps!.isEmpty, "role requests escaped their ownership guards")
+        }
+        for reply in [chat, eos, reasoning] {
+            try await verify(.chat, [listed, ("v1/chat/completions", "test-token", 200, reply)])
+        }
+        try await verify(.embeddings, [listed, ("v1/embeddings", "test-token", 200, embeddings)])
+        try await verify(.chat, [], expected: .cancelled, allow: 0)
+        try await verify(.chat, [listed], expected: .cancelled, allow: 1)
+        for listing in [#"{"data":[{"id":"a"},{"id":"b"}]}"#, #"{"data":[{"id":"  "}]}"#,
+                        #"{"data":[{"id":"x"}],"error":{"message":"not a listing"}}"#] {
+            try await verify(.chat, [("v1/models", "test-token", 200, listing)], expected: .invalidPayload)
+        }
+        for reply in [#"{"choices":[{"message":{"content":"looks plausible"}}]}"#,
+                      #"{"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":null}}]}"#,
+                      #"{"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":7}}]}"#,
+                      #"{"object":"chat.completion","choices":[{"index":0,"message":{"role":"user","content":""}}]}"#,
+                      embeddings,
+                      #"{"object":"chat.completion","error":{"message":"hidden"},"choices":[{"index":0,"message":{"role":"assistant","content":"x"}}]}"#] {
+            try await verify(.chat, [listed, ("v1/chat/completions", "test-token", 200, reply)], expected: .invalidPayload)
+        }
+        for vector in ["{}", #"{"data":[{"index":1,"embedding":[1]}]}"#,
+                       #"{"data":[{"index":0,"embedding":[]}]}"#,
+                       #"{"data":[{"index":0,"embedding":[1,true]}]}"#,
+                       #"{"data":[{"index":0,"embedding":[1e309]}]}"#,
+                       #"{"error":{"message":"hidden"},"data":[{"index":0,"embedding":[1]}]}"#] {
+            try await verify(.embeddings, [listed, ("v1/embeddings", "test-token", 200, vector)], expected: .invalidPayload)
+        }
+        Wire.steps = nil
+        print("PASS: exact model ID, role-specific bounded requests, ownership guards, genuine responses and error envelope rejection")
     }
 
     static func main() async throws {
@@ -177,6 +229,7 @@ struct ProbeTests {
         await verify(denied, maySendKey: false) // The association disappeared before the real key.
         Wire.steps = nil
         print("PASS: /props proof requires both denials and valid keyed success; no real key after failed controls or lost association")
+        try await checkRoles(probe)
         if offline { return }
 
         func exists(_ file: String) -> Bool { FileManager.default.fileExists(atPath: CommandLine.arguments[1] + "/" + file) }
@@ -198,5 +251,22 @@ struct ProbeTests {
         precondition(cancelled == .failed(.cancelled))
         try await waitFor("cancel.closed")
         print("PASS: blocked redirect, real timeout and in-flight cancellation closed socket")
+
+        let failures: [(String, ProbeError)] = [
+            ("role-limit-models", .invalidPayload), ("role-limit-reply", .invalidPayload),
+            ("role-redirect", .http(307)), ("role-stall", .timeout)
+        ]
+        for (fixture, expected) in failures {
+            let roleProbe = ProbeClient(baseURL: url.appending(path: fixture), bearer: "test-token", timeout: 0.5)
+            do {
+                _ = try await roleProbe.verifyRole(.chat) { true }
+                fatalError("invalid role fixture accepted: \(fixture)")
+            } catch let error as ProbeError {
+                precondition(error == expected, "\(fixture): \(error)")
+            }
+        }
+        precondition(!exists("role-followed"))
+        try await waitFor("role-stall.closed")
+        print("PASS: role verification caps both streamed bodies, blocks POST redirect and closes stalled inference")
     }
 }

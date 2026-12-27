@@ -19,16 +19,32 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     private var modelFiles: (models: [ModelFile], drafts: [ModelFile])?
     private static let advancedTitle = "Advanced Settings"
     private static let metricsTitle = "📊 Metrics"
-    private var child: OwnedChild?
+    private final class Managed {
+        var child: OwnedChild?
+        var plan: LaunchPlan?
+        var model = ""
+        var health: Health?
+        var observation = MenuObservation()
+        var polling: Task<Void, Never>?
+        var proof: (ObservationSelection, Result<String, ProbeError>)?
+        var retryRole = false
+        var rows: [String] = []
+        var error: String?
+    }
+
+    private let primary = Managed()
+    private let embeddings = Managed()
+    private var child: OwnedChild? { primary.child }
     private var changing = false
     private var blockedEndpoint: Bind?
     private var externalRows: [String] = []
-    private var ownedRows: [String] = []
+    private var ownedRows: [String] { primary.rows }
     private var idleFallback: (target: Bind, health: Health)?
     private var preflight: Task<Void, Never>?
+    private var pairIssue: String?
     var currentModel: String = ""
     var isRunning: Bool { child != nil }
-    private var lastHealth: Health?
+    private var lastHealth: Health? { primary.health }
     var modelLoaded: Bool { isRunning && lastHealth == .ready }
     var lastActivity: Date = Date()
     var customFlags: [String] = []
@@ -52,14 +68,25 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     var useSpeculative: Bool = false
     var draftModel: String = ""
 
-    private var observation = MenuObservation()
-    private var polling: Task<Void, Never>?
+    private var observation: MenuObservation { primary.observation }
+    private var polling: Task<Void, Never>? { primary.polling }
+    private var combined: Bool { preferences.bool(forKey: "combinedProfile") }
+    private var primaryPortTitle: String { combined ? "Chat Port" : "Server Port" }
+    private var chatModel: String { preferences.string(forKey: "chatModel") ?? "" }
+    private var embeddingsModel: String { preferences.string(forKey: "embeddingsModel") ?? "" }
+    private static let defaultEmbeddingsPort: UInt16 = 8081
+    private var embeddingsPortText: String {
+        preferences.string(forKey: "embeddingsPort") ?? String(Self.defaultEmbeddingsPort)
+    }
+    private var roleChoice: RoleChoice {
+        preferences.string(forKey: "serverRole").flatMap(RoleChoice.init(rawValue:)) ?? .auto
+    }
 
     var launchEnvironment = LaunchEnvironment()
     var modelsDir: String { launchEnvironment.modelsDirectory }
-    private var ownedEndpoint: Bind?
+    private var ownedEndpoint: Bind? { primary.plan?.endpoint }
     private var appliedSettings: GUISettings?
-    private var ownedCredential: BackendKey?
+    private var ownedCredential: BackendKey? { primary.plan?.credential }
     private var configuredEndpoint: Result<(endpoint: Bind, hostSource: String, portSource: String), Error> {
         Result { try LaunchCore.guiEndpoint(settings, custom: customFlags, environment: launchEnvironment) }
     }
@@ -97,7 +124,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
 
     func ctx(_ v: Int) -> String { v >= 1024 ? "\(v/1024)K" : "\(v)" }
 
-    private var modelTuningEditable: Bool { !currentModel.isEmpty && customFlags.isEmpty }
+    private var tuningModel: String { combined ? chatModel : currentModel }
+    private var modelTuningEditable: Bool { !tuningModel.isEmpty && customFlags.isEmpty }
 
     private func loadedModelTuning(for model: String) -> ModelTuning {
         GUISettings.load(for: launchEnvironment.modelPath(model), defaults: preferences).modelTuning()
@@ -105,12 +133,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
 
     private func displayedModelTuning() -> ModelTuning {
         guard modelTuningEditable else { return settings.modelTuning() }
-        return loadedModelTuning(for: currentModel)
+        return loadedModelTuning(for: tuningModel)
     }
 
     private func saveModelTuning(_ tuning: ModelTuning) {
         guard modelTuningEditable, let tuning = tuning.validated else { return }
-        GUISettings.saveModelTuning(tuning, for: launchEnvironment.modelPath(currentModel), defaults: preferences)
+        GUISettings.saveModelTuning(tuning, for: launchEnvironment.modelPath(tuningModel), defaults: preferences)
         settings.applyModelTuning(tuning)
         updateMenu()
     }
@@ -149,12 +177,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     private var chatStatus: String {
         guard let serverURL else { return "Web chat: no valid address configured" }
         let state: String
-        if child?.stopping == true { state = "server stopping" }
+        if primary.plan?.role == .embeddings { state = "Embeddings only — no chat server" }
+        else if child?.stopping == true { state = "server stopping" }
         else if child == nil { state = "configured address; no managed server" }
         else if modelLoaded {
             state = observation.choice.selection?.ownedEndpoint == ownedEndpoint
                 ? "server ready" : "server ready; listener not uniquely verified"
-        } else { state = lastHealth?.message ?? "checking server readiness" }
+        } else { state = primary.error ?? lastHealth?.message ?? "checking server readiness" }
         return "Web chat: \(serverURL) — \(state)"
     }
 
@@ -223,7 +252,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         guard menu === inspection?.more.menu else { return }
         let advanced = makeAdvancedMenu(configured: configuredEndpoint, metrics: nil, drafts: modelFiles?.drafts ?? [])
         let actions = advanced.items.filter { item in
-            if let submenu = item.submenu { return !StatusSurface.directGroups.contains(submenu.title) }
+            if let submenu = item.submenu {
+                return submenu.title != primaryPortTitle && !StatusSurface.directGroups.contains(submenu.title)
+            }
             return item.action != nil && item.action != #selector(revertModelTuning)
         }
         advanced.removeAllItems()
@@ -240,7 +271,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         NSApp.sendAction(action, to: item.target, from: item)
     }
 
-    private var canReplace: Bool { !changing && (!isRunning || (modelLoaded && child?.stopping == false)) }
+    private var canReplace: Bool {
+        !changing && (!isRunning || (child?.stopping == false && (modelLoaded || primary.error != nil)))
+    }
     private func canLaunch(to endpoint: Bind?) -> Bool {
         guard let endpoint else { return false }
         return canReplace && (isRunning || blockedEndpoint != endpoint)
@@ -297,7 +330,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 statusTitle = "● \(currentModel)\(idleStr)"
             }
         } else if isRunning {
-            let status = lastHealth?.message ??
+            let status = primary.error ?? lastHealth?.message ??
                 (ownedCredential == nil ? "checking readiness" : ProbeError.backendAuthenticationNotVerified.message)
             statusTitle = "● \(currentModel) \(status)..."
         } else if !compact && polling != nil && idleFallback?.target != next?.endpoint {
@@ -349,13 +382,37 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 addStatus("Telemetry: \(reason)")
             }
         }
+        if combined || embeddings.child != nil || embeddings.error != nil {
+            if let error = embeddings.error { addStatus("Embeddings · \(error)") }
+            if let endpoint = embeddings.plan?.endpoint, let child = embeddings.child {
+                let state = child.stopping ? "stopping" : embeddings.health?.message ?? "checking readiness"
+                addStatus("Embeddings · \(embeddings.model) · This app PID: \(child.pid) · \(endpoint) — \(state)")
+                if !compact && embeddings.plan?.credential != nil && embeddings.health == .ready {
+                    addStatus("Embeddings · Authenticated backend")
+                }
+                if let id = embeddings.observation.modelID.flatMap(modelPreview) { addStatus("Embeddings · Model: \(id)") }
+                let lines = measurementLines(embeddings.observation.metrics())
+                for line in compact ? Array(lines[3...5]) : lines { addStatus("Embeddings · \(line)") }
+            } else if combined && embeddings.error == nil {
+                addStatus("Embeddings · stopped")
+            }
+        }
+        if let plan = primary.plan, combined || plan.role == .embeddings {
+            let state = child?.stopping == true ? "stopping" : lastHealth?.message ?? "checking readiness"
+            addStatus("\(plan.role.title) · \(plan.endpoint) — \(state)")
+            if let id = observation.modelID.flatMap(modelPreview) { addStatus("\(plan.role.title) · Model: \(id)") }
+        } else if combined && child == nil {
+            addStatus("Chat · stopped")
+        }
+        if let error = primary.error, !isRunning || statusTitle.contains(error) == false { addStatus(error) }
+        if combined, let pairIssue { addStatus(pairIssue) }
         menu.addItem(NSMenuItem.separator())
 
         // Model list with sizes
         for m in files.models {
             let check = (isRunning && modelLoaded && currentModel == m.file) ? " ✓" : ""
             let item = NSMenuItem(title: "\(m.file) (\(formatSize(m.size)))\(check)", action: #selector(switchModel(_:)), keyEquivalent: "")
-            item.target = self; item.representedObject = m.file; item.isEnabled = canSwitchModel; menu.addItem(item)
+            item.target = self; item.representedObject = m.file; item.isEnabled = !combined && canSwitchModel; menu.addItem(item)
         }
         if files.models.isEmpty {
             let i = NSMenuItem(title: "No .gguf files in \(modelsDir)", action: nil, keyEquivalent: "")
@@ -381,16 +438,30 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         let gateway = copyAssociation()
         addCopyItem(.apiEndpoint, gateway: gateway, to: menu)
         addCopyItem(.modelID, gateway: gateway, to: menu)
+        if combined || embeddings.child != nil {
+            func roleAction(_ title: String, _ action: Selector, enabled: Bool) {
+                let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+                item.target = self
+                item.isEnabled = enabled
+            }
+            roleAction("Start / Apply Pair", #selector(startPair), enabled: combined && !changing)
+            roleAction("Start Embeddings", #selector(startEmbeddings), enabled: combined && !changing && embeddings.child == nil)
+            roleAction("Stop Embeddings", #selector(stopEmbeddings), enabled: !changing && embeddings.child?.stopping == false)
+            roleAction("Restart Embeddings", #selector(restartEmbeddings), enabled: combined && !changing && embeddings.child?.stopping == false)
+            addCopyItem(.apiEndpoint, gateway: nil, to: menu, forEmbeddings: true)
+            addCopyItem(.modelID, gateway: nil, to: menu, forEmbeddings: true)
+        }
         let wl = NSMenuItem(title: "Open Web Chat", action: #selector(openWeb), keyEquivalent: "w"); wl.target = self; menu.addItem(wl)
         menu.addItem(withTitle: "Refresh Server", action: #selector(refreshServer), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Refresh Chat", action: #selector(checkHealth), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Refresh Chat", action: #selector(refreshChat), keyEquivalent: "").target = self
         let q = NSMenuItem(title: "Quit", action: #selector(quitApp), keyEquivalent: "q"); q.target = self; menu.addItem(q)
 
-        s.isEnabled = canLaunch && !isRunning
+        s.isEnabled = (combined ? !changing : canLaunch) && !isRunning
         x.isEnabled = !changing && child?.stopping == false
         ul.isEnabled = x.isEnabled
-        r.isEnabled = canLaunch && isRunning
-        wl.isEnabled = (ownedEndpoint ?? next?.endpoint)?.directURL != nil
+        r.isEnabled = (combined ? !changing && child?.stopping == false : canLaunch && isRunning)
+        wl.isEnabled = primary.plan?.role != .embeddings && (!combined || modelLoaded) &&
+            (ownedEndpoint ?? next?.endpoint)?.directURL != nil
         return menu
     }
 
@@ -496,7 +567,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         let savedHost = (try? LocalBindAddress(settings.serverHost, setting: "Server Host"))?.text ?? "(invalid)"
         let hostMenu = bindMenu("Server Host", value: savedHost, defaultValue: Bind.standard.host,
                                 edit: #selector(editServerHost), reset: #selector(resetServerHost))
-        let portMenu = bindMenu("Server Port", value: String(settings.serverPort), defaultValue: String(Bind.standard.port),
+        let portMenu = bindMenu(primaryPortTitle, value: String(settings.serverPort), defaultValue: String(Bind.standard.port),
                                 edit: #selector(editServerPort), reset: #selector(resetServerPort))
         if let next {
             if next.hostSource != "Server Host" {
@@ -561,7 +632,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
 
         adv.addItem(NSMenuItem.separator())
         let cf = NSMenuItem(title: "Custom Flags...", action: #selector(customCmd), keyEquivalent: "e"); cf.target = self; adv.addItem(cf)
-        cf.isEnabled = (try? launchEnvironment.backendMode()) == .local
+        cf.isEnabled = !combined && (try? launchEnvironment.backendMode()) == .local
+        if !customFlags.isEmpty {
+            adv.addItem(withTitle: "Clear Custom Flags", action: #selector(clearCustomFlags), keyEquivalent: "").target = self
+        }
+        if combined {
+            bindNote("Chat + Embeddings uses generated arguments only. The two models share this Mac’s memory.", in: adv)
+            if !customFlags.isEmpty { bindNote("Clear Custom Flags in More Settings before starting the pair.", in: adv) }
+        }
         let rd = NSMenuItem(title: "Reset to Defaults", action: #selector(resetAll), keyEquivalent: ""); rd.target = self; adv.addItem(rd)
         return adv
     }
@@ -602,7 +680,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     }
     @objc func revertModelTuning() {
         guard modelTuningEditable else { return }
-        let modelPath = launchEnvironment.modelPath(currentModel)
+        let modelPath = launchEnvironment.modelPath(tuningModel)
         GUISettings.removeModelTuning(for: modelPath, defaults: preferences)
         settings.applyModelTuning(GUISettings.load(for: modelPath, defaults: preferences).modelTuning())
         updateMenu()
@@ -613,7 +691,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     }
 
     private func applyLaunchTuning() {
-        if isRunning { launch(model: currentModel, flags: customFlags, applyPending: false) } else { updateMenu() }
+        if isRunning && !combined { launch(model: currentModel, flags: customFlags, applyPending: false) }
+        else { updateMenu() }
     }
 
     @objc private func editServerHost() {
@@ -623,15 +702,56 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     }
 
     @objc private func editServerPort() {
-        editBindField("Server Port", value: String(settings.serverPort), help: "Enter a port from 1 to 65535.") {
-            try settings.selectServerPort($0, defaults: preferences)
+        let title = primaryPortTitle
+        editBindField(title, value: String(settings.serverPort), help: "Enter a port from 1 to 65535.") {
+            try settings.selectServerPort($0, defaults: preferences, setting: title)
+            pairIssue = nil
         }
+    }
+
+    @objc private func selectProfile(_ control: NSPopUpButton) {
+        preferences.set(control.indexOfSelectedItem == 1, forKey: "combinedProfile")
+        pairIssue = nil
+        updateMenu()
+    }
+
+    @objc private func selectSingleRole(_ control: NSPopUpButton) {
+        guard let selected = control.selectedItem?.representedObject as? String else { return }
+        preferences.set(selected, forKey: "serverRole")
+        updateMenu()
+    }
+
+    @objc private func selectPairModel(_ control: NSPopUpButton) {
+        guard let key = control.identifier?.rawValue else { return }
+        preferences.set(control.selectedItem?.representedObject as? String, forKey: key)
+        pairIssue = nil
+        updateMenu()
+    }
+
+    @objc private func editEmbeddingsPort() {
+        editBindField("Embeddings Port", value: embeddingsPortText, help: "Enter a port from 1 to 65535.") {
+            let port = try Bind.tcpPort($0, setting: "Embeddings Port")
+            preferences.set(String(port), forKey: "embeddingsPort")
+            pairIssue = nil
+        }
+    }
+
+    @objc private func resetEmbeddingsPort() {
+        preferences.removeObject(forKey: "embeddingsPort")
+        pairIssue = nil
+        updateMenu()
+    }
+
+    @objc private func clearCustomFlags() {
+        customFlags = []
+        pairIssue = nil
+        updateMenu()
     }
 
     private func editBindField(_ name: String, value: String, help: String, save: (String) throws -> Void) {
         let alert = NSAlert()
         alert.messageText = name
-        alert.informativeText = "\(help) Use Restart Server to apply changes to a running server."
+        alert.informativeText = "\(help) \(combined ? "Use Start / Apply Pair to apply changes." : "Use Restart Server to apply changes to a running server.")"
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
         field.stringValue = value
         alert.accessoryView = field
@@ -655,11 +775,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
 
     @objc private func resetServerPort() {
         settings.resetServerPort(defaults: preferences)
+        pairIssue = nil
         updateMenu()
     }
 
     @objc func resetAll() {
         settings.reset(defaults: preferences)
+        for key in ["combinedProfile", "chatModel", "embeddingsModel", "embeddingsPort", "serverRole"] {
+            preferences.removeObject(forKey: key)
+        }
+        pairIssue = nil
         useSpeculative = false; draftModel = ""; customFlags = []
         updateMenu()
     }
@@ -671,10 +796,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         }
         return try LaunchCore.guiArguments(seed, modelPath: launchEnvironment.modelPath(currentModel),
                                            draftPath: selectedDraft.map(launchEnvironment.modelPath),
-                                           custom: customFlags, environment: launchEnvironment)
+                                           custom: customFlags, role: roleChoice, environment: launchEnvironment)
     }
 
     @objc func customCmd() {
+        guard !combined else { return }
         let seed: [String]
         do { seed = try editorArguments() }
         catch { sa("Invalid launch endpoint", error.localizedDescription); return }
@@ -693,7 +819,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     // ─── MODEL SWITCHING ─────────────────────────────────────────────────────────
 
     @objc func switchModel(_ s: NSMenuItem) {
-        guard let f = s.representedObject as? String else { return }
+        guard !combined, let f = s.representedObject as? String else { return }
         launch(model: f, flags: [], applyPending: false)
     }
 
@@ -703,13 +829,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
 
     @objc func startServer() {
         guard !isRunning else { return }
-        launch(model: currentModel, flags: customFlags, applyPending: true)
+        if combined { applyPair(.chat) }
+        else { launch(model: currentModel, flags: customFlags, applyPending: true) }
     }
 
     @objc func restartServer() {
         guard isRunning else { return }
-        launch(model: currentModel, flags: customFlags, applyPending: true)
+        if combined { applyPair(.chat) }
+        else { launch(model: currentModel, flags: customFlags, applyPending: true) }
     }
+
+    @objc private func startPair() { applyPair(nil) }
+    @objc private func startEmbeddings() {
+        if embeddings.child == nil { applyPair(.embeddings) }
+    }
+    @objc private func restartEmbeddings() {
+        if embeddings.child != nil { applyPair(.embeddings) }
+    }
+    @objc private func stopEmbeddings() { stop(embeddings) { _ in } }
 
     private struct PreparedLaunch {
         let plan: LaunchPlan
@@ -718,15 +855,139 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         let flags: [String]
     }
 
+    private func applyPair(_ only: ServerRole?) {
+        guard combined, !changing else { return }
+        guard customFlags.isEmpty else {
+            pairIssue = "Chat + Embeddings requires generated arguments. Clear Custom Flags or switch to Single Server."
+            updateMenu()
+            return
+        }
+        let chat = chatModel, embed = embeddingsModel, port = embeddingsPortText
+        var chatSettings = settings
+        let embedSettings = settings, environment = launchEnvironment, draft = selectedDraft
+        if only != .embeddings, !chat.isEmpty { chatSettings.applyModelTuning(loadedModelTuning(for: chat)) }
+        let stagedChat = chatSettings
+        pairIssue = nil
+        changing = true
+        updateMenu()
+        preflight = Task {
+            let plans = await Task.detached { Result {
+                guard only != nil || (!chat.isEmpty && !embed.isEmpty) else {
+                    throw LaunchFailure("Select both a Chat Model and an Embeddings Model in Settings & Inspection.")
+                }
+                func prepare(_ role: ServerRole, _ model: String, _ settings: GUISettings) throws -> PreparedLaunch {
+                    guard !model.isEmpty else {
+                        throw LaunchFailure("Select a \(role.title) Model in Settings & Inspection.")
+                    }
+                    do {
+                        let portOverride = role == .embeddings ? try Bind.tcpPort(port, setting: "Embeddings Port") : nil
+                        let plan = try LaunchCore.plan(.gui(settings), model: model, draft: role == .chat ? draft : nil,
+                                                       role: role == .chat ? .chat : .embeddings,
+                                                       portOverride: portOverride, environment: environment)
+                        return PreparedLaunch(plan: plan, settings: settings, model: model, flags: [])
+                    } catch { throw LaunchFailure("\(role.title) · \(error.localizedDescription)") }
+                }
+                let chatPlan = only == .embeddings ? nil : try prepare(.chat, chat, stagedChat)
+                let embedPlan = only == .chat ? nil : try prepare(.embeddings, embed, embedSettings)
+                // Check saved port inequality without planning the retained role.
+                let chatPort = try chatPlan?.plan.endpoint.port
+                    ?? environment.env["LLAMA_SERVER_PORT"].map { try Bind.tcpPort($0, setting: "LLAMA_SERVER_PORT") }
+                    ?? stagedChat.serverPort
+                let embedPort = try embedPlan?.plan.endpoint.port ?? Bind.tcpPort(port, setting: "Embeddings Port")
+                guard chatPort != embedPort else {
+                    throw LaunchFailure("Chat and Embeddings must use different ports.")
+                }
+                return (chatPlan, embedPlan)
+            }}.value
+            guard !Task.isCancelled else { return }
+            do {
+                let (chatPlan, embedPlan) = try plans.get()
+                func checkBind(_ prepared: PreparedLaunch, in server: Managed) async throws {
+                    let plan = prepared.plan
+                    if let problem = await bindProblem(plan.endpoint, allowing: server) {
+                        throw LaunchFailure("\(plan.role.title) · endpoint \(plan.endpoint) \(problem).")
+                    }
+                }
+                if let chatPlan, let embedPlan {
+                    try await checkBind(chatPlan, in: primary)
+                    guard !Task.isCancelled else { return }
+                    try await checkBind(embedPlan, in: embeddings)
+                    guard !Task.isCancelled else { return }
+                    preflight = nil
+                    // Each slot reaps, checks availability and polls readiness independently.
+                    async let chatStarted: Void = applyPrepared(chatPlan, in: primary, replaceUnchanged: false)
+                    async let embedStarted: Void = applyPrepared(embedPlan, in: embeddings, replaceUnchanged: false)
+                    _ = await (chatStarted, embedStarted)
+                } else if let prepared = chatPlan ?? embedPlan {
+                    let server = prepared.plan.role == .chat ? primary : embeddings
+                    let sibling = server === primary ? embeddings : primary
+                    let endpoint = prepared.plan.endpoint
+                    if sibling.child?.running == true, let active = sibling.plan?.endpoint {
+                        guard active.host == endpoint.host else {
+                            throw LaunchFailure("Use Start / Apply Pair to change the shared Host while both roles are running.")
+                        }
+                        guard active.port != endpoint.port else {
+                            throw LaunchFailure("\(prepared.plan.role.title) · endpoint \(endpoint) is occupied by the other running role.")
+                        }
+                    }
+                    try await checkBind(prepared, in: server)
+                    guard !Task.isCancelled else { return }
+                    preflight = nil
+                    await applyPrepared(prepared, in: server, replaceUnchanged: true)
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                pairIssue = error.localizedDescription
+            }
+            preflight = nil
+            changing = false
+            updateMenu()
+        }
+    }
+
+    private func bindProblem(_ endpoint: Bind, allowing server: Managed?) async -> String? {
+        if let server, server.plan?.endpoint == endpoint, let child = server.child, child.running {
+            let pid = child.pid
+            let exclusive = await observesOwnedBind(pid, at: endpoint)
+            if child.running { return exclusive ? nil : "could not be verified as an exclusive app-owned listener" }
+        }
+        let initial = await health(at: endpoint)
+        switch initial.endpoint {
+        case .unavailable: return nil
+        case .occupied: return "is occupied (\(initial.message))"
+        case .uncertain: return "could not be verified as free (\(initial.message))"
+        }
+    }
+
+    private func applyPrepared(_ prepared: PreparedLaunch, in server: Managed, replaceUnchanged: Bool) async {
+        let plan = prepared.plan
+        if !replaceUnchanged, server.child?.running == true, server.child?.stopping == false, server.error == nil,
+           server.plan?.arguments == plan.arguments, server.plan?.executable == plan.executable,
+           server.plan?.credential?.value == plan.credential?.value { return }
+        if server.child != nil {
+            let stopped = await withCheckedContinuation { continuation in
+                stopOwned(server) { continuation.resume(returning: $0) }
+            }
+            guard stopped else { return }
+        }
+        if let problem = await bindProblem(plan.endpoint, allowing: nil) {
+            server.error = "\(plan.role.title) · endpoint \(plan.endpoint) \(problem)"
+        } else {
+            do { try spawn(prepared, in: server) }
+            catch { server.error = "\(plan.role.title) · \(error.localizedDescription)" }
+        }
+        updateMenu()
+    }
+
     private func launch(model: String, flags: [String], applyPending: Bool) {
-        guard canReplace else { return }
+        guard !combined, canReplace else { return }
         var launchSettings = settingsForLaunch(applyPending: applyPending)
         if flags.isEmpty && !model.isEmpty {
             launchSettings.applyModelTuning(loadedModelTuning(for: model))
         }
-        let environment = launchEnvironment, draft = selectedDraft, staged = launchSettings
+        let environment = launchEnvironment, draft = selectedDraft, staged = launchSettings, role = roleChoice
         let makePlan = {
-            try LaunchCore.plan(.gui(staged), model: model, draft: draft, custom: flags, environment: environment)
+            try LaunchCore.plan(.gui(staged), model: model, draft: draft, custom: flags, role: role, environment: environment)
         }
         func apply(_ result: Result<LaunchPlan, Error>) {
             do {
@@ -755,8 +1016,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         // Keep the current child's observation alive while checking its replacement.
         let plan = prepared.plan
         if child == nil {
-            polling?.cancel()
-            polling = nil
+            primary.polling?.cancel()
+            primary.polling = nil
         }
         changing = true
         updateMenu()
@@ -803,21 +1064,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 checkAndStart(prepared)
                 return
             }
-            cancelPolling()
-            blockedEndpoint = nil
             do {
-                child = try OwnedChild(plan)
-                ownedEndpoint = plan.endpoint
-                ownedCredential = plan.credential
-                appliedSettings = prepared.settings
-                currentModel = prepared.model
-                customFlags = prepared.flags
-                if prepared.flags.isEmpty, !prepared.model.isEmpty {
-                    settings.applyModelTuning(loadedModelTuning(for: prepared.model))
-                }
-                lastActivity = Date()
-                updateMenu()
-                schedulePoll(attempts: 60)
+                try spawn(prepared, in: primary)
             } catch {
                 updateMenu()
                 sa("Failed", error.localizedDescription)
@@ -825,47 +1073,86 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         }
     }
 
-    private func cancelPolling() {
-        polling?.cancel()
-        polling = nil
-        lastHealth = nil
-        idleFallback = nil
-        externalRows = []
-        ownedRows = []
-        observation = MenuObservation()
+    private func spawn(_ prepared: PreparedLaunch, in server: Managed) throws {
+        let owned = try OwnedChild(prepared.plan)
+        cancelPolling(server)
+        server.child = owned
+        server.plan = prepared.plan
+        server.model = prepared.model
+        server.error = nil
+        server.proof = nil
+        if server === primary {
+            blockedEndpoint = nil
+            appliedSettings = prepared.settings
+            currentModel = prepared.model
+            customFlags = prepared.flags
+            if prepared.flags.isEmpty, !prepared.model.isEmpty {
+                settings.applyModelTuning(loadedModelTuning(for: prepared.model))
+            }
+            lastActivity = Date()
+        }
+        updateMenu()
+        schedulePoll(server, attempts: 60)
     }
 
-    private func clearChild() {
-        cancelPolling()
-        child = nil
-        appliedSettings = nil
-        ownedEndpoint = nil
-        ownedCredential = nil
+    private func cancelPolling(_ server: Managed) {
+        server.polling?.cancel()
+        server.polling = nil
+        server.retryRole = false
+        server.health = nil
+        server.rows = []
+        server.observation = MenuObservation()
+        if server === primary {
+            idleFallback = nil
+            externalRows = []
+        }
+    }
+
+    private func clearChild(_ server: Managed, error: String? = nil) {
+        cancelPolling(server)
+        server.child = nil
+        server.plan = nil
+        server.proof = nil
+        server.error = error
+        if server === primary { appliedSettings = nil }
         updateMenu()
     }
 
-    private func stop(completion: @escaping (Bool) -> Void) {
-        guard !changing, let owned = child, !owned.stopping else { completion(false); return }
-        do { try owned.requestStop() }
-        catch {
-            if !owned.running { clearChild() }
-            sa("Not stopped", error.localizedDescription)
-            completion(false)
-            return
-        }
+    private func stop(_ server: Managed? = nil, completion: @escaping (Bool) -> Void) {
+        guard !changing else { completion(false); return }
         changing = true
-        cancelPolling()
+        stopOwned(server ?? primary) { [self] stopped in
+            changing = false
+            updateMenu()
+            completion(stopped)
+        }
+    }
+
+    private func stopOwned(_ server: Managed, completion: @escaping (Bool) -> Void) {
+        guard let owned = server.child else { completion(true); return }
+        if !owned.stopping {
+            do { try owned.requestStop() }
+            catch {
+                if !owned.running {
+                    clearChild(server)
+                    completion(owned.reaped)
+                } else {
+                    server.error = "Cannot stop owned server"
+                    completion(false)
+                }
+                return
+            }
+        }
+        cancelPolling(server)
         updateMenu()
         let deadline = DispatchTime.now() + 3
         @MainActor func waitForExit() {
-            guard child === owned else { return }
+            guard server.child === owned else { completion(false); return }
             if !owned.running {
-                changing = false
-                clearChild()
+                clearChild(server)
                 completion(owned.reaped)
             } else if DispatchTime.now() >= deadline {
-                changing = false
-                sa("Stop timed out", "The server is still stopping.")
+                server.error = "Stop timed out; server is still stopping"
                 completion(false)
             } else {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { waitForExit() }
@@ -877,7 +1164,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     @objc func stopServer() { stop { _ in } }
     @objc func unload() { stopServer() }
     @objc func openWeb() {
-        if let serverURL, let url = URL(string: serverURL) { NSWorkspace.shared.open(url) }
+        if primary.plan?.role != .embeddings, (!combined || modelLoaded),
+           let serverURL, let url = URL(string: serverURL) { NSWorkspace.shared.open(url) }
     }
     @objc func quitApp() {
         if dropdown != nil { statusPopover.close() }
@@ -890,19 +1178,27 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     }
 
     func prepareToQuit(reply: @escaping (Bool) -> Void) -> NSApplication.TerminateReply {
-        if !isRunning {
-            preflight?.cancel()
-            preflight = nil
-            cancelPolling()
-            changing = false
+        preflight?.cancel()
+        if preflight != nil { preflight = nil; changing = false }
+        let owned = [primary, embeddings].filter { $0.child != nil }
+        if owned.isEmpty {
+            cancelPolling(primary)
             return .terminateNow
         }
-        guard !changing, child?.stopping != true else { return .terminateCancel }
-        stop { stopped in
-            // A successful stop already completes asynchronously. Reply before
-            // a new menu action can launch another child.
-            if stopped { reply(true) }
-            else { DispatchQueue.main.async { reply(false) } }
+        guard !changing else { return .terminateCancel }
+        changing = true
+        var pending = owned.count, complete = true
+        for server in owned {
+            stopOwned(server) { [self] stopped in
+                pending -= 1
+                complete = complete && stopped
+                if pending == 0 {
+                    DispatchQueue.main.async {
+                        self.changing = false
+                        reply(complete)
+                    }
+                }
+            }
         }
         return .terminateLater
     }
@@ -924,6 +1220,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                              key: BackendKey) async -> Inventory.AuthenticationProof {
         await Inventory.proveAuthentication(for: observation, owner: owner, endpoint: endpoint, key: key,
                                             explicitGUIBind: true)
+    }
+
+    func proveRole(_ selection: ObservationSelection, role: ServerRole, key: BackendKey?) async throws -> String {
+        try await selection.proveRole(role, key: key)
     }
 
     func fetchDetails(for selection: ObservationSelection, key: BackendKey?) async -> ObservationSelection.Details? {
@@ -955,10 +1255,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         let source: ObservationSelection
         let gateway: GatewayAssociation?
         let text: String
+        let forEmbeddings: Bool
     }
 
-    private func copyValue(_ kind: CopyKind, gateway: GatewayAssociation?) -> CopyValue? {
-        guard !changing, child?.stopping != true, observation.canCopy,
+    private func copyValue(_ kind: CopyKind, gateway: GatewayAssociation?, forEmbeddings: Bool = false) -> CopyValue? {
+        let server = forEmbeddings ? embeddings : primary
+        let observation = server.observation
+        guard !changing, server.child?.stopping != true, observation.canCopy,
               let source = observation.choice.selection else { return nil }
         let text: String?
         switch kind {
@@ -969,7 +1272,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             if let gateway { text = gateway.modelID }
             else { text = observation.copyableModelID }
         }
-        return text.map { CopyValue(kind: kind, source: source, gateway: gateway, text: $0) }
+        return text.map { CopyValue(kind: kind, source: source, gateway: gateway, text: $0, forEmbeddings: forEmbeddings) }
     }
 
     private func modelPreview(_ id: String) -> String? {
@@ -1038,9 +1341,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         ]
     }
 
-    private func addCopyItem(_ kind: CopyKind, gateway: GatewayAssociation?, to menu: NSMenu) {
-        let item = menu.addItem(withTitle: kind.title, action: #selector(copyObservedValue(_:)), keyEquivalent: "")
-        let value = copyValue(kind, gateway: gateway)
+    private func addCopyItem(_ kind: CopyKind, gateway: GatewayAssociation?, to menu: NSMenu, forEmbeddings: Bool = false) {
+        let title = forEmbeddings ? (kind == .apiEndpoint ? "Copy Embeddings Endpoint (/v1)" : "Copy Embeddings Model ID") : kind.title
+        let item = menu.addItem(withTitle: title, action: #selector(copyObservedValue(_:)), keyEquivalent: "")
+        let value = copyValue(kind, gateway: gateway, forEmbeddings: forEmbeddings)
         item.target = self
         item.representedObject = value
         item.isEnabled = value != nil
@@ -1051,60 +1355,97 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     #endif
 
     @objc private func copyObservedValue(_ item: NSMenuItem) {
-        guard item.isEnabled, let value = item.representedObject as? CopyValue,
-              copyValue(value.kind, gateway: copyAssociation()) == value else { return }
+        guard item.isEnabled, let value = item.representedObject as? CopyValue else { return }
+        func currentValue() -> CopyValue? {
+            copyValue(value.kind, gateway: value.forEmbeddings ? nil : copyAssociation(), forEmbeddings: value.forEmbeddings)
+        }
+        guard currentValue() == value else { return }
         Task {
             #if MENU_TEST
             let current = await copyListenerIsCurrent(value.source)
             #else
             let current = await value.source.isCurrent()
             #endif
-            guard current, copyValue(value.kind, gateway: copyAssociation()) == value else { return }
+            guard current, currentValue() == value else { return }
             clipboard(value.text)
         }
     }
 
     @objc private func refreshServer() {
         modelFiles = scanModelFiles()
-        checkHealth()
+        refreshChat()
         updateMenu()
     }
 
-    @objc func checkHealth() {
-        guard !changing else { return }
-        if let owned = child, !owned.running { clearChild() }
-        guard child?.stopping != true, polling == nil else { return }
-        schedulePoll(attempts: 1)
+    @objc private func refreshChat() { checkHealth(retryTransientRole: true) }
+
+    @objc func checkHealth() { checkHealth(retryTransientRole: false) }
+
+    private func checkHealth(retryTransientRole: Bool) {
+        for server in [primary, embeddings] {
+            guard server === primary || server.child != nil else { continue }
+            if let owned = server.child, owned.stopping {
+                if !changing && !owned.running { clearChild(server) }
+                continue
+            }
+            guard !changing || server.child != nil else { continue }
+            if retryTransientRole, case .failure(let error) = server.proof?.1 {
+                switch error {
+                case .timeout, .offline, .refused, .http(408), .http(429), .http(500...599):
+                    server.retryRole = true
+                default: break
+                }
+            }
+            guard server.polling == nil else { continue }
+            schedulePoll(server, attempts: 1)
+        }
     }
 
-    private func schedulePoll(attempts: Int) {
-        polling = Task { [child, fallbackTarget] in
-            // A cancelled generation must never release its successor's reservation.
-            defer { if !Task.isCancelled { polling = nil } }
+    private func schedulePoll(_ server: Managed, attempts: Int) {
+        let owned = server.child, plan = server.plan
+        let target = plan?.endpoint ?? fallbackTarget
+        let sibling = server === primary ? embeddings : primary
+        let primarySlot = server === primary
+        server.polling = Task {
+            defer {
+                if !Task.isCancelled {
+                    server.retryRole = false
+                    server.polling = nil
+                }
+            }
+            @MainActor func stillRunning() -> Bool {
+                guard !Task.isCancelled, server.child === owned else { return false }
+                if owned?.running == false {
+                    let error = plan.map { "\($0.role.title) · \($0.endpoint): owned server exited (\(server.model))" }
+                    clearChild(server, error: error)
+                    return false
+                }
+                return true
+            }
             for attempt in 1...attempts {
-                let (owner, report) = await inventory(childPID: child?.pid, target: fallbackTarget)
-                guard !Task.isCancelled, self.child === child else { return }
-                var titles = report.externalTitles(excluding: owner)
-                if child?.running == false { clearChild(); return }
-                let launched = child == nil ? nil : fallbackTarget
-                if child == nil, self.fallbackTarget == fallbackTarget {
-                    if let fallbackTarget {
-                        idleFallback = report.fallback.map { (fallbackTarget, $0) }
-                        let occupied = report.rows.contains { $0.observation.claims(fallbackTarget) }
+                guard stillRunning() else { return }
+                let (owner, report) = await inventory(childPID: owned?.pid, target: target)
+                guard stillRunning() else { return }
+                let launched = plan?.endpoint
+                let key = plan?.credential
+                let rows = report.rows.filter { $0.observation.runtime.pid != sibling.child?.pid }
+                var titles = primarySlot ? Inventory(rows: rows, fallback: report.fallback).externalTitles(excluding: owner) : []
+                if primarySlot, owned == nil, fallbackTarget == target {
+                    if let target {
+                        idleFallback = report.fallback.map { (target, $0) }
+                        let occupied = report.rows.contains { $0.observation.claims(target) }
                         if occupied || report.fallback?.endpoint != .uncertain {
-                            blockedEndpoint = (occupied || report.fallback?.endpoint == .occupied) ? fallbackTarget : nil
+                            blockedEndpoint = (occupied || report.fallback?.endpoint == .occupied) ? target : nil
                         }
                     } else {
                         idleFallback = nil
                         blockedEndpoint = nil
                     }
                 }
-                let key = ownedCredential
-                let choice = ObservationChoice(report.observations, owner: owner, ownedEndpoint: launched)
+                let choice = ObservationChoice(launched == nil ? rows.map(\.observation) : report.observations,
+                                               owner: owner, ownedEndpoint: launched)
                 let selection = choice.selection
-                // Local readiness can cover grouped sockets; sampling and authenticated
-                // readiness both require a single, unchanged listener.
-                let row = report.rows.first { row in
+                let row = rows.first { row in
                     if let launched {
                         return row.observation.runtime == owner && row.observation.isBound(to: launched)
                     }
@@ -1112,65 +1453,102 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 }
                 let notVerified = Health.failed(.backendAuthenticationNotVerified)
                 @MainActor func publish(_ result: Health?) {
-                    let authenticated = key != nil
-                    let selected = authenticated && result != .ready ? .none : choice
-                    let starting = child != nil && attempts > 1 && (result == nil || row?.health == .loading)
-                    observation.observe(selected, health: result, starting: starting)
-                    externalRows = titles
-                    ownedRows = report.rows.compactMap {
-                        guard $0.observation.runtime == owner else { return nil }
-                        let health = authenticated ? ($0.observation == row?.observation ? result : nil) : $0.health
-                        return "This app  \(Inventory.Row(observation: $0.observation, health: health).title)"
+                    let selected = key != nil && result != .ready ? .none : choice
+                    let starting = owned != nil && attempts > 1 && (result == nil || row?.health == .loading)
+                    server.observation.observe(selected, health: result, starting: starting)
+                    if primarySlot {
+                        externalRows = titles
+                        server.rows = rows.compactMap {
+                            guard $0.observation.runtime == owner else { return nil }
+                            return "This app  \(Inventory.Row(observation: $0.observation, health: $0.observation == row?.observation ? result : nil).title)"
+                        }
                     }
-                    lastHealth = result
+                    server.health = result
                     updateMenu()
                 }
 
                 var result = row?.health
-                if let key {
-                    result = notVerified
-                    if let owner, let launched, let row, let selection,
-                       selection.observation == row.observation, row.health == .ready {
-                        // Keep a previous proof and sample only while rechecking the same listener.
-                        if observation.choice != choice { publish(notVerified) }
-                        let proof = await proveAuthentication(for: row.observation, owner: owner,
-                                                              endpoint: launched, key: key)
-                        guard !Task.isCancelled, self.child === child else { return }
-                        if child?.running == false { clearChild(); return }
-                        if proof == .verified { result = .ready }
-                        if proof == .unverified {
-                            publish(notVerified)
-                            return // Keep Stop available; retry on the next periodic poll.
+                var verifiedID: String?
+                if let plan {
+                    if result == .ready, let owner, let row, let selection, selection.observation == row.observation {
+                        if let key {
+                            if server.observation.choice != choice { publish(notVerified) }
+                            let proof = await proveAuthentication(for: row.observation, owner: owner, endpoint: plan.endpoint, key: key)
+                            guard stillRunning() else { return }
+                            if proof != .verified {
+                                publish(notVerified)
+                                if proof == .unverified || attempt == attempts { return }
+                                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                                continue
+                            }
                         }
+                        let retry: Bool
+                        if case .failure = server.proof?.1 { retry = server.retryRole }
+                        else { retry = false }
+                        server.retryRole = false
+                        if server.proof?.0 != selection || retry {
+                            // Never keep the previous listener's ready/copy state while proving a new one.
+                            publish(.loading)
+                            let proof: Result<String, ProbeError>
+                            do { proof = .success(try await proveRole(selection, role: plan.role, key: key)) }
+                            catch let error as ProbeError { proof = .failure(error) }
+                            catch { proof = .failure(.invalidPayload) }
+                            guard stillRunning() else { return }
+                            if proof == .failure(.cancelled) { publish(nil); return }
+                            server.proof = (selection, proof)
+                        }
+                        switch server.proof?.1 {
+                        case .success(let id):
+                            verifiedID = id
+                            server.error = nil
+                        case .failure(let error):
+                            server.error = "\(plan.role.title) · /\(plan.role.path) on \(plan.endpoint): \(error.message) (\(server.model))"
+                            publish(.failed(error))
+                            return
+                        case nil: break
+                        }
+                    } else if key != nil {
+                        result = notVerified
+                    } else if result == .ready {
+                        // Public health can't prove the role on grouped or contested sockets.
+                        publish(nil)
+                        return
                     }
                 }
                 publish(result)
-                if let selection, child == nil || result == .ready {
+                if let selection, owned == nil || result == .ready {
                     let details = await fetchDetails(for: selection, key: key)
-                    guard !Task.isCancelled, self.child === child else { return }
-                    if child?.running == false { clearChild(); return }
-                    if let details {
-                        observation.receive(details)
-                    } else {
-                        // Identity changed during the probes; neither readiness nor copy
-                        // may inherit the result for the old listener.
-                        observation.observe(.none, health: nil, starting: true)
-                        if child == nil, let row, let index = titles.firstIndex(of: row.externalTitle) {
-                            titles[index] = Inventory.Row(observation: row.observation, health: nil).externalTitle
+                    guard stillRunning() else { return }
+                    if var details {
+                        if owned != nil, details.modelID != verifiedID { details = .init(metrics: details.metrics, modelID: nil) }
+                        if primarySlot, owned != nil, case .success(let metrics) = details.metrics {
+                            let previous = server.observation.metrics().live
+                            if let previous, (metrics.promptTokens != previous.promptTokens || metrics.generated != previous.generated ||
+                                              metrics.decodes != previous.decodes || (metrics.processing ?? 0) > 0) { lastActivity = Date() }
                         }
-                        externalRows = titles
-                        ownedRows = []
-                        lastHealth = key == nil ? nil : notVerified
+                        server.observation.receive(details)
+                    } else {
+                        // Identity changed during sampling; don't lend readiness or copies to the successor.
+                        server.observation.observe(.none, health: nil, starting: true)
+                        if primarySlot {
+                            if owned == nil, let row, let index = titles.firstIndex(of: row.externalTitle) {
+                                titles[index] = Inventory.Row(observation: row.observation, health: nil).externalTitle
+                            }
+                            externalRows = titles
+                            server.rows = []
+                        }
+                        server.health = key == nil ? nil : notVerified
                     }
                     updateMenu()
                     if details != nil || key != nil || attempt == attempts { return }
-                } else if child == nil || result == .ready {
+                } else if owned == nil {
                     return
                 }
                 if attempt < attempts {
                     do { try await Task.sleep(for: .seconds(1)) } catch { return }
-                } else if attempts > 1 {
-                    sa("Timeout", "Server not ready: \(result?.message ?? "unknown").")
+                } else if attempts > 1, let plan {
+                    server.error = "\(plan.role.title) · \(plan.endpoint): not ready (\(result?.message ?? "no verified listener"))"
+                    updateMenu()
                 }
             }
         }
@@ -1240,9 +1618,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
 
     @MainActor private final class StatusSurface: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
         private static let hostTitle = "Server Host"
-        private static let portTitle = "Server Port"
         private static let tuningGroups = ["Context Size", "KV Cache", "Batch Size", "Parallel Slots", "Workload Presets"]
-        static let directGroups = [hostTitle, portTitle] + tuningGroups
+        static let directGroups = [hostTitle] + tuningGroups
         static let moreTitle = "More Settings"
 
         let content: NSView
@@ -1252,6 +1629,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         lazy var more = NSPopUpButton(frame: .zero, pullsDown: true)
         private lazy var host = NSTextField(labelWithString: "")
         private lazy var port = NSTextField(labelWithString: "")
+        private lazy var editPort = NSButton(title: "Edit…", target: target, action: #selector(editServerPort))
+        private lazy var resetPort = NSButton(title: "Reset", target: target, action: #selector(resetServerPort))
+        private let profile = NSPopUpButton()
+        private let singleRole = NSPopUpButton()
+        private let chatModel = NSPopUpButton()
+        private let embeddingsModel = NSPopUpButton()
+        private lazy var embeddingsPort = NSTextField(labelWithString: "")
+        private var singleRoleRow: NSView?
+        private var pairSettings: NSView?
+        private var pairActions: NSView?
+        private var pairCopies: NSView?
+        private var modelViews: [NSView] = []
+        private var modelChoices: [String] = []
         private lazy var revert = NSButton(title: "Revert Model Tuning to Fallback", target: nil, action: nil)
         private var pickers: [NSSegmentedControl] = []
         private let readout = NSTextView.scrollableTextView()
@@ -1277,8 +1667,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             }
             let editHost = button("Edit…", "Edit Server Host", #selector(editServerHost))
             let resetHost = button("Reset", "Reset Server Host", #selector(resetServerHost))
-            let editPort = button("Edit…", "Edit Server Port", #selector(editServerPort))
-            let resetPort = button("Reset", "Reset Server Port", #selector(resetServerPort))
             let binds = NSGridView(views: [[host, editHost, resetHost], [port, editPort, resetPort]])
             binds.xPlacement = .leading
             let tuning = NSGridView(views: zip(Self.tuningGroups, pickers).map { title, picker in
@@ -1294,17 +1682,50 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             more.menu?.autoenablesItems = false
             let extras = NSStackView(views: [revert, more])
             extras.spacing = 8
-            let settings = NSStackView(views: [binds, tuning, extras])
+            func popupRow(_ label: String, _ popup: NSPopUpButton, _ action: Selector) -> NSStackView {
+                popup.setAccessibilityLabel(label)
+                popup.target = target
+                popup.action = action
+                return NSStackView(views: [NSTextField(labelWithString: label), popup])
+            }
+            profile.addItems(withTitles: ["Single Server", "Chat + Embeddings"])
+            let profileRow = popupRow("Server Profile", profile, #selector(selectProfile(_:)))
+            singleRole.menu?.autoenablesItems = false
+            for choice in RoleChoice.allCases {
+                singleRole.addItem(withTitle: choice.rawValue.capitalized)
+                singleRole.lastItem?.representedObject = choice.rawValue
+            }
+            let roleRow = popupRow("Server Role", singleRole, #selector(selectSingleRole(_:)))
+            singleRoleRow = roleRow
+            chatModel.identifier = NSUserInterfaceItemIdentifier("chatModel")
+            embeddingsModel.identifier = NSUserInterfaceItemIdentifier("embeddingsModel")
+            for control in [chatModel, embeddingsModel] {
+                control.widthAnchor.constraint(lessThanOrEqualToConstant: 420).isActive = true
+                control.cell?.lineBreakMode = .byTruncatingMiddle
+                control.menu?.autoenablesItems = false
+            }
+            let chat = popupRow("Chat Model", chatModel, #selector(selectPairModel(_:)))
+            let embed = popupRow("Embeddings Model", embeddingsModel, #selector(selectPairModel(_:)))
+            let editEmbeddings = button("Edit…", "Edit Embeddings Port", #selector(editEmbeddingsPort))
+            let resetEmbeddings = button("Reset", "Reset Embeddings Port", #selector(resetEmbeddingsPort))
+            let embedPort = NSStackView(views: [embeddingsPort, editEmbeddings, resetEmbeddings])
+            let pair = NSStackView(views: [chat, embed, embedPort])
+            pair.orientation = .vertical
+            pair.alignment = .leading
+            pair.spacing = 4
+            pairSettings = pair
+            let settings = NSStackView(views: [profileRow, roleRow, pair, binds, tuning, extras])
             settings.orientation = .vertical
             settings.alignment = .leading
             settings.spacing = 8
-            let keys: [NSView] = [editHost, resetHost, editPort, resetPort] + pickers + [revert, more]
+            let keys: [NSView] = [profile, singleRole, chatModel, embeddingsModel, editEmbeddings, resetEmbeddings,
+                                  editHost, resetHost, editPort, resetPort] + pickers + [revert, more]
             return (settings, keys)
         }
 
         init(target: AppDelegate, isInspection: Bool) {
             self.target = target
-            let frame = NSRect(x: 0, y: 0, width: isInspection ? 660 : 490, height: isInspection ? 708 : 438)
+            let frame = NSRect(x: 0, y: 0, width: isInspection ? 660 : 490, height: isInspection ? 750 : 438)
             content = NSView(frame: frame)
             panel = isInspection ? NSPanel(contentRect: frame, styleMask: [.titled, .closable, .resizable],
                                            backing: .buffered, defer: false) : nil
@@ -1324,6 +1745,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             let refresh = actionRow(["Refresh Server", "Refresh Chat", "Open Web Chat"])
             let server = actionRow(["Start Server", "Stop Server", "Restart Server", "Unload Model"])
             let footer = actionRow([CopyKind.apiEndpoint.title, CopyKind.modelID.title, "Quit"])
+            let pairs = actionRow(isInspection
+                ? ["Start / Apply Pair", "Start Embeddings", "Stop Embeddings", "Restart Embeddings"]
+                : ["Start / Apply Pair", "Stop Embeddings"])
+            let embeddingsCopies = actionRow(["Copy Embeddings Endpoint (/v1)", "Copy Embeddings Model ID"])
+            pairActions = pairs
+            pairCopies = embeddingsCopies
             let extra: NSView
             let extraKeys: [NSView]
             if let panel {
@@ -1332,7 +1759,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 panel.isReleasedWhenClosed = false
                 panel.hidesOnDeactivate = false
                 panel.delegate = self
-                panel.minSize = NSSize(width: 610, height: 610)
+                panel.minSize = NSSize(width: 610, height: 685)
                 panel.center()
                 let close = NSButton(title: "Close", target: panel, action: #selector(NSWindow.close))
                 close.keyEquivalent = "\u{1b}"
@@ -1363,7 +1790,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             modelScroll.hasVerticalScroller = true
             modelScroll.documentView = modelList
             let modelHelp = NSTextField(labelWithString: "Models — click or press Return to launch")
-            let bottom = NSStackView(views: [modelHelp, modelScroll, server] + (isInspection ? [extra, footer] : [footer, extra]))
+            modelViews = [modelHelp, modelScroll]
+            let bottom = NSStackView(views: modelViews + [server, pairs, embeddingsCopies] +
+                                     (isInspection ? [extra, footer] : [footer, extra]))
             bottom.orientation = .vertical
             bottom.alignment = .leading
             bottom.spacing = 8
@@ -1398,7 +1827,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 modelScroll.widthAnchor.constraint(equalTo: bottom.widthAnchor),
                 modelScroll.heightAnchor.constraint(equalToConstant: 96),
             ])
-            let quickKeys = refresh.arrangedSubviews + [modelList] + server.arrangedSubviews
+            let quickKeys = refresh.arrangedSubviews + [modelList] + server.arrangedSubviews +
+                pairs.arrangedSubviews + embeddingsCopies.arrangedSubviews
             let keyViews = quickKeys + (isInspection ? extraKeys + footer.arrangedSubviews : footer.arrangedSubviews + extraKeys)
             for (view, next) in zip(keyViews, keyViews.dropFirst()) { view.nextKeyView = next }
             keyViews.last?.nextKeyView = keyViews.first
@@ -1408,7 +1838,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         func focusModels() {
             guard let window = content.window else { return }
             window.makeKey()
-            window.makeFirstResponder(modelList)
+            let first: NSView? = modelList.isHiddenOrHasHiddenAncestor ? actionButtons.first : modelList
+            window.makeFirstResponder(first)
         }
 
         @objc private func performAction(_ sender: NSButton) {
@@ -1489,14 +1920,57 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             return item
         }
 
+        private func updateProfile() {
+            guard let target else { return }
+            let combined = target.combined
+            let showSecondary = combined || target.embeddings.child != nil
+            pairActions?.isHidden = !showSecondary
+            pairCopies?.isHidden = !showSecondary
+            for view in modelViews { view.isHidden = combined }
+            for button in actionButtons where button.title == "Start / Apply Pair" ||
+                button.title == "Start Embeddings" || button.title == "Restart Embeddings" {
+                button.isHidden = !combined
+            }
+            guard panel != nil else { return }
+            singleRoleRow?.isHidden = combined
+            pairSettings?.isHidden = !combined
+            profile.selectItem(at: combined ? 1 : 0)
+            singleRole.selectItem(withTitle: target.roleChoice.rawValue.capitalized)
+            guard combined else { return }
+            let available = modelItems.compactMap(modelFile)
+            for (picker, saved) in [(chatModel, target.chatModel), (embeddingsModel, target.embeddingsModel)] {
+                if available != modelChoices || picker.numberOfItems == 0 ||
+                    (!saved.isEmpty && picker.item(withTitle: saved) == nil) {
+                    picker.removeAllItems()
+                    picker.addItem(withTitle: "Choose a model…")
+                    for file in available { picker.addItem(withTitle: file); picker.lastItem?.representedObject = file }
+                    if !saved.isEmpty && !available.contains(saved) {
+                        picker.addItem(withTitle: saved)
+                        picker.lastItem?.representedObject = saved
+                        picker.lastItem?.isEnabled = false
+                    }
+                }
+                picker.selectItem(withTitle: saved)
+                if saved.isEmpty { picker.selectItem(at: 0) }
+            }
+            modelChoices = available
+            embeddingsPort.stringValue = "Embeddings Port: \(target.embeddingsPortText)"
+        }
+
         func update(from snapshot: NSMenu, chatStatus: String) {
             self.snapshot = snapshot
             if chat.stringValue != chatStatus { chat.stringValue = chatStatus }
             updateModels(from: snapshot)
-            let hostItem = group(Self.hostTitle), portItem = group(Self.portTitle)
+            updateProfile()
+            let label = target?.primaryPortTitle ?? "Server Port"
+            let hostItem = group(Self.hostTitle), portItem = group(label)
             if panel != nil {
                 if let title = hostItem?.title, host.stringValue != title { host.stringValue = title }
-                if let title = portItem?.title, port.stringValue != title { port.stringValue = title }
+                if let title = portItem?.title, port.stringValue != title {
+                    port.stringValue = title
+                    editPort.setAccessibilityLabel("Edit \(label)")
+                    resetPort.setAccessibilityLabel("Reset \(label)")
+                }
                 let canRevert = advanced?.items.first { $0.action == #selector(revertModelTuning) }?.isEnabled == true
                 if revert.isEnabled != canRevert { revert.isEnabled = canRevert }
             }

@@ -108,6 +108,9 @@ private final class Menu: AppDelegate {
     }
 
     var advertisedModel = "fake-advertised-model"
+    override func proveRole(_ selection: ObservationSelection, role: ServerRole, key: BackendKey?) async throws -> String {
+        advertisedModel
+    }
     var detailsKey: BackendKey?
     var detailsListener: Observation?
     var useExternalWire = false
@@ -791,8 +794,8 @@ struct MenuTests {
                 RunLoop.current.run(until: Date().addingTimeInterval(0.02))
             }
         }
-        func respond(_ result: Health) {
-            require(menu.healthRequests.count == 1, "missing or stacked health request")
+        func respond(_ result: Health, line: UInt = #line) {
+            require(menu.healthRequests.count == 1, "missing or stacked health request at line \(line) (\(menu.title))")
             menu.healthRequests.removeFirst().resume(returning: result)
         }
         func tick() { RunLoop.current.run(until: Date().addingTimeInterval(0.1)) }
@@ -878,12 +881,8 @@ struct MenuTests {
         menu.extraOwnedSocket = true
         respond(.ready)
         require(menu.metricTitles.contains("Gen: ambiguous listener"), "grouped owned sockets were sampled")
-        if !menu.modelLoaded || menu.rendered?.item(withTitle: "Restart Server")?.isEnabled != true {
-            menu.stopServer()
-            require(!menu.isRunning, "cleanup of fake child")
-            print("FAIL: verified ready owned row with grouped sockets disabled restart")
-            exit(1)
-        }
+        require(!menu.modelLoaded && menu.rendered?.item(withTitle: "Restart Server")?.isEnabled == false,
+                "ambiguous socket incorrectly inherited verified role readiness")
         let retryDeadline = Date().addingTimeInterval(1.1)
         RunLoop.current.run(until: retryDeadline)
         precondition(menu.healthRequests.isEmpty && menu.metricsRequests.isEmpty,
@@ -894,12 +893,13 @@ struct MenuTests {
         menu.contested = true
         menu.checkHealth()
         respond(.ready)
+        tick()
         require(!menu.modelLoaded && menu.rendered?.item(withTitle: "Restart Server")?.isEnabled == false,
                 "contested owned row retained readiness")
         precondition(menu.metricsRequests.isEmpty)
         menu.contested = false
         menu.extraOwnedSocket = false
-        print("PASS: verified grouped owned row finishes startup and keeps controls without sampling; contested row fails closed")
+        print("PASS: grouped and contested sockets do not inherit role readiness; Stop remains available")
 
         menu.checkHealth()
         respond(.ready)

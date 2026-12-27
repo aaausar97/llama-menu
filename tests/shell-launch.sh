@@ -154,6 +154,7 @@ echo 'PASS: checkout llama start: exact argv and inherited output'
 
 llama start spec > "$tmp/out" 2> "$tmp/err"
 ready
+[[ $(<"$tmp/role-hits") == $'/v1/chat/completions\n/v1/chat/completions' ]] || fail 'wrapper chat readiness contract'
 status=$(LLAMA_SERVER_BIN=/missing llama status)
 [[ $status == *"PID: $(<"$CAPTURE.pid")"* && $status == *"speculative"* ]] || fail "wrong custom child status: $status"
 check_argv -m "$LLAMA_MODELS_DIR/$main" "${endpoint[@]}" --spec-draft-model "$LLAMA_MODELS_DIR/$draft" \
@@ -385,7 +386,15 @@ expect_launch_failure 'LLAMA_SERVER_BIN is not an executable regular file' /usr/
 )
 expect_launch_failure 'LLAMA_SERVER_HOST' /usr/bin/env LLAMA_SERVER_HOST=0.0.0.0 llama start
 expect_launch_failure 'LLAMA_SERVER_PORT' /usr/bin/env LLAMA_SERVER_PORT=0 models serve "$model"
+expect_launch_failure 'LLAMA_SERVER_ROLE' /usr/bin/env LLAMA_SERVER_ROLE=EmBeDdInGs llama start
 echo 'PASS: configured IPv6 wrapper argv, native defaults neutralized, invalid host and port rejected'
+: > "$tmp/role-hits"
+LLAMA_SERVER_ROLE=embeddings models serve "$model" > "$tmp/out" 2> "$tmp/err"
+ready
+check_argv -m "$LLAMA_MODELS_DIR/$model" "${endpoint[@]}" --embeddings -ngl 99 --threads 8 --metrics --sleep-idle-seconds 180
+[[ $(<"$tmp/role-hits") == '/v1/embeddings' ]] || fail 'wrapper embeddings readiness contract'
+llama stop
+echo 'PASS: embeddings override uses native embeddings argv and one embeddings readiness POST'
 rm "$LLAMA_MODELS_DIR/$draft"
 expect_launch_failure 'Draft model not found:' llama start spec
 rm "$LLAMA_MODELS_DIR/$main"

@@ -142,6 +142,37 @@ if sys.argv[2:] == ['--menu-only']:
     sys.exit(not menu_observability())
 
 
+def profile_fixture(mode):
+    home = root / mode
+    home.mkdir(mode=0o700)
+    for name in ('chat.gguf', 'nomic-embed-text-v1.5.Q4_K_M.gguf', 'reject.gguf'):
+        (home / name).touch()
+    with bound() as chat, bound() as embed, bound() as other_port, bound() as collision:
+        ports = [sock.getsockname()[1] for sock in (chat, embed, other_port, collision)]
+        for sock in (chat, embed, other_port):
+            sock.close()
+        collision.listen()
+        with spawn(collision, binary=other.name) as pid:
+            collision.close()
+            fixture = dict(os.environ, HOME=str(home), CFFIXED_USER_HOME=str(home),
+                           LLAMA_MODELS_DIR=str(home), LLAMA_SERVER_BIN=str(root / 'llama-server'),
+                           LLAMA_SERVER_HOST='127.0.0.1', LLAMA_SERVER_PORT=str(ports[0]),
+                           EMBEDDINGS_PORT=str(ports[1]), OTHER_PORT=str(ports[2]),
+                           COLLISION_PORT=str(ports[3]), COLLISION_PID=str(pid), PROFILE_FIXTURE=str(home),
+                           PATH='/usr/bin:/bin')
+            fixture.pop('CLOSE_AFTER', None)
+            if mode == 'profile-ui':
+                controlled = home / 'controlled-llama-server'
+                shutil.copy2(root / 'llama-server', controlled)
+                fixture['CONTROLLED_SERVER'] = str(controlled)
+                fixture['AUTH_VIOLATION'] = str(home / 'auth-violation')
+            return subprocess.run([root / 'menu-observability', mode], env=fixture, timeout=35).returncode
+
+
+if sys.argv[2:] in (['--profile'], ['--wrong-role'], ['--profile-ui']):
+    sys.exit(profile_fixture(sys.argv[2][2:]))
+
+
 mapped_loopback = '::ffff:127.0.0.1'
 
 
@@ -260,13 +291,16 @@ with bound(host='::1') as unverified:
 model = 'fixture.gguf'
 (root / model).touch()
 marker = root / 'close'
+with bound() as spare:
+    launch_port = str(spare.getsockname()[1])
 os.environ.update(LLAMA_SERVER_BIN=str(other), CLOSE_AFTER=str(marker))
 with bound() as responder:
     responder.listen()
     with spawn(responder, binary=other.name, CLOSE_AFTER=''):
         os.environ['PROBE_URL'] = f'http://127.0.0.1:{responder.getsockname()[1]}'
         try:
-            launch = subprocess.check_output([helper, 'models-serve', model], text=True, timeout=25)
+            launch = subprocess.check_output([helper, 'models-serve', model], text=True, timeout=25,
+                                             env=dict(os.environ, LLAMA_SERVER_PORT=launch_port))
             endpoint = re.search(r'Server ready on http://(127.0.0.1:\d+)', launch)
             assert endpoint and endpoint[1] != '127.0.0.1:11434', launch
             status = report()
@@ -298,4 +332,6 @@ with bound() as responder:
         assert 'external/unverified' in report()
         print('PASS: exact alternate child, actual startup URL, ownership independent of readiness and fallback')
 
-sys.exit(not (menu_observability() and mapped_result.wasSuccessful()))
+menu_result = menu_observability()
+profile_results = [profile_fixture(mode) for mode in ('wrong-role', 'profile', 'profile-ui')]
+sys.exit(not (menu_result and mapped_result.wasSuccessful() and not any(profile_results)))

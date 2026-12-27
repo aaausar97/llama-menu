@@ -33,12 +33,13 @@ Running local LLMs on macOS shouldn't be complicated. **llama-menu** gives you t
 - 🤖 Menu bar icon opens an attached dropdown with live model status, generation speed and idle time
 - **Zero-config model management** — just drop `.gguf` files into `~/.models/`
 - **One-click model switching** — click a model in the dropdown, or select it and press Return
-- **Live performance metrics** — token throughput and counts for the app’s server or one verified external listener
+- **Live performance metrics** — per-role measurements for managed servers, or public telemetry for one verified external listener
+- **Chat and embeddings** — automatic Nomic embedding setup, explicit single-server roles, and an opt-in two-server profile
 - **Seamless agent integration** — Pi, Claude Code, and other agents keep working when you swap models (inspired by llama-swap)
 - **Context Size** (4K–128K) and **KV Cache Type** (F16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL) controls
 - **Per-model tuning** — Context, KV Cache, Batch Size, and Parallel Slots are saved by model path for the next generated launch/restart; **Revert Model Tuning to Fallback** restores that model to legacy defaults (including legacy global Batch fallback when no profile exists)
 - **Workload Presets** — quick snapshots for Single Request and Concurrent Requests, then fine-tune individual values
-- **Server Host** and **Server Port** — save a bind address and port without interrupting a running server
+- **Server Host** and port controls — save a bind address and **Server Port** in Single Server, or separate **Chat Port** and **Embeddings Port** in Chat + Embeddings, without interrupting running servers
 - **Memory Lock** and **High Priority** toggles (OFF by default)
 - **Flash Attention** toggle (ON by default)
 - **Speculative Decoding** — submenu with draft model selection
@@ -47,9 +48,9 @@ Running local LLMs on macOS shouldn't be complicated. **llama-menu** gives you t
 - **Unload Model** — stops server, frees RAM
 - **Open Web Chat** — opens the app-owned server address, or the configured address if stopped
 - **Refresh Server** — rechecks the server and rescans for models
-- **Refresh Chat** — rechecks server readiness for the displayed web chat address without opening a browser; it does not send a chat request
+- **Refresh Chat** — rechecks the server without opening a browser or repeating a successful inference probe
 - Server does NOT auto-start on launch — you control when models load
-- Auto-unloads model from RAM after 3 minutes of idle time
+- Generated servers unload models after three minutes without work, using llama.cpp’s request-aware idle sleep
 
 ## Status Dropdown
 
@@ -100,6 +101,47 @@ bash setup-wired-memory.sh
 open /Applications/llama-menu.app
 ```
 
+## Open a signed ZIP without installing
+
+Use the exact ZIP from the release owner and obtain its SHA-256 digest through a trusted channel. The app in this ZIP is **ad hoc signed and not notarized**. Strict signature verification checks the bundle’s integrity; an ad hoc signature does not identify a publisher.
+
+If needed, fetch the ZIP from the owner’s Mac over your **existing** authorized SSH setup. Replace the remote user, SSH host, and ZIP path. No SSH configuration changes are required.
+
+```bash
+(
+  set -e
+  dest="$(mktemp -d "$HOME/Downloads/llama-menu-transfer.XXXXXXXX")"
+  /usr/bin/scp 'MAC_USER@MAC_SSH_HOST:/Users/MAC_USER/Downloads/llama-menu-signed.zip' \
+    "$dest/llama-menu-signed.zip"
+  printf 'ZIP: %s\n' "$dest/llama-menu-signed.zip"
+  /usr/bin/shasum -a 256 "$dest/llama-menu-signed.zip"
+)
+```
+
+Compare the digest with the owner’s before proceeding. If you didn’t use SCP, run `/usr/bin/shasum -a 256` on the downloaded ZIP. Stop if the digest differs. Replace `ZIP` below with the verified file’s absolute path. This assumes the ZIP contains `llama-menu.app` at its root.
+
+```bash
+(
+  set -e
+  ZIP='/absolute/path/to/llama-menu-signed.zip'
+  dest="$(mktemp -d "$HOME/Downloads/llama-menu-open.XXXXXXXX")"
+  /usr/bin/ditto -x -k "$ZIP" "$dest"
+  app="$dest/llama-menu.app"
+  /usr/bin/codesign --verify --deep --strict --verbose=2 "$app"
+  /usr/bin/codesign --display --verbose=4 "$app"
+  printf 'Verified app: %s\n' "$app"
+)
+```
+
+Check that strict verification succeeded and that the signature is displayed as ad hoc. Open the verified copy normally, substituting the printed absolute app path:
+
+```bash
+APP='/absolute/path/to/extracted/llama-menu.app'
+/usr/bin/open "$APP"
+```
+
+Normal `open` leaves macOS launch policy in force. A standalone `spctl` assessment can reject an ad hoc signature even when macOS permits a normal local launch, so it is not a prerequisite. If macOS refuses to open the app, **stop**. Do not disable Gatekeeper, remove quarantine, or bypass the refusal. Prefer `bash build.sh` from the exact source revision identified by the release owner (see [Building from Source](#building-from-source)), then verify and open that locally built bundle normally. Neither path runs setup or installs anything in `/Applications`. The Mac still needs a supported `llama-server` on PATH or Homebrew’s standard path and local `.gguf` files.
+
 ## Model Management
 
 ### Downloading from HuggingFace
@@ -126,6 +168,63 @@ Files are saved to `~/.models/` and appear in the menu bar app automatically.
 | Gemma 4 12B Instruct Q4_K_M | 7.1GB | ~7.5GB | Coding, 128K context, multimodal |
 | Gemma 4 26B-A4B Q4_K_M | 16GB | ~16GB | Best reasoning, MoE (4B active) |
 | Qwen3.5-0.8B Q4_K_M (draft) | 553MB | ~0.5GB | Speculative decoding (hidden from main list) |
+
+## Chat + Embeddings setup
+
+**Single Server** is the default. In **Settings & Inspection…**, leave **Server Role** on **Auto** for normal chat and known Nomic Embed Text v1, v1.5 and v2 models. Auto uses bounded GGUF metadata and a narrow canonical Nomic filename fallback, not generic “embed” or BERT names. Choose **Chat** or **Embeddings** explicitly for ambiguous models. The choice applies on the next launch. Generated Nomic embedding launches use `--embeddings --pooling mean`; other explicit embedding models use native pooling. If native pooling produces no pooled vector, use a verified pooling setting in single-server **Custom Flags**. Custom Flags replace generated argv; the role chooses what to verify, not which flags to add. CLI generated launches use Auto by default; use `LLAMA_SERVER_ROLE=chat` or `LLAMA_SERVER_ROLE=embeddings` on `llama start` or `models serve` to override it.
+
+For two independent listeners:
+
+1. Place a chat GGUF and an embedding GGUF (for example, Nomic Embed Text v1.5) in `~/.models/`. Open the attached dropdown and choose **Settings & Inspection…**. Select **Server Profile → Chat + Embeddings**, then choose **Chat Model** and **Embeddings Model**. Both children share this Mac’s memory; start with models that fit together. Embeddings launches omit chat templates, speculative decoding, sampling and chat KV/context tuning.
+2. Leave **Server Host** at `127.0.0.1` for local or SSH-forwarded use. Both launches use this host. **Chat Port** defaults to `11434`; **Embeddings Port** defaults to `8081`. Use two different free ports. Each port has its own Edit and Reset actions. Reset restores just that port’s default. Existing explicit values are kept on upgrade and when you reopen settings. **Chat Port** is the same saved primary setting called **Server Port** in Single Server. `LLAMA_SERVER_PORT`, if set, still overrides the primary port only. **Chat + Embeddings** requires generated arguments; if you have Custom Flags, choose **More Settings → Clear Custom Flags** or keep **Single Server**.
+3. Choose **Start / Apply Pair**. The app verifies both launch plans and checks the exact addresses before replacing any owned child. Both children start without waiting for the other model to load. A verified, unchanged child is kept. Saved settings do not change the live listener or the copy address until applied. **Start** or **Restart** for either role checks only that role’s model and listener; the configured ports must still differ. Use **Start / Apply Pair** to change the shared host while both roles are running. **Stop Server** stops Chat; **Stop Embeddings** stops only the embeddings child. Switching the profile back to **Single Server** only saves intent; stop any still-running embeddings child separately, or use **Quit** to stop both.
+4. Wait for each role to show **ready**. Owned readiness requires one bounded request to that role’s real API using the exact returned model ID, after listener ownership and any configured authentication are verified. A valid assistant reply can contain an empty string if the one-token chat probe stops immediately. **Refresh Server** and **Refresh Chat** can retry transient probe failures. Periodic polls do not retry failed probes, and neither kind of refresh reruns a successful probe on the same listener. Wrong-role responses leave a role/path error instead of a ready label. **Open Web Chat** does not use an embeddings-only launch.
+5. Copy **Copy API Endpoint (/v1)** and **Copy Advertised Model ID** for Chat. Copy **Copy Embeddings Endpoint (/v1)** and **Copy Embeddings Model ID** for Embeddings. Use the four live values, not saved port numbers or guessed filenames. The dropdown shows both active roles; **Settings & Inspection** shows separate metrics, stale/disabled states, and independent controls. The app never adopts or stops an outside listener. Its generated idle sleep tracks requests inside llama.cpp, not generation token counts, so embedding traffic does not look idle just because it generates no tokens.
+
+### Authorized remote smoke test over existing SSH
+
+Run only on a Mac and client you’re authorized to test. On the server Mac, use the loopback pair above and copy both base URLs and IDs. On the remote client, keep this SSH session open in one terminal. If the copied URLs use other ports, substitute those port numbers in both halves of each `-L` option so the **same copied loopback URLs** work unchanged. If a client-side port is already occupied, `ExitOnForwardFailure` refuses the tunnel; use free ports instead.
+
+```bash
+ssh -N -o ExitOnForwardFailure=yes \
+  -L 127.0.0.1:11434:127.0.0.1:11434 \
+  -L 127.0.0.1:8081:127.0.0.1:8081 \
+  MAC_USER@MAC_SSH_HOST
+```
+
+In a second **Bash** terminal on the remote client, paste the four copied values when prompted. If using [native backend authentication](#native-backend-authentication), enter the token at the hidden prompt; otherwise press Return. The header is not in the command line, URL, shell history, or response. Don’t run with shell tracing enabled.
+
+```bash
+(
+  set -e
+  set +x
+  read -r -p 'Chat base URL (/v1): ' CHAT_URL
+  read -r -p 'Chat advertised model ID: ' CHAT_MODEL
+  read -r -p 'Embeddings base URL (/v1): ' EMBED_URL
+  read -r -p 'Embeddings advertised model ID: ' EMBED_MODEL
+  read -r -s -p 'Backend token (empty if off): ' TOKEN
+  printf '\n'
+  request() {
+    if [[ -n $TOKEN ]]; then
+      /usr/bin/curl --noproxy '*' --fail-with-body --silent --show-error \
+        --header @<(printf 'Authorization: Bearer %s\n' "$TOKEN") --json "$2" "$1"
+    else
+      /usr/bin/curl --noproxy '*' --fail-with-body --silent --show-error --json "$2" "$1"
+    fi
+  }
+  for url in "$CHAT_URL" "$EMBED_URL"; do
+    [[ $url =~ ^http://127\.0\.0\.1:[0-9]+/v1$ ]] || exit 2
+  done
+  chat_json="$(python3 -c 'import json,sys; print(json.dumps({"model":sys.argv[1],"messages":[{"role":"user","content":"Say hello."}],"max_tokens":32}))' "$CHAT_MODEL")"
+  embed_json="$(python3 -c 'import json,sys; print(json.dumps({"model":sys.argv[1],"input":"A sample sentence."}))' "$EMBED_MODEL")"
+  request "$CHAT_URL/chat/completions" "$chat_json"
+  printf '\n'
+  request "$EMBED_URL/embeddings" "$embed_json"
+  printf '\n'
+)
+```
+
+Expect a chat `choices[0].message` and a nonempty `data[0].embedding` vector, respectively. Stop the SSH session afterward. These are owner-run requests against real models from a second machine. The sandbox fixtures prove launch argv, actual-role checks, copy values and isolated loopback behavior; they do not prove real inference, signing provenance, Gatekeeper acceptance, SSH reachability or client integration. No Agent Harness edits are needed to run these checks.
 
 ## Seamless Model Switching (llama-swap inspired)
 
@@ -195,7 +294,7 @@ llama-menu displays the latest performance data from the selected listener:
 - `Processing` and `Queued` — active processing and deferred requests, when reported
 - `Decodes` — total decode iterations, when reported
 
-The app checks readiness every 5 seconds (more often while its server is starting). The compact dropdown shows **This app** for the managed server and shows the read-only status only when it detects a separate `llama-server` process. An occupied or unknown configured endpoint alone is not evidence of another `llama-server`. For PID, listener, and diagnostic details, open **Settings & Inspection**.
+The app polls health and telemetry every five seconds (more often while starting). For owned servers, **ready** also requires a role probe on the current listener. External detection remains read-only: its health label reports `/health`, not proof of chat or embedding inference. An occupied or unknown endpoint alone is not evidence of another `llama-server`. For PID, listener, and diagnostic details, open **Settings & Inspection**.
 
 If the app has no managed server, it samples one verified numeric loopback listener, including a wildcard that covers loopback. It does not sample process-only or unverified endpoints, or choose between multiple eligible or overlapping listeners. An independently started `llama-server` bound only to a non-loopback address can still show **No verified loopback listener**. It remains read-only and intentionally unsampled, even if another machine can reach it.
 
@@ -263,7 +362,7 @@ BASE_URL=http://100.115.189.67:8001/v1
 curl "$BASE_URL/chat/completions" -H 'Content-Type: application/json' \
   -d '{"model":"Qwen_Qwen3.5-9B-Q4_K_M.gguf","messages":[{"role":"user","content":"Say hello."}]}'
 
-# Embeddings: launch an embedding model with embeddings enabled (e.g. --embedding).
+# Embeddings: launch an embedding model with embeddings enabled (--embeddings).
 # Replace the example ID with the advertised embedding model ID.
 curl "$BASE_URL/embeddings" -H 'Content-Type: application/json' \
   -d '{"model":"nomic-embed-text-v1.5.Q4_K_M.gguf","input":"A sample sentence."}'
@@ -282,11 +381,11 @@ Optional authentication is configured separately. With the [Keychain opt-in](#na
 - **Copy API Endpoint (/v1)** — copies the verified listener's active HTTP URL, or HTTPS when one active, verified CLI gateway matches the selected read-only listener. The URL contains no credentials, query, or fragment. If the gateway changes, an already offered HTTPS copy action won't silently fall back to loopback. Wait for the readout to update or use **Refresh Server** before trying again.
 - **Copy Advertised Model ID** — copies one eligible ID from `/v1/models` exactly as advertised, not a filename or a configured default. Missing, failed, stale, or multi-model responses disable the action. For a published gateway this uses a bounded startup snapshot, which may be absent even when the gateway works.
 - **Refresh Server** — rechecks the server and rescans for models
-- **Refresh Chat** — rechecks server readiness for the displayed web chat address without opening a browser; it does not send a chat request
+- **Refresh Chat** — rechecks the server without opening a browser or repeating a successful inference probe
 
 ## Server Flags Explained
 
-### Default Flags (Smart Defaults for Apple Silicon)
+### Default Chat Flags (Smart Defaults for Apple Silicon)
 
 Applied automatically when you click "Start Server":
 
@@ -389,11 +488,11 @@ llama tailnet status     # Detect Tailscale; does not start exposure
 
 ### Who controls a server?
 
-- The menu controls only the server started by **this running copy** of the app. Stop, Unload and Quit never stop a CLI server. While the app is loading or stopping a model, it won't launch a second one.
+- The menu controls only children started by **this running copy** of the app. Stop, Unload and Quit never stop a CLI server. The default **Single Server** does not start another model while one is loading or stopping; the opt-in profile gives each role its own child.
 - `llama` and `models serve` share one CLI owner per user and home directory. Either launch command can replace that owner's server. `llama stop` and `llama restart` require a live CLI owner, even if `LLAMA_SERVER_BIN` has since changed. A small `llama-launch` supervisor runs only for the lifetime of the CLI child; it isn't an installed service.
 - `llama status` and `models list` show other local servers as **read-only**, alongside the CLI-owned PID, mode and RAM when available. `models current` prints just the model filename while the CLI owns a server; otherwise it reports endpoint status. Only the CLI supervisor supplies a local model filename or running marker.
 - The menu and CLI look for observable processes belonging to your user whose executable is named exactly `llama-server`. They show PIDs and actual TCP listeners, including non-default ports. Each controller also recognizes its own child under another executable name. A server controlled by the other interface is never adopted.
-- For its own server, the GUI checks health at the exact launch address. CLI health checks and external telemetry use numeric loopback; external wildcard binds use `127.0.0.1` or `::1` in the same address family. Process-only rows and shared or changing endpoints can show **unknown**. Copy actions require a ready, verified listener and recheck identity before writing.
+- The GUI and CLI check role readiness at the exact launch address. CLI and external telemetry use numeric loopback; external wildcard binds use `127.0.0.1` or `::1` in the same address family. Process-only rows and shared or changing endpoints can show **unknown**. Copy actions require a ready, verified listener and recheck identity before writing. Managed model-ID copies require the current listing to match the ID used in the role probe.
 - If no identified listener accounts for the configured endpoint, an HTTP response there is **external/unverified**. Launch preflight checks the exact address and port in the launch arguments, including Custom Flags: a TCP conflict (even without HTTP) or an inconclusive check prevents starting. Health checks don't follow redirects or send credentials.
 - Replacements validate the launch plan first. If the endpoint changes, the new target is checked before stopping the owned child; a conflict leaves it running. The controller waits for the child to exit and checks the target again before launch. A busy controller, lost ownership or a three-second stop timeout blocks replacement; there's no forced kill. An interrupted stop can still finish, but won't start a replacement.
 - Once the supervisor confirms the child exited, use `llama start` or `models serve` again, even after a late stop.
@@ -408,7 +507,7 @@ llama tailnet status     # Detect Tailscale; does not start exposure
 - Custom Flags are available only without the managed Keychain auth opt-in. An edit replaces generated arguments and must include a single local model path (`-m` or `--model`). Quotes group tokens without shell expansion. Duplicate, alternate and `--flag=value` bind forms are rejected. So are native API-key settings, server tools, MCP settings, native config/router paths and presets that can change launch policy, and native tunneling flags. Use a local GGUF and explicit inference options instead.
 - The child intentionally does not inherit native `LLAMA_ARG_*`, `LLAMA_API_KEY`, `LLAMA_SERVER_ROUTER_PORT`, `LLAMA_SERVER_CHILD_ROLE` or Vertex AI `AIP_*` settings. They can change the endpoint, authentication, logging or enabled features behind the launcher's back. Use the launch settings above instead.
 
-Generated launches keep Jinja for client function calling, without built-in server tools or the MCP proxy. They include `--metrics`; with local Custom Flags, include it yourself if wanted. The GUI uses the selected batch size; `llama start` (including `spec`) sets 512; `models serve` leaves it to llama-server.
+Generated chat launches keep Jinja for client function calling, without built-in server tools or the MCP proxy. Both generated roles include `--metrics`; with local Custom Flags, include it yourself if wanted. For chat, the GUI uses the selected batch size, `llama start` (including `spec`) sets 512, and `models serve` leaves it to llama-server.
 
 ### Native backend authentication
 
@@ -424,9 +523,9 @@ If you configure a separate private gateway, use an authenticated loopback backe
 
 The launcher reads the Keychain item using macOS Security. The CLI supervisor reads it independently before approving replacement. The managed key is injected into `LLAMA_API_KEY` only when spawning the server. It is not in argv, preferences or owner files; both child output streams are discarded in authenticated mode, and generated launches do not enable file logging. Same-user process inspection or debugging may still reveal a child environment or memory.
 
-Public `/health` is not proof of authentication. In authenticated mode, the menu and CLI report readiness only if `GET /props` returns 401 or 403 both without credentials and with a deliberately invalid Bearer token, then returns valid properties with the configured key. They send that key only to a uniquely owned listener at the exact launch address, and check that the listener hasn't changed. Discovery, health and launch preflight never send keys. The menu uses the launch key for both `/metrics` and `/v1/models` on its authenticated child, only after proof and without an unauthenticated retry. It never borrows keys for external servers. Failed proof clears readiness and disables copying for the owned child. This checks `/props`, not every route, and listener identity is observed rather than cryptographically authenticated.
+Public `/health` is not proof of authentication or inference. In authenticated mode, the menu and CLI require `GET /props` to deny both a missing credential and a deliberately invalid Bearer token, then return valid properties with the configured key. The key is sent only to a uniquely owned listener at the exact launch address, with identity rechecks and without proxies or redirects. After that proof, the role probe and managed `/metrics` and `/v1/models` reads use the key without an unauthenticated retry. Discovery, health, launch preflight and external telemetry never send keys. Failed proof clears readiness and disables copying. This does not test every route’s authentication and listener identity is observed rather than cryptographically authenticated.
 
-An authenticated launch that fails verification shows **backend authentication not verified**. The CLI refuses success and asks its supervisor to stop and reap the new child on a failed proof. If public health is still loading when the wait expires, the CLI exits nonzero without declaring readiness; the child may still be running. The app leaves its child under **Stop Server** control. `llama status` and `models list` verify again for a ready candidate, so a missing or rotated Keychain key can withhold the ready label until the backend is restarted. `models current` is only a filename lookup.
+An authenticated launch that fails key verification shows **backend authentication not verified**. The CLI refuses and reaps a new child if authentication or the role check fails at startup. For ordinary local launches that are still loading when the startup wait ends, the CLI instead returns **Server still loading** and leaves the child running. Once `/health` reports ready, an explicit `llama status` can verify the role on that exact owned listener. CLI status rechecks socket identity and authentication when applicable without repeating a successful role probe; `models list` does not initiate a role probe. The app leaves a failed child under its role’s Stop control. A missing or rotated Keychain key can withhold the ready label until restart. `models current` is only a filename lookup.
 
 ### Optional foreground tailnet gateway (CLI-owned backend only)
 
@@ -493,6 +592,8 @@ Set `TMPDIR` to a physical, existing scratch parent before running checks. The n
 
 `bash tests/discovery.sh --menu-only` runs the headless AppKit fixtures with an authenticated GUI launch and a separate read-only CLI launch. They use fake loopback servers, an injected test key, isolated preferences and a recording copy sink, not a live model, Keychain or the system clipboard. `bash tests/discovery.sh --owned-direct <assigned-IPv4>` requires an explicit IPv4 assigned to this Mac. It exercises the attached dropdown and explicit settings window with exact-bound fixtures on loopback and that IPv4. It uses programmatic AppKit actions and responder events, including a simulated event-tracking run-loop mode. Both fixtures are local; they do not post desktop input, open a browser, or demonstrate traffic from a second Mac.
 
+`bash tests/discovery.sh` also runs three focused local fixtures. Run them individually with `--wrong-role`, `--profile`, or `--profile-ui` for single-server role verification, two-child ownership and collisions (including explicit refresh after role HTTP 503s), or settings and copy behavior. The settings fixture checks exact default launch arguments and copies with socket-free children and injected listener/probe results. It then uses real loopback sockets on dynamically assigned override ports to check authenticated readiness, copies and metrics. It does not bind or connect to the default ports. `bash tests/auth-launch.sh` checks that a loading local child survives the CLI startup wait and that explicit status verifies and caches its role on the same listener, alongside authenticated launch refusals.
+
 **Logged-in debugger smoke test (disposable macOS VM only):** In a disconnected VM, log in to a fresh local test account with an empty home, no models, no Tailscale or Caddy, and no backend key. In a source copy in that VM (not a shared host directory), build and verify the local bundle, then run its executable from that account's GUI Terminal or attach a debugger to it:
 
 ```bash
@@ -509,7 +610,7 @@ Click the status icon and verify the dropdown is attached to the icon and no set
 
 ### llama.cpp response assumptions
 
-- `GET /health`: HTTP 200 with `{"status":"ok"}` means ready; 503 means loading. A malformed success body isn't ready.
+- `GET /health`: HTTP 200 with `{"status":"ok"}` means the backend reports healthy; 503 means loading. Owned role readiness also validates `POST /v1/chat/completions` (one non-streaming token) or `POST /v1/embeddings` (one short input and one finite numeric vector).
 - `GET /metrics`: Prometheus text, one sample per series. Rates are `llamacpp:predicted_tokens_seconds` and `llamacpp:prompt_tokens_seconds`. Totals are `llamacpp:tokens_predicted_total`, `llamacpp:prompt_tokens_total` and `llamacpp:n_decode_total`. Slot activity is `llamacpp:requests_processing` and `llamacpp:requests_deferred`. Whole values can use decimal or exponent notation. Unrecognized or invalid fields don't replace other valid measurements.
 - `GET /v1/models`: `data[].id` is read verbatim. The menu uses `/props` for authenticated readiness and does not poll or enable `/slots`.
 - HTTP 401/403 indicate authentication problems; 404/405/501 indicate unsupported routes. For metrics and slots, an explicit `not_supported_error` or “This server does not support … endpoint” error also means disabled, not a generic server failure.

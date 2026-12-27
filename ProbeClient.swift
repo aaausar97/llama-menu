@@ -180,6 +180,15 @@ struct Metrics: Sendable, Equatable {
     }
 }
 
+extension ServerRole {
+    var path: String {
+        switch self {
+        case .chat: "v1/chat/completions"
+        case .embeddings: "v1/embeddings"
+        }
+    }
+}
+
 private final class NoRedirects: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
@@ -224,14 +233,44 @@ final class ProbeClient: Sendable {
     }
 
     private func get(_ path: String, bearer: String?) async throws -> Data {
-        guard !Task.isCancelled else { throw ProbeError.cancelled }
+        try await exchange(path, bearer: bearer)
+    }
+
+    private func exchange(_ path: String, bearer: String?, body: Data? = nil,
+                          responseLimit: Int? = nil, mayRequest: () -> Bool = { true }) async throws -> Data {
         var request = URLRequest(url: baseURL.appending(path: path))
         if let bearer { request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization") }
-        let data: Data, response: URLResponse
+        if let body {
+            request.httpMethod = "POST"
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
         do {
-            (data, response) = try await session.data(for: request)
+            if let responseLimit {
+                guard !Task.isCancelled, mayRequest() else { throw ProbeError.cancelled }
+                let (bytes, response) = try await session.bytes(for: request)
+                var finished = false
+                defer { if !finished { bytes.task.cancel() } }
+                try checkStatus(response, at: path)
+                let expected = response.expectedContentLength
+                guard expected <= responseLimit else { throw ProbeError.invalidPayload }
+                var data = Data()
+                if expected > 0 { data.reserveCapacity(Int(expected)) }
+                for try await byte in bytes {
+                    guard data.count < responseLimit else { throw ProbeError.invalidPayload }
+                    data.append(byte)
+                }
+                try Task.checkCancellation()
+                finished = true
+                return data
+            }
+            guard !Task.isCancelled, mayRequest() else { throw ProbeError.cancelled }
+            let (data, response) = try await session.data(for: request)
             try Task.checkCancellation()
-        } catch {
+            try checkStatus(response, at: path, body: data)
+            return data
+        } catch let error as ProbeError { throw error }
+        catch {
             if Task.isCancelled || (error as? URLError)?.code == .cancelled { throw ProbeError.cancelled }
             switch (error as? URLError)?.code {
             case .timedOut: throw ProbeError.timeout
@@ -239,13 +278,16 @@ final class ProbeClient: Sendable {
             default: throw ProbeError.offline
             }
         }
+    }
+
+    private func checkStatus(_ response: URLResponse, at path: String, body: Data? = nil) throws {
         guard let http = response as? HTTPURLResponse else { throw ProbeError.offline }
         switch http.statusCode {
-        case 200: return data
+        case 200: return
         case 401, 403: throw ProbeError.authentication
         case 404, 405, 501: throw ProbeError.unsupported
         default:
-            if (path == "slots" || path == "metrics"), (500...599).contains(http.statusCode) {
+            if let body, (path == "slots" || path == "metrics"), (500...599).contains(http.statusCode) {
                 struct Failure: Decodable {
                     struct Detail: Decodable {
                         let type: String?
@@ -253,7 +295,7 @@ final class ProbeClient: Sendable {
                     }
                     let error: Detail
                 }
-                let detail = (try? decode(Failure.self, from: data))?.error
+                let detail = (try? decode(Failure.self, from: body))?.error
                 if detail?.type == "not_supported_error" ||
                     detail?.message?.hasPrefix("This server does not support \(path) endpoint") == true {
                     throw ProbeError.unsupported
@@ -295,6 +337,73 @@ final class ProbeClient: Sendable {
         return models.data.first.flatMap { nonblankID($0.id) }
     }
 
+    private struct RoleReply<Payload: Decodable>: Decodable {
+        enum Key: CodingKey { case error }
+        let payload: Payload
+
+        init(from decoder: Decoder) throws {
+            guard try !decoder.container(keyedBy: Key.self).contains(.error) else {
+                throw ProbeError.invalidPayload
+            }
+            payload = try Payload(from: decoder)
+        }
+    }
+
+    func verifyRole(_ role: ServerRole, mayRequest: () -> Bool) async throws -> String {
+        struct Chat: Decodable {
+            struct Choice: Decodable {
+                struct Message: Decodable {
+                    let role: String
+                    let content: String?
+                    let reasoningContent: String?
+                }
+                let index: Int
+                let message: Message
+            }
+            let object: String
+            let choices: [Choice]
+        }
+        struct Embeddings: Decodable {
+            struct Entry: Decodable {
+                let index: Int
+                let embedding: [Double]
+            }
+            let data: [Entry]
+        }
+        let listing = try await exchange("v1/models", bearer: bearer, responseLimit: 64 * 1024, mayRequest: mayRequest)
+        let advertised = try decode(RoleReply<Models>.self, from: listing).payload.data
+        guard advertised.count == 1, let model = advertised.first.flatMap({ Self.nonblankID($0.id) }) else {
+            throw ProbeError.invalidPayload
+        }
+        let parameters: [String: Any]
+        switch role {
+        case .chat:
+            parameters = ["model": model, "max_tokens": 1, "stream": false,
+                          "messages": [["role": "user", "content": "Hi"]]]
+        case .embeddings:
+            parameters = ["model": model, "input": "Hi"]
+        }
+        guard let body = try? JSONSerialization.data(withJSONObject: parameters) else { throw ProbeError.invalidPayload }
+        let reply = try await exchange(role.path, bearer: bearer, body: body, responseLimit: 256 * 1024, mayRequest: mayRequest)
+        switch role {
+        case .chat:
+            let chat = try decode(RoleReply<Chat>.self, from: reply).payload
+            // The single generated token can be EOS or a filtered special token.
+            guard chat.object == "chat.completion", chat.choices.count == 1, let choice = chat.choices.first,
+                  choice.index == 0, choice.message.role == "assistant",
+                  choice.message.content != nil || choice.message.reasoningContent != nil else {
+                throw ProbeError.invalidPayload
+            }
+        case .embeddings:
+            let vectors = try decode(RoleReply<Embeddings>.self, from: reply).payload.data
+            guard vectors.count == 1, let vector = vectors.first, vector.index == 0,
+                  !vector.embedding.isEmpty, vector.embedding.allSatisfy(\.isFinite) else {
+                throw ProbeError.invalidPayload
+            }
+        }
+        return model
+    }
+
     // Health is public, and some builds exempt model listing too. Only send the
     // real key after /props denies both negative controls and ownership is fresh.
     func verifiesBackendKey(_ key: BackendKey, maySendKey: () -> Bool) async -> Bool {
@@ -305,8 +414,9 @@ final class ProbeClient: Sendable {
             } catch ProbeError.authentication { continue }
             catch { return false }
         }
-        guard !Task.isCancelled, maySendKey(),
-              let props = try? decode(ServerProps.self, from: await get("props", bearer: key.value)) else { return false }
+        guard let props = try? decode(ServerProps.self, from: await exchange("props", bearer: key.value, mayRequest: maySendKey)) else {
+            return false
+        }
         return props.identifiesBackend
     }
 

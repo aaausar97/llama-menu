@@ -52,7 +52,8 @@ struct AuthLaunchTests {
         let observation = row.observation
         let matched = await ObservationSelection(observation: observation, ownedEndpoint: endpoint).details(key: key)
         guard case .success(let sample)? = matched?.metrics else { fatalError("owned metrics did not authenticate") }
-        precondition(sample.generated == 42 && matched?.modelID == "fixture", "owned details did not authenticate")
+        precondition(sample.generated == 42 && matched?.modelID == " fixture/advertised:model.gguf ",
+                     "owned details did not authenticate with the exact advertised ID")
         let otherEndpoint = Bind(host: "127.0.0.2", port: endpoint.port)
         let wrongSocket = await ObservationSelection(observation: observation, ownedEndpoint: otherEndpoint).details(key: key)
         let wrongOwner = RuntimeID(pid: owner.pid, seconds: owner.seconds + 1, micros: owner.micros)

@@ -22,7 +22,183 @@ struct LaunchCoreTests {
     static func main() throws {
         try checkResolversAndPlans(in: CommandLine.arguments[1])
         try checkModelTuningProfiles(in: CommandLine.arguments[1])
+        try checkGeneratedRoles(in: CommandLine.arguments[1])
         print("PASS: core profiles, GUI settings, draft and custom argv, quoting, resolver precedence and errors")
+    }
+
+    private static func ggufMetadata(_ entries: [(String, String)]) -> Data {
+        var bytes = Data("GGUF".utf8)
+        func number<T: FixedWidthInteger>(_ value: T) {
+            var littleEndian = value.littleEndian
+            withUnsafeBytes(of: &littleEndian) { bytes.append(contentsOf: $0) }
+        }
+        func string(_ text: String) {
+            number(UInt64(text.utf8.count))
+            bytes.append(contentsOf: text.utf8)
+        }
+        number(UInt32(3))
+        number(UInt64(0))  // no tensors needed for launch planning
+        number(UInt64(entries.count + 2))
+        // Unrelated scalar and array metadata can precede the model identity.
+        string("general.quantization_version")
+        number(UInt32(4))
+        number(UInt32(2))
+        string("general.tags")
+        number(UInt32(9))
+        number(UInt32(8))
+        number(UInt64(2))
+        string("nomic-embed-text-v2-moe")
+        string("code")
+        for (key, value) in entries {
+            string(key)
+            number(UInt32(8))
+            string(value)
+        }
+        return bytes
+    }
+
+    static func checkGeneratedRoles(in root: String) throws {
+        let models = root + "/role-models"
+        try FileManager.default.createDirectory(atPath: models, withIntermediateDirectories: true)
+        func model(_ file: String, _ metadata: [(String, String)] = []) throws {
+            try ggufMetadata(metadata).write(to: URL(fileURLWithPath: models + "/" + file))
+        }
+        let renamed = ["renamed-v1.gguf", "renamed-v15.gguf", "renamed-v2.gguf"]
+        try model(renamed[0], [("general.name", "Nomic Embed Text V1"), ("general.architecture", "nomic-bert")])
+        try model(renamed[1], [("general.architecture", "bert"), ("general.basename", "nomic-embed-text-v1.5")])
+        try model(renamed[2], [("general.name", "Fine-tuned encoder"), ("general.architecture", "nomic-bert-moe"),
+                               ("general.base_model.0.name", "nomic-ai/nomic-embed-text-v2-moe")])
+        let canonical = ["nomic-embed-text-v1.Q4_K_M.gguf", "Nomic-ai_Nomic-Embed-Text-v1.5-Q8_0.gguf",
+                         "nomic-embed-text-v2-moe.Q4_K_M.gguf"]
+        let unrelated = ["Bert-Encoder.gguf", "My-nomic-embed-text-v1.gguf", "nomic-embed-text-v10.gguf",
+                         "nomic-embed-text-v1.50.gguf", "nomic-embed-text-v2preview.gguf", "nomic-embed-chat-v1.gguf"]
+        for file in canonical { try model(file) }
+        for file in unrelated { try model(file, [("general.architecture", "bert"), ("general.name", "Unrelated encoder")]) }
+        let mismatched = "metadata-wrong-architecture.gguf"
+        try model(mismatched, [("general.name", "Nomic Embed Text V1.5"), ("general.architecture", "llama")])
+        let truncated = "truncated.gguf"
+        let incomplete = ggufMetadata([("general.name", "Nomic Embed Text V1")]).dropLast()
+        try incomplete.write(to: URL(fileURLWithPath: models + "/" + truncated))
+        let draft = "draft.gguf"
+        try model(draft)
+        var environment = LaunchEnvironment(env: ["LLAMA_MODELS_DIR": models, "LLAMA_SERVER_BIN": root + "/llama-server"],
+                                            home: root, cwd: root)
+        let settings = GUISettings(contextSize: 4096, kvCacheType: "f16", parallelSlots: 4, sampling: .creative)
+
+        func base(_ file: String) -> [String] {
+            ["-m", models + "/" + file, "--host", "127.0.0.1", "--port", "11434"]
+        }
+        let embeddingTail = ["-ngl", "99", "--threads", "8", "--metrics", "--sleep-idle-seconds", "180"]
+        let llamaChatTail = ["-ngl", "99", "--ctx-size", "16384", "--batch-size", "512", "--threads", "8",
+                             "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "-fa", "auto", "--jinja", "--metrics",
+                             "--sleep-idle-seconds", "180"]
+        var failures: [String] = []
+        func check(_ label: String, _ expected: [String], _ actual: () throws -> [String]) {
+            do {
+                let result = try actual()
+                if result != expected { failures.append("\(label)\n  expected: \(expected)\n  actual:   \(result)") }
+            } catch { failures.append("\(label): \(error.localizedDescription)") }
+        }
+        for file in renamed + canonical {
+            let expected = base(file) + ["--embeddings", "--pooling", "mean"] + embeddingTail
+            for (label, profile) in [("llama", LaunchProfile.llama), ("models serve", .modelsServe), ("GUI", .gui(settings))] {
+                check("\(label) embeds \(file) without chat tuning or draft", expected) {
+                    try LaunchCore.plan(profile, model: file, draft: draft, environment: environment).arguments
+                }
+            }
+        }
+        for file in unrelated + [mismatched, truncated] {
+            check("unknown model stays on the chat profile: \(file)", base(file) + llamaChatTail) {
+                try LaunchCore.plan(.llama, model: file, environment: environment).arguments
+            }
+        }
+        environment.env["LLAMA_SERVER_ROLE"] = "chat"
+        check("CLI override can keep a Nomic model on chat", base(renamed[0]) + llamaChatTail) {
+            try LaunchCore.plan(.llama, model: renamed[0], environment: environment).arguments
+        }
+        environment.env["LLAMA_SERVER_ROLE"] = "embeddings"
+        check("CLI override enables embeddings with native pooling on unknown families",
+              base(unrelated[0]) + ["--embeddings"] + embeddingTail) {
+            try LaunchCore.plan(.llama, model: unrelated[0], draft: "missing.gguf", environment: environment).arguments
+        }
+        environment.env["LLAMA_SERVER_ROLE"] = "Embeddings"
+        do {
+            _ = try LaunchCore.plan(.llama, model: unrelated[0], environment: environment)
+            failures.append("CLI rejects an invalid role before launching")
+        } catch {
+            if !error.localizedDescription.contains("LLAMA_SERVER_ROLE") { failures.append(error.localizedDescription) }
+        }
+        if !failures.isEmpty { fail(failures.joined(separator: "\n")) }
+
+        environment.env.removeValue(forKey: "LLAMA_SERVER_ROLE")
+        let nomic = renamed[0]
+        let gui = LaunchProfile.gui(settings)
+        let embeddings = try LaunchCore.plan(.llama, model: nomic, environment: environment)
+        equal(embeddings.role, .embeddings, "metadata-driven plan carries the inference role")
+        let chat = try LaunchCore.plan(.llama, model: nomic, role: .chat, environment: environment)
+        equal(chat.role, .chat, "explicit chat takes precedence over model classification")
+        equal(chat.arguments, base(nomic) + llamaChatTail, "explicit chat uses exact chat argv")
+        let local = try LaunchCore.supervisedPlan(executable: chat.executable, arguments: chat.arguments, mode: .local,
+                                                  role: .chat, environment: environment)
+        equal(local.arguments, chat.arguments, "exact explicit chat profile passes supervision")
+        let explicit = try LaunchCore.plan(.modelsServe, model: unrelated[0], role: .embeddings, environment: environment)
+        equal(explicit.role, .embeddings, "explicit embeddings selects the role for an unknown model")
+        equal(try LaunchCore.supervisedPlan(executable: explicit.executable, arguments: explicit.arguments,
+                                           mode: .local, role: .embeddings, environment: environment).arguments,
+              base(unrelated[0]) + ["--embeddings"] + embeddingTail, "explicit native-pooling profile passes supervision")
+        let key = "fixture_key_with_32_or_more_characters"
+        environment.readBackendKey = { Data(key.utf8) }
+        let authenticated = try LaunchCore.supervisedPlan(executable: embeddings.executable, arguments: embeddings.arguments,
+                                                           mode: .authenticated, role: .embeddings, environment: environment)
+        equal(authenticated.credential?.value, key, "exact Nomic embedding profile supports authenticated supervision")
+        environment.readBackendKey = { fail("invalid supervisor argv reached credential lookup") }
+        for (role, args) in [(ServerRole.chat, embeddings.arguments),
+                             (.embeddings, chat.arguments),
+                             (.embeddings, embeddings.arguments + ["--api-key", "untrusted"]),
+                             (.embeddings, embeddings.arguments.filter { $0 != "mean" }),
+                             (.embeddings, explicit.arguments + ["--pooling", "mean"])] {
+            rejects("Invalid supervisor launch arguments") {
+                _ = try LaunchCore.supervisedPlan(executable: embeddings.executable, arguments: args, mode: .authenticated,
+                                                  role: role, environment: environment)
+            }
+        }
+
+        let customModel = ["-m", models + "/" + unrelated[0]]
+        let custom = customModel + ["--embeddings", "--pooling", "cls"]
+        let automatic = try LaunchCore.plan(gui, model: "", custom: custom, environment: environment)
+        equal(automatic.role, .embeddings, "Custom Auto recognizes the native embeddings switch")
+        let customChat = try LaunchCore.plan(gui, model: "", custom: custom, role: .chat, environment: environment)
+        equal(customChat.role, .chat, "explicit Custom role selects only the probe route")
+        equal(customChat.arguments, Bind.standard.arguments + custom, "explicit Custom role does not rewrite native argv")
+        let customEmbedding = try LaunchCore.plan(gui, model: "", custom: customModel, role: .embeddings, environment: environment)
+        equal(customEmbedding.arguments, Bind.standard.arguments + customModel, "explicit Custom embeddings adds no native flags")
+        equal(try LaunchCore.plan(gui, model: "", custom: ["-m", "--embeddings"], environment: environment).role,
+              .chat, "a flag-shaped model path is not a native embeddings switch")
+        equal(try LaunchCore.plan(gui, model: "", custom: ["-m", "role-models/" + nomic], environment: environment).role,
+              .embeddings, "Custom Auto can classify the actual relative model path")
+
+        environment.env["LLAMA_SERVER_HOST"] = "::1"
+        environment.env["LLAMA_SERVER_PORT"] = "18001"
+        environment.bindAddressAvailability = { _ in .assigned }
+        let second = try LaunchCore.plan(gui, model: nomic, portOverride: 18002, environment: environment)
+        equal(second.endpoint, Bind(host: "::1", port: 18002), "generated second slot keeps the effective host")
+        equal(second.arguments, ["-m", models + "/" + nomic] + second.endpoint.arguments + ["--embeddings", "--pooling", "mean"] + embeddingTail,
+              "generated second slot changes only the port")
+        equal(try LaunchCore.plan(gui, model: "", custom: custom, portOverride: 18002, environment: environment).endpoint,
+              Bind(host: "::1", port: 18001), "generated port override does not change a custom plan")
+        equal(try LaunchCore.guiArguments(settings, modelPath: models + "/" + nomic, environment: environment),
+              ["-m", models + "/" + nomic, "--host", "::1", "--port", "18001", "--embeddings", "--pooling", "mean"] + embeddingTail,
+              "role-aware editor seeds the exact generated argv")
+        environment.env["LLAMA_SERVER_PORT"] = "not a port"
+        rejects("LLAMA_SERVER_PORT") {
+            _ = try LaunchCore.plan(gui, model: nomic, portOverride: 18002, environment: environment)
+        }
+        environment.env["LLAMA_SERVER_PORT"] = "18001"
+        environment.env["LLAMA_SERVER_HOST"] = "not a host"
+        rejects("LLAMA_SERVER_HOST") {
+            _ = try LaunchCore.plan(gui, model: nomic, portOverride: 18002, environment: environment)
+        }
+        print("PASS: exact generated Nomic embedding argv, metadata and filename classification, role overrides, supervisor allowlist and GUI second port")
     }
 
     static func checkModelTuningProfiles(in root: String) throws {

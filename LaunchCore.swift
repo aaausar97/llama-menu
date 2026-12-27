@@ -258,7 +258,7 @@ struct LaunchEnvironment {
         return isRegularFile(path) && FileManager.default.isExecutableFile(atPath: path) ? path : nil
     }
 
-    private func absolute(_ path: String) -> String { path.hasPrefix("/") ? path : child(cwd, path) }
+    fileprivate func absolute(_ path: String) -> String { path.hasPrefix("/") ? path : child(cwd, path) }
 
     private func child(_ directory: String, _ name: String) -> String {
         directory.hasSuffix("/") ? directory + name : directory + "/" + name
@@ -473,8 +473,9 @@ struct GUISettings {
         serverPort = applied.serverPort
     }
 
-    mutating func selectServerPort(_ text: String, defaults: UserDefaults = .standard) throws {
-        let port = try Bind.tcpPort(text, setting: "Server Port")
+    mutating func selectServerPort(_ text: String, defaults: UserDefaults = .standard,
+                                   setting: String = "Server Port") throws {
+        let port = try Bind.tcpPort(text, setting: setting)
         serverPort = port
         defaults.set(String(port), forKey: Self.portKey)
     }
@@ -493,6 +494,21 @@ struct GUISettings {
     }
 }
 
+enum ServerRole: String, Codable, Sendable {
+    case chat, embeddings
+
+    var title: String {
+        switch self {
+        case .chat: return "Chat"
+        case .embeddings: return "Embeddings"
+        }
+    }
+}
+
+enum RoleChoice: String, CaseIterable {
+    case auto, chat, embeddings
+}
+
 enum LaunchProfile {
     case gui(GUISettings), llama, modelsServe
 }
@@ -502,15 +518,141 @@ struct LaunchPlan {
     let arguments: [String]
     let endpoint: Bind
     let credential: BackendKey?
+    let role: ServerRole
 
-    init(executable: String, arguments: [String], endpoint: Bind, credential: BackendKey? = nil) {
+    init(executable: String, arguments: [String], endpoint: Bind, credential: BackendKey? = nil,
+         role: ServerRole = .chat) {
         self.executable = executable
         self.arguments = arguments
         self.endpoint = endpoint
         self.credential = credential
+        self.role = role
     }
 
     var mode: BackendMode { credential == nil ? .local : .authenticated }
+}
+
+private enum NomicEmbeddingModel {
+    static func matches(_ path: String) -> Bool {
+        let metadata = identity(in: path)
+        if let arch = metadata?.architecture, !["bert", "nomic-bert", "nomic-bert-moe"].contains(arch) {
+            return false
+        }
+        return metadata?.canonicalName == true || canonical((path as NSString).lastPathComponent, filename: true)
+    }
+
+    private static func canonical(_ name: String, filename: Bool = false) -> Bool {
+        var text = name.lowercased().replacingOccurrences(of: "_", with: "-")
+            .replacingOccurrences(of: " ", with: "-")[...]
+        if filename {
+            guard text.hasSuffix(".gguf") else { return false }
+            text = text.dropLast(".gguf".count)
+            if text.hasPrefix("nomic-ai-") { text = text.dropFirst("nomic-ai-".count) }
+        } else if text.hasPrefix("nomic-ai/") {
+            text = text.dropFirst("nomic-ai/".count)
+        }
+        let prefix = "nomic-embed-text-v"
+        guard text.hasPrefix(prefix) else { return false }
+        text = text.dropFirst(prefix.count)
+        guard let version = ["1.5", "2-moe", "1", "2"].first(where: { text.hasPrefix($0) }) else { return false }
+        let suffix = text.dropFirst(version.count)
+        if suffix.isEmpty { return true }
+        guard filename, let separator = suffix.first else { return false }
+        // Quantization or build suffixes share dots with versions. Do not
+        // mistake a decimal version we don't know for a suffix we do.
+        return separator == "-" || (separator == "." && suffix.dropFirst().first?.isNumber != true)
+    }
+
+    private static func identity(in path: String) -> (architecture: String?, canonicalName: Bool)? {
+        let fd = Darwin.open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              info.st_size >= 24 else { return nil }
+        // Read only the leading metadata, never the full tokenizer or tensors.
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        guard let data = try? file.read(upToCount: Int(min(info.st_size, 256 * 1024))) else { return nil }
+        var header = GGUFPrefix(data: data)
+        guard header.number(UInt32.self) == 0x46554747,  // "GGUF" in little endian
+              let version = header.number(UInt32.self), (2...3).contains(version),
+              header.number(UInt64.self) != nil,  // tensor count
+              let fields = header.number(UInt64.self) else { return nil }
+
+        var architecture: String?, canonicalName = false
+        for _ in 0..<fields {
+            guard let key = header.string(), let type = header.number(UInt32.self) else { break }
+            if type == 8, key == "general.architecture" {
+                guard let value = header.string() else { break }
+                architecture = value.lowercased()
+            } else if type == 8, !canonicalName,
+                      key == "general.name" || key == "general.basename" || key.hasPrefix("general.base_model.") {
+                guard let value = header.string() else { break }
+                if key == "general.name" || key == "general.basename" || key.hasSuffix(".name") {
+                    canonicalName = canonical(value)
+                } else if key.hasSuffix(".repo_url"), value.hasPrefix("https://huggingface.co/nomic-ai/") {
+                    canonicalName = canonical(String(value.dropFirst("https://huggingface.co/".count)))
+                }
+            } else if !header.skipValue(type) {
+                break
+            }
+            if architecture != nil, canonicalName { break }
+        }
+        return (architecture, canonicalName)
+    }
+
+    private struct GGUFPrefix {
+        let data: Data
+        private var offset = 0
+
+        init(data: Data) { self.data = data }
+
+        private mutating func take(_ count: UInt64) -> Range<Int>? {
+            guard count <= UInt64(data.count - offset) else { return nil }
+            let start = offset
+            offset += Int(count)
+            return start..<offset
+        }
+
+        mutating func number<T: FixedWidthInteger>(_ type: T.Type) -> T? {
+            guard let range = take(UInt64(MemoryLayout<T>.size)) else { return nil }
+            return data.withUnsafeBytes { T(littleEndian: $0.loadUnaligned(fromByteOffset: range.lowerBound, as: type)) }
+        }
+
+        private mutating func stringRange() -> Range<Int>? {
+            guard let size = number(UInt64.self) else { return nil }
+            return take(size)
+        }
+
+        mutating func string() -> String? {
+            guard let range = stringRange() else { return nil }
+            return String(decoding: data[range], as: UTF8.self)
+        }
+
+        mutating func skipValue(_ type: UInt32) -> Bool {
+            if type == 8 { return stringRange() != nil }
+            if type != 9 { return fixedSize(type).map { take($0) != nil } ?? false }
+            guard let element = number(UInt32.self), let count = number(UInt64.self) else { return false }
+            if element == 8 {
+                for _ in 0..<count {
+                    guard stringRange() != nil else { return false }
+                }
+                return true
+            }
+            guard let size = fixedSize(element), count <= UInt64(data.count - offset) / size else { return false }
+            return take(count * size) != nil
+        }
+
+        private func fixedSize(_ type: UInt32) -> UInt64? {
+            switch type {
+            case 0, 1, 7: return 1
+            case 2, 3: return 2
+            case 4, 5, 6: return 4
+            case 10, 11, 12: return 8
+            default: return nil
+            }
+        }
+    }
 }
 
 enum LaunchCore {
@@ -520,21 +662,45 @@ enum LaunchCore {
     static let defaultDraft = "Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
 
     static func plan(_ profile: LaunchProfile, model: String, draft: String? = nil, custom: [String] = [],
+                     role: RoleChoice = .auto, portOverride: UInt16? = nil,
                      environment: LaunchEnvironment = LaunchEnvironment()) throws -> LaunchPlan {
         let resolved = try resolveEndpoint(profile, custom: custom, environment: environment)
-        let endpoint = resolved.endpoint
+        let choice: RoleChoice
+        if case .gui = profile {
+            choice = role
+        } else if let configured = environment.env["LLAMA_SERVER_ROLE"] {
+            guard let configured = RoleChoice(rawValue: configured) else {
+                throw LaunchFailure("LLAMA_SERVER_ROLE must be unset, auto, chat or embeddings.")
+            }
+            choice = role == .auto ? configured : role
+        } else {
+            choice = role
+        }
+
+        var endpoint = resolved.endpoint
         if let (model, host, port) = resolved.custom {
             // Put validated pairs first so they cannot be consumed as values. The
             // explicit model also keeps llama-server out of implicit router mode.
-            let arguments = endpoint.arguments + custom[model...model + 1] + custom.indices.compactMap { i in
+            let options: [String] = custom.indices.compactMap { i in
                 if i == model || i - 1 == model || i == host || i - 1 == host || i == port || i - 1 == port { return nil }
                 return custom[i]
             }
-            return LaunchPlan(executable: try environment.serverExecutable(), arguments: arguments, endpoint: endpoint)
+            let embeddingModel = choice == .auto &&
+                (options.contains(where: { $0 == "--embedding" || $0 == "--embeddings" }) ||
+                 NomicEmbeddingModel.matches(environment.absolute(custom[model + 1])))
+            return LaunchPlan(executable: try environment.serverExecutable(),
+                              arguments: endpoint.arguments + custom[model...model + 1] + options, endpoint: endpoint,
+                              role: selectRole(choice, embeddingModel: embeddingModel))
+        }
+        if case .gui = profile, let portOverride {
+            guard portOverride != 0 else { throw LaunchFailure("Server Port must be from 1 to 65535.") }
+            endpoint = Bind(host: endpoint.host, port: portOverride)
         }
         let modelPath = environment.modelPath(model)
         guard isRegularFile(modelPath) else { throw LaunchFailure("Model not found: \(modelPath)") }
-        var draftPath = draft.map(environment.modelPath)
+        let nomic = choice != .chat && NomicEmbeddingModel.matches(modelPath)
+        let selected = selectRole(choice, embeddingModel: nomic)
+        var draftPath = selected == .chat ? draft.map(environment.modelPath) : nil
         if let path = draftPath, !isRegularFile(path) {
             if case .llama = profile {
                 throw LaunchFailure("Draft model not found: \(path). Download the draft GGUF into \(environment.modelsDirectory) first.")
@@ -542,12 +708,13 @@ enum LaunchCore {
             draftPath = nil
         }
         return LaunchPlan(executable: try environment.serverExecutable(),
-                          arguments: arguments(profile, modelPath: modelPath, draftPath: draftPath, endpoint: endpoint),
-                          endpoint: endpoint, credential: try environment.credential(for: resolved.mode))
+                          arguments: arguments(profile, modelPath: modelPath, draftPath: draftPath, endpoint: endpoint,
+                                               role: selected, nomic: nomic),
+                          endpoint: endpoint, credential: try environment.credential(for: resolved.mode), role: selected)
     }
 
-    // The supervisor accepts only a generated CLI profile, including in auth mode.
-    static func supervisedPlan(executable: String, arguments args: [String], mode: BackendMode,
+    // The supervisor accepts only exact generated CLI profiles for the declared role, including in auth mode.
+    static func supervisedPlan(executable: String, arguments args: [String], mode: BackendMode, role: ServerRole,
                                environment: LaunchEnvironment) throws -> LaunchPlan {
         guard args.count >= 6, args[0] == "-m", !args[1].isEmpty, args[2] == "--host", args[4] == "--port" else {
             throw LaunchFailure("Invalid supervisor launch arguments")
@@ -555,12 +722,21 @@ enum LaunchCore {
         let endpoint = try Bind(host: Bind.loopbackHost(args[3], setting: "Supervisor host"),
                                 port: Bind.tcpPort(args[5], setting: "Supervisor port"))
         let draft = args.count > 7 && args[6] == "--spec-draft-model" ? args[7] : nil
-        guard args == arguments(.llama, modelPath: args[1], draftPath: draft, endpoint: endpoint) ||
-            args == arguments(.modelsServe, modelPath: args[1], draftPath: nil, endpoint: endpoint) else {
+        let nomic = role == .embeddings && NomicEmbeddingModel.matches(args[1])
+        guard args == arguments(.llama, modelPath: args[1], draftPath: draft, endpoint: endpoint, role: role, nomic: nomic) ||
+            args == arguments(.modelsServe, modelPath: args[1], draftPath: nil, endpoint: endpoint, role: role, nomic: nomic) else {
             throw LaunchFailure("Invalid supervisor launch arguments")
         }
         return LaunchPlan(executable: executable, arguments: args, endpoint: endpoint,
-                          credential: try environment.credential(for: mode))
+                          credential: try environment.credential(for: mode), role: role)
+    }
+
+    private static func selectRole(_ choice: RoleChoice, embeddingModel: Bool) -> ServerRole {
+        switch choice {
+        case .auto: return embeddingModel ? .embeddings : .chat
+        case .chat: return .chat
+        case .embeddings: return .embeddings
+        }
     }
 
     private typealias CustomIndices = (model: Int, host: Int?, port: Int?)
@@ -661,16 +837,20 @@ enum LaunchCore {
 
     // Also used to seed the editor, which need not have a main model or server yet.
     static func guiArguments(_ settings: GUISettings, modelPath: String, draftPath: String? = nil,
-                             custom: [String] = [], environment: LaunchEnvironment) throws -> [String] {
+                             custom: [String] = [], role: RoleChoice = .auto, environment: LaunchEnvironment) throws -> [String] {
         let resolved = try resolveEndpoint(.gui(settings), custom: custom, environment: environment)
         guard resolved.mode == .local else {
             throw LaunchFailure("Custom Flags are unavailable with an authenticated backend. Use generated settings instead.")
         }
-        let existingDraft = draftPath.flatMap { isRegularFile($0) ? $0 : nil }
-        return arguments(.gui(settings), modelPath: modelPath, draftPath: existingDraft, endpoint: resolved.endpoint)
+        let nomic = role != .chat && NomicEmbeddingModel.matches(modelPath)
+        let selected = selectRole(role, embeddingModel: nomic)
+        let existingDraft = selected == .chat ? draftPath.flatMap { isRegularFile($0) ? $0 : nil } : nil
+        return arguments(.gui(settings), modelPath: modelPath, draftPath: existingDraft, endpoint: resolved.endpoint,
+                         role: selected, nomic: nomic)
     }
 
-    private static func arguments(_ profile: LaunchProfile, modelPath: String, draftPath: String?, endpoint: Bind) -> [String] {
+    private static func arguments(_ profile: LaunchProfile, modelPath: String, draftPath: String?, endpoint: Bind,
+                                  role: ServerRole, nomic: Bool) -> [String] {
         let gui: GUISettings?
         let isLlama: Bool
         switch profile {
@@ -682,6 +862,16 @@ enum LaunchCore {
             gui = nil; isLlama = false
         }
         var args = ["-m", modelPath] + endpoint.arguments
+        if role == .embeddings {
+            args += ["--embeddings"]
+            // Nomic uses mean pooling. For unknown models, retain the native
+            // pooling choice rather than overriding, e.g., CLS or last-token pooling.
+            if nomic { args += ["--pooling", "mean"] }
+            args += ["-ngl", "99", "--threads", "8", "--metrics", "--sleep-idle-seconds", "180"]
+            if gui?.useMlock == true { args += ["--mlock"] }
+            if gui?.useHighPrio == true { args += ["--prio", "2"] }
+            return args
+        }
         if isLlama, let draftPath { args += draftArguments(draftPath) }
         let cache = gui?.kvCacheType ?? kvCacheType
         args += ["-ngl", "99", "--ctx-size", String(gui?.contextSize ?? contextSize)]

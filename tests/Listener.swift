@@ -3,9 +3,20 @@ import Foundation
 signal(SIGPIPE, SIG_IGN)
 let env = ProcessInfo.processInfo.environment
 var descriptors: [Int32] = []
+let profile = env["PROFILE_FIXTURE"]
+let args = Array(CommandLine.arguments.dropFirst())
+let model = args.first == "-m" ? URL(fileURLWithPath: args[1]).lastPathComponent : ""
+let embeddingModel = model.hasPrefix("nomic-embed-text-v1.5.")
+let embedded = args.contains("--embeddings")
+let advertised = embeddingModel ? "fixture/embeddings:v1.5" : "fixture/chat:current"
+if URL(fileURLWithPath: CommandLine.arguments[0]).lastPathComponent == "controlled-llama-server" {
+    let log = URL(fileURLWithPath: profile!).appending(path: "\(getpid()).argv")
+    try JSONEncoder().encode(args).write(to: log, options: .atomic)
+    dispatchMain() // Record real spawn arguments, without opening any socket.
+}
 if CommandLine.arguments.dropFirst().first == "-m" {
     let fd = socket(AF_INET, SOCK_STREAM, 0)
-    if env["MENU_DIRECT_HOST"] != nil {
+    if env["MENU_DIRECT_HOST"] != nil || profile != nil {
         // A replacement binds the same exact address after the old child exits,
         // even when its completed HTTP requests have left TIME_WAIT sockets.
         var reuse: Int32 = 1
@@ -15,19 +26,18 @@ if CommandLine.arguments.dropFirst().first == "-m" {
     address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
     address.sin_family = sa_family_t(AF_INET)
     address.sin_addr.s_addr = inet_addr("127.0.0.1")
-    if env["MENU_FIXTURE"] != nil {
+    if args.contains("--host"), args.contains("--port") {
         let arguments = CommandLine.arguments
         let host = arguments[arguments.firstIndex(of: "--host")! + 1]
-        precondition(host == env["LLAMA_SERVER_HOST"])
+        if let expected = env["LLAMA_SERVER_HOST"] { precondition(host == expected) }
         precondition(inet_pton(AF_INET, host, &address.sin_addr) == 1)
         address.sin_port = UInt16(arguments[arguments.firstIndex(of: "--port")! + 1])!.bigEndian
     }
     let size = socklen_t(address.sin_len)
-    withUnsafeMutablePointer(to: &address) {
-        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-            precondition(bind(fd, $0, size) == 0)
-        }
+    let result = withUnsafeMutablePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, size) }
     }
+    guard result == 0 else { exit(1) }
     precondition(listen(fd, 10) == 0)
     descriptors = [fd]
 } else {
@@ -48,7 +58,20 @@ for fd in descriptors {
             var buffer = [UInt8](repeating: 0, count: 4096)
             let n = read(client, &buffer, buffer.count)
             guard n > 0 else { continue }
-            let request = String(decoding: buffer.prefix(n), as: UTF8.self)
+            var request = String(decoding: buffer.prefix(n), as: UTF8.self)
+            if request.hasPrefix("POST ") {
+                let parts = request.components(separatedBy: "\r\n\r\n")
+                let length = parts[0].lowercased().components(separatedBy: "\r\n")
+                    .first { $0.hasPrefix("content-length:") }?.split(separator: ":").last
+                let wanted = length.flatMap { Int($0.trimmingCharacters(in: .whitespaces)) } ?? 0
+                var remaining = wanted - (parts.dropFirst().joined(separator: "\r\n\r\n").utf8.count)
+                while remaining > 0 && remaining <= 4096 {
+                    let count = read(client, &buffer, min(remaining, buffer.count))
+                    if count <= 0 { break }
+                    request += String(decoding: buffer.prefix(count), as: UTF8.self)
+                    remaining -= count
+                }
+            }
             if let marker = env["CLOSE_AFTER"], FileManager.default.fileExists(atPath: marker) {
                 close(duplicate)
                 close(fd)
@@ -72,8 +95,11 @@ for fd in descriptors {
             }?.dropFirst("authorization:".count).trimmingCharacters(in: .whitespaces)
             let keyed = env["LLAMA_API_KEY"].map { authorization == "Bearer \($0)" } ?? false
             let proofBlocked = env["BLOCK_PROOF"].map { FileManager.default.fileExists(atPath: $0) } ?? false
-            let ready = env["READY_GATE"].map { FileManager.default.fileExists(atPath: $0) } ?? true
-            let badDetails = (route == "/metrics" || route == "/v1/models") && (!keyed || proofBlocked || !ready)
+            let gate = profile != nil && embeddingModel ? profile! + "/embed-ready" : env["READY_GATE"]
+            let chatBlocked = profile.map { !embeddingModel && FileManager.default.fileExists(atPath: $0 + "/hold-chat") } ?? false
+            let ready = !chatBlocked && (gate.map { FileManager.default.fileExists(atPath: $0) } ?? true)
+            let badDetails = ["/metrics", "/v1/models", "/v1/chat/completions", "/v1/embeddings"]
+                .contains(route.map(String.init) ?? "") && (!keyed || proofBlocked || !ready)
             let reply: String
             switch route {
             case _ where violation != nil && (badDetails || (route == "/health" && authorization != nil)):
@@ -92,9 +118,49 @@ for fd in descriptors {
                 } else {
                     reply = fixtureReply("METRICS_FILE")
                 }
+            case "/metrics" where profile != nil:
+                let key = embeddingModel ? "embed" : "chat"
+                let value = try? String(contentsOfFile: profile! + "/\(key)-metrics", encoding: .utf8)
+                if value == "disabled" { reply = "404 Not Found\r\n\r\n" }
+                else if value == "stale" { reply = "503 Service Unavailable\r\n\r\n" }
+                else {
+                    let total = Int(value ?? "") ?? (embeddingModel ? 81 : 23)
+                    reply = "200 OK\r\n\r\nllamacpp:prompt_tokens_total \(total)\nllamacpp:tokens_predicted_total \(embeddingModel ? 0 : 9)\n"
+                }
             case "/v1/models" where env["MENU_FIXTURE"] != nil:
                 reply = fixtureReply("MODELS_FILE")
+            case "/v1/models" where !model.isEmpty:
+                reply = "200 OK\r\n\r\n{\"data\":[{\"id\":\"\(advertised)\"}]}"
+            case "/v1/chat/completions", "/v1/embeddings":
+                let ids = env["MODELS_FILE"]
+                    .flatMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) }
+                    .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                let id = (ids?["data"] as? [[String: Any]])?.first?["id"] as? String ?? advertised
+                let payload = request.range(of: "\r\n\r\n").flatMap {
+                    try? JSONSerialization.jsonObject(with: Data(request[$0.upperBound...].utf8)) as? [String: Any]
+                }
+                let roleUnavailable = profile.map {
+                    FileManager.default.fileExists(atPath: $0 + (embedded ? "/hold-embed-route" : "/hold-chat-route"))
+                } ?? false
+                if !ready || roleUnavailable { reply = "503 Service Unavailable\r\n\r\n" }
+                else if (route == "/v1/embeddings") != embedded || model == "reject.gguf" || (embeddingModel && !embedded) {
+                    reply = "501 Not Implemented\r\n\r\n{\"error\":{\"message\":\"unsupported route\"}}"
+                } else if payload?["model"] as? String != id || !request.hasPrefix("POST ") {
+                    reply = "400 Bad Request\r\n\r\n"
+                } else if embedded && payload?["input"] is String {
+                    reply = "200 OK\r\n\r\n{\"object\":\"list\",\"data\":[{\"object\":\"embedding\",\"index\":0,\"embedding\":[0.25,-0.5]}],\"model\":\"fixture\"}"
+                } else if !embedded && payload?["messages"] is [[String: String]] {
+                    reply = "200 OK\r\n\r\n{\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"length\"}],\"model\":\"fixture\"}"
+                } else { reply = "400 Bad Request\r\n\r\n" }
             default: reply = "404 Not Found\r\n\r\n"
+            }
+            if let profile, let route, !model.isEmpty {
+                let port = args[args.firstIndex(of: "--port")! + 1]
+                let fd = open(profile + "/requests", O_CREAT | O_APPEND | O_WRONLY, 0o600)
+                precondition(fd >= 0)
+                let record = "\(getpid()) \(port) \(model) \(route) \(reply.prefix(3))\n"
+                record.utf8CString.withUnsafeBufferPointer { _ = write(fd, $0.baseAddress, $0.count - 1) }
+                close(fd)
             }
             if let log = env["MENU_DIRECT_LOG"], let route {
                 let fd = open(log, O_CREAT | O_APPEND | O_WRONLY, 0o600)

@@ -1,4 +1,5 @@
 """Run a test against a private HTTP listener and a freshly released loopback port."""
+import json
 import os
 from pathlib import Path
 import socket
@@ -10,6 +11,7 @@ import time
 from http.server import BaseHTTPRequestHandler
 
 root = Path(sys.argv[1])
+model_id = ' fixture/alias.gguf '
 
 
 class Probe(BaseHTTPRequestHandler):
@@ -18,13 +20,22 @@ class Probe(BaseHTTPRequestHandler):
 
     def do_GET(self):
         status, body = 200, b'{"status":"ok"}'
+        if self.path in ('/v1/models', '/role-limit-models/v1/models', '/role-limit-reply/v1/models',
+                          '/role-stall/v1/models', '/role-redirect/v1/models'):
+            body = json.dumps({'data': [{'id': model_id}]}).encode()
+            if self.path.startswith('/role-limit-models/'):
+                body += b' ' * (64 * 1024)
+            self.send_response(status)
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == '/redirect/health':
             self.send_response(302)
             self.send_header('Location', '/followed')
             self.end_headers()
             return
-        if self.path == '/followed':
-            (root / 'followed').touch()
+        if self.path in ('/followed', '/role-followed'):
+            (root / self.path[1:]).touch()
         elif self.path in ('/stall/health', '/cancel/health'):
             marker = root / self.path.split('/')[1]
             marker.touch()
@@ -52,6 +63,42 @@ class Probe(BaseHTTPRequestHandler):
         else:
             status = 404
         self.send_response(status)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        assert payload['model'] == model_id, payload
+        if self.path == '/role-followed':
+            (root / 'role-followed').touch()
+            self.send_error(500)
+            return
+        if self.path == '/role-redirect/v1/chat/completions':
+            self.send_response(307)
+            self.send_header('Location', '/role-followed')
+            self.end_headers()
+            return
+        if self.path == '/role-stall/v1/chat/completions':
+            marker = root / 'role-stall'
+            marker.touch()
+            self.connection.settimeout(5)
+            if not self.connection.recv(1):
+                marker.with_suffix('.closed').touch()
+            return
+        if self.path in ('/v1/chat/completions', '/v1/embeddings'):
+            with (root / 'role-hits').open('a') as log:
+                print(self.path, file=log)
+        if self.path == '/v1/embeddings':
+            assert isinstance(payload['input'], str) and 0 < len(payload['input']) <= 16, payload
+            body = b'{"data":[{"index":0,"embedding":[0.7,-0.25]}]}'
+        else:
+            assert self.path in ('/v1/chat/completions', '/role-limit-reply/v1/chat/completions'), self.path
+            assert payload['max_tokens'] == 1 and payload['stream'] is False, payload
+            assert len(payload['messages']) == 1 and payload['messages'][0]['role'] == 'user', payload
+            body = b'{"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"x"}}]}'
+            if self.path.startswith('/role-limit-reply/'):
+                body += b' ' * (256 * 1024)
+        self.send_response(200)
         self.end_headers()
         self.wfile.write(body)
 

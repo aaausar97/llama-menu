@@ -53,6 +53,40 @@ private enum Reap: String {
     }
 }
 
+// The launch client seals successful role verification separately from the
+// supervisor's RSS snapshot. The inode, runtime and endpoint bind it to this
+// launch; the kernel socket generation distinguishes close/rebind by that PID.
+private struct RoleSocket: Codable {
+    private static let key = "com.llama-menu.role"
+    let generation: UInt64
+    let vflag: UInt8
+
+    init(_ socket: Listener) {
+        generation = socket.generation
+        vflag = socket.vflag
+    }
+
+    func matches(_ observation: Observation) -> Bool {
+        guard !observation.contested, observation.sockets.count == 1, let socket = observation.sockets.first else { return false }
+        return generation == socket.generation && vflag == socket.vflag
+    }
+
+    func write(_ fd: Int32) throws {
+        let data = try JSONEncoder().encode(self)
+        guard data.withUnsafeBytes({ fsetxattr(fd, Self.key, $0.baseAddress, $0.count, 0, XATTR_CREATE) }) == 0 else {
+            throw LaunchFailure("Cannot save verified server role")
+        }
+    }
+
+    static func read(_ fd: Int32) -> Self? {
+        var data = Data(count: 128)
+        let count = data.withUnsafeMutableBytes { fgetxattr(fd, key, $0.baseAddress, $0.count, 0, 0) }
+        guard count > 0 else { return nil }
+        data.count = count
+        return try? JSONDecoder().decode(Self.self, from: data)
+    }
+}
+
 // A display-only snapshot on the locked inode. The control protocol never
 // reads this attribute, and only the supervisor queries its own child's RSS.
 private struct Snapshot: Codable {
@@ -64,12 +98,19 @@ private struct Snapshot: Codable {
     // Older supervisors always planned the default bind.
     let endpoint: Bind?
     let authenticated: Bool?
+    let role: ServerRole?
     var megabytes: UInt64?
+    var roleSocket: RoleSocket? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case pid, runtime, path, speculative, endpoint, authenticated, role, megabytes
+    }
 
     func sameLaunch(as other: Snapshot?) -> Bool {
         guard let other else { return false }
         return pid == other.pid && runtime == other.runtime && endpoint == other.endpoint &&
-            authenticated == other.authenticated && path == other.path && speculative == other.speculative
+            authenticated == other.authenticated && path == other.path && speculative == other.speculative &&
+            role == other.role
     }
 
     mutating func publish(initial: Bool) {
@@ -83,13 +124,15 @@ private struct Snapshot: Codable {
         _ = data.withUnsafeBytes { fsetxattr(0, Self.key, $0.baseAddress, $0.count, 0, 0) }
     }
 
-    static func read() throws -> Snapshot {
+    static func read(includeProof: Bool = false) throws -> Snapshot {
         let directory = try openDirectory(create: false, exclusive: false)
         defer { close(directory) }
         let fd = openat(directory, "owner", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else { throw unavailable }
         defer { close(fd) }
-        return try read(fd)
+        var snapshot = try read(fd)
+        if includeProof { snapshot.roleSocket = RoleSocket.read(fd) }
+        return snapshot
     }
 
     static func read(_ fd: Int32) throws -> Snapshot {
@@ -140,20 +183,27 @@ private func report(_ command: String, environment: LaunchEnvironment) async {
     var path = ""
     var lines: [String] = []
     do {
-        let snapshot = try Snapshot.read()
+        let snapshot = try Snapshot.read(includeProof: command != "current")
         path = snapshot.path
         let model = (snapshot.path as NSString).lastPathComponent
         let ram = snapshot.megabytes.map { "\($0) MB" } ?? "unavailable"
         let mode = snapshot.speculative ? "speculative decoding" : "standard"
         let owner = snapshot.runtime
         let authenticated = snapshot.authenticated == true
-        let authRow = snapshot.endpoint.flatMap { inventory.preferred(owner, at: $0) }
+        let ownedRow = inventory.preferred(owner, at: snapshot.endpoint ?? .standard)
+        var roleVerified = false
+        if let ownedRow, ownedRow.health == .ready, snapshot.sameLaunch(as: initial) {
+            if let seal = snapshot.roleSocket {
+                roleVerified = snapshot.role != nil && seal.matches(ownedRow.observation)
+            } else if command == "status", snapshot.authenticated == false {
+                roleVerified = (try? await verifyDeferredRole(snapshot, observation: ownedRow.observation)) == true
+            }
+        }
         var verified = false
-        if command != "current", authenticated, snapshot.sameLaunch(as: initial),
-           let owner, let endpoint = snapshot.endpoint, let authRow, authRow.health == .ready,
-           Inventory.matchesOwnedSocket(authRow.observation, owner: owner, endpoint: endpoint),
+        if command != "current", authenticated, roleVerified,
+           let owner, let endpoint = snapshot.endpoint, let ownedRow, ownedRow.health == .ready,
            let key = try? BackendKey(read: environment.readBackendKey) {
-            verified = await Inventory.proveAuthentication(for: authRow.observation, owner: owner,
+            verified = await Inventory.proveAuthentication(for: ownedRow.observation, owner: owner,
                                                            endpoint: endpoint, key: key) {
                 snapshot.sameLaunch(as: try? Snapshot.read())
             } == .verified
@@ -162,16 +212,19 @@ private func report(_ command: String, environment: LaunchEnvironment) async {
                 throw SnapshotBusy()
             }
         }
-        let authHealth: Health = verified ? .ready : .failed(.backendAuthenticationNotVerified)
-        let health = authenticated ? authHealth.message : inventory.preferred(owner)?.health?.message ?? "unknown"
+        func status(_ row: Inventory.Row?) -> String {
+            if row?.health == .ready, row != ownedRow || !roleVerified { return "role not verified" }
+            if authenticated, row == ownedRow, !verified { return ProbeError.backendAuthenticationNotVerified.message }
+            return authenticated && row != ownedRow ? "unknown" : row?.health?.message ?? "unknown"
+        }
         if command == "current" {
             lines.append(model)
         } else {
-            lines.append("CLI server (\(health))\nPID: \(snapshot.pid)  RAM: \(ram)\nMode: \(mode)\nModel: \(model)")
+            lines.append("CLI server (\(status(ownedRow)))\nPID: \(snapshot.pid)  RAM: \(ram)\nMode: \(mode)\nModel: \(model)")
+            if let role = snapshot.role { lines.append("Role: \(role.title) (/\(role.path))") }
             if verified { lines.append("Auth: authenticated loopback backend") }
             for row in inventory.rows where row.observation.runtime == owner {
-                let health = authenticated ? (row.observation == authRow?.observation ? authHealth : nil) : row.health
-                lines.append("\(row.observation.address) — \(health?.message ?? "unknown")")
+                lines.append("\(row.observation.address) — \(status(row))")
             }
             lines += inventory.externalTitles(excluding: owner)
             if let target, let fallback = inventory.fallbackTitle(at: target) { lines.append(fallback) }
@@ -191,10 +244,12 @@ private func report(_ command: String, environment: LaunchEnvironment) async {
     } else { print(message) }
 }
 
-private func supervise(executable: String, arguments: [String], mode: BackendMode, environment: LaunchEnvironment) throws {
+private func supervise(executable: String, arguments: [String], mode: BackendMode, role: ServerRole,
+                       environment: LaunchEnvironment) throws {
     signal(SIGHUP, SIG_IGN)
     guard try State.read(0) == .booting else { throw LaunchFailure("Invalid launch request") }
-    let plan = try LaunchCore.supervisedPlan(executable: executable, arguments: arguments, mode: mode, environment: environment)
+    let plan = try LaunchCore.supervisedPlan(executable: executable, arguments: arguments, mode: mode, role: role,
+                                            environment: environment)
     if mode == .authenticated {
         // A prepared supervisor holds a validated key, but cannot spawn until
         // the client has reaped the old child and published this mailbox.
@@ -206,7 +261,7 @@ private func supervise(executable: String, arguments: [String], mode: BackendMod
     let child = try OwnedChild(plan)
     var snapshot = Snapshot(pid: child.pid, runtime: RuntimeID.read(child.pid), path: plan.arguments[1],
                             speculative: plan.arguments.contains("--spec-draft-model"), endpoint: plan.endpoint,
-                            authenticated: mode == .authenticated)
+                            authenticated: mode == .authenticated, role: plan.role)
     snapshot.publish(initial: true)
     try State.running.write(0)
     var nextSample = DispatchTime.now() + 1
@@ -260,7 +315,7 @@ private func startSupervisor(_ plan: LaunchPlan, directory: Int32, name: String,
 
     let owner = Process()
     owner.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
-    owner.arguments = ["supervise", plan.mode.rawValue, plan.executable] + plan.arguments
+    owner.arguments = ["supervise", plan.mode.rawValue, plan.role.rawValue, plan.executable] + plan.arguments
     owner.environment = ProcessInfo.processInfo.environment.filter { name, _ in
         !name.withCString(NativeServerEnvironment.excludes)
     }
@@ -292,6 +347,30 @@ private func confirmChildRunning(_ fd: Int32) throws {
     let deadline = DispatchTime.now() + 2
     while try live(fd) == .check && DispatchTime.now() < deadline { usleep(25_000) }
     guard try live(fd) == .running else { throw unavailable }
+}
+
+private func verifyDeferredRole(_ snapshot: Snapshot, observation: Observation) async throws -> Bool {
+    guard let role = snapshot.role, let owner = snapshot.runtime, let endpoint = snapshot.endpoint,
+          let socket = observation.sockets.first, let url = endpoint.url else { return false }
+    // Serialize with replacement and other explicit status probes. Never mint
+    // a new seal for a launch that already proved a different socket.
+    let directory = try openDirectory(create: false, exclusive: true)
+    defer { close(directory) }
+    let fd = openat(directory, "owner", O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+    guard fd >= 0 else { throw unavailable }
+    defer { close(fd) }
+    func mayRequest() -> Bool {
+        snapshot.sameLaunch(as: try? Snapshot.read(fd)) &&
+            Inventory.matchesOwnedSocket(observation, owner: owner, endpoint: endpoint)
+    }
+    if let existing = RoleSocket.read(fd) {
+        return mayRequest() && existing.matches(observation)
+    }
+    _ = try await ProbeClient(baseURL: url).verifyRole(role, mayRequest: mayRequest)
+    try confirmChildRunning(fd)
+    guard mayRequest() else { return false }
+    try RoleSocket(socket).write(fd)
+    return true
 }
 
 private func control(_ plan: LaunchPlan?, quiet: Bool = false, restart: Bool = false) async throws {
@@ -358,67 +437,89 @@ private func control(_ plan: LaunchPlan?, quiet: Bool = false, restart: Bool = f
     }
     defer { try? handle.close() }
     let current = handle.fileDescriptor
+    let failure = "\(plan.role.title) verification (/\(plan.role.path)) at \(plan.endpoint)"
+    func reject(_ reason: String) throws -> Never {
+        // The directory lock still grants exclusive control of this mailbox,
+        // even when the child has stopped listening or switched its socket.
+        if let state = try? live(current), state == .running || state == .check {
+            do {
+                try stopAndReap(current)
+                guard unlinkat(directory, "owner", 0) == 0 else { throw unavailable }
+            } catch { throw LaunchFailure("\(failure): \(reason); \(error.localizedDescription)") }
+        }
+        throw LaunchFailure("\(failure): \(reason)")
+    }
     let deadline = DispatchTime.now() + 3
-    while try [.booting, .launch].contains(live(current)) && DispatchTime.now() < deadline { usleep(25_000) }
-    guard try live(current) == .running else { throw unavailable }
+    while let state = try? live(current), state == .booting || state == .launch {
+        guard DispatchTime.now() < deadline else { try reject("supervisor did not start") }
+        usleep(25_000)
+    }
+    guard (try? live(current)) == .running else { try reject(unavailable.message) }
     #if !SHELL_TEST
     let launched = try? Snapshot.read(current)
     let ownerID = launched?.runtime
+    func stillOwned() -> Bool { launched?.sameLaunch(as: try? Snapshot.read(current)) == true }
     #endif
+    func verify(_ probe: ProbeClient, mayRequest: () -> Bool) async throws {
+        do { _ = try await probe.verifyRole(plan.role, mayRequest: mayRequest) }
+        catch let error as ProbeError { try reject(error.message) }
+        catch { try reject(ProbeError.invalidPayload.message) }
+        do { try confirmChildRunning(current) }
+        catch { try reject(unavailable.message) }
+        guard mayRequest() else { try reject("owned listener changed") }
+    }
+
     let attempts = quiet ? 20 : 15
+    var health: Health?
     for attempt in 1...attempts {
+        guard (try? live(current)) == .running else { try reject(unavailable.message) }
         #if SHELL_TEST
         // Script children have no sockets; the shell harness supplies their HTTP transport.
-        let health: Health? = await fixtureProbe.health()
-        let address: String? = plan.endpoint.description
-        #else
-        let inventory = await Inventory.poll(owner: ownerID, ownerOnly: true)
-        let row = inventory.preferred(ownerID, at: plan.mode == .authenticated ? plan.endpoint : nil)
-        let health = row?.health
-        let address = row?.observation.destination?.description
-        #endif
-        if plan.mode == .authenticated {
-            let failure = ProbeError.backendAuthenticationNotVerified.message
-            guard (try? live(current)) == .running else { throw LaunchFailure(failure) }
-            #if !SHELL_TEST
-            if health == .ready, let ownerID, let row, let key = plan.credential, let launched {
-                func stillOwned() -> Bool { launched.sameLaunch(as: try? Snapshot.read(current)) }
-                let proof = await Inventory.proveAuthentication(for: row.observation, owner: ownerID,
-                                                               endpoint: plan.endpoint, key: key, stillOwned: stillOwned)
-                if proof == .unverified {
-                    // We still hold the directory lock and the newly published mailbox.
-                    if stillOwned() {
-                        do {
-                            try stopAndReap(current)
-                            guard unlinkat(directory, "owner", 0) == 0 else { throw unavailable }
-                        } catch { throw LaunchFailure("\(failure); \(error.localizedDescription)") }
-                    }
-                    throw LaunchFailure(failure)
-                }
-                if proof == .verified {
-                    do { try confirmChildRunning(current) }
-                    catch { throw LaunchFailure(failure) }
-                    if stillOwned(), Inventory.matchesOwnedSocket(row.observation, owner: ownerID, endpoint: plan.endpoint) {
-                        print("Server ready on http://\(plan.endpoint)")
-                        return
-                    }
-                }
-            }
-            #endif
-            if attempt == attempts { throw LaunchFailure(failure) }
-        } else if try live(current) != .running {
-            throw unavailable
-        } else if health == .ready || attempt == attempts {
-            try confirmChildRunning(current)
-            if health == .ready, let endpoint = address {
-                print("Server ready on http://\(endpoint)")
-            } else {
-                print("Server still loading (\(health?.message ?? "unknown"))")
-            }
+        health = await fixtureProbe.health()
+        if health == .ready, plan.mode == .local {
+            try await verify(fixtureProbe) { (try? live(current)) == .running }
+            print("Server ready on http://\(plan.endpoint)")
             return
         }
-        try await Task.sleep(for: .seconds(1))
+        #else
+        let inventory = await Inventory.poll(owner: ownerID, ownerOnly: true)
+        let row = inventory.preferred(ownerID, at: plan.endpoint)
+        health = row?.health
+        if health == .ready, let ownerID, let observation = row?.observation,
+           let socket = observation.sockets.first, let url = plan.endpoint.url {
+            func mayRequest() -> Bool {
+                stillOwned() && Inventory.matchesOwnedSocket(observation, owner: ownerID, endpoint: plan.endpoint)
+            }
+            if mayRequest() {
+                let proof: Inventory.AuthenticationProof
+                if let key = plan.credential {
+                    proof = await Inventory.proveAuthentication(for: observation, owner: ownerID, endpoint: plan.endpoint,
+                                                               key: key, stillOwned: stillOwned)
+                } else { proof = .verified }
+                switch proof {
+                case .unverified: try reject(ProbeError.backendAuthenticationNotVerified.message)
+                case .changed: break
+                case .verified:
+                    try await verify(ProbeClient(baseURL: url, bearer: plan.credential?.value), mayRequest: mayRequest)
+                    do { try RoleSocket(socket).write(current) }
+                    catch { try reject("cannot save verified server role") }
+                    print("Server ready on http://\(plan.endpoint)")
+                    return
+                }
+            }
+        }
+        #endif
+        if attempt < attempts { try await Task.sleep(for: .seconds(1)) }
     }
+    if plan.mode == .authenticated { try reject(ProbeError.backendAuthenticationNotVerified.message) }
+    if health == nil || health == .loading {
+        do { try confirmChildRunning(current) }
+        catch { try reject(unavailable.message) }
+        print("Server still loading (\(health?.message ?? "no listener yet"))")
+        return
+    }
+    let detail = health == .ready ? "ownership not verified" : health?.message ?? "unknown"
+    try reject("no exact owned listener became ready (\(detail))")
 }
 
 private func tailnet(_ args: [String], environment: LaunchEnvironment) throws {
@@ -466,16 +567,21 @@ struct LaunchHelper {
                 FileHandle.standardOutput.write(Data((environment.modelsDirectory + "\0").utf8))
             case "server-bin" where args.count == 1:
                 FileHandle.standardOutput.write(Data((try environment.serverExecutable() + "\0").utf8))
-            case "supervise" where args.count >= 3:
-                guard let mode = BackendMode(rawValue: args[1]) else { throw LaunchFailure("Invalid supervisor mode") }
-                try supervise(executable: args[2], arguments: Array(args.dropFirst(3)), mode: mode, environment: environment)
+            case "supervise" where args.count >= 4:
+                guard let mode = BackendMode(rawValue: args[1]), let role = ServerRole(rawValue: args[2]) else {
+                    throw LaunchFailure("Invalid supervisor mode or role")
+                }
+                try supervise(executable: args[3], arguments: Array(args.dropFirst(4)), mode: mode, role: role,
+                              environment: environment)
             case "status", "current", "list-status": await report(args[0], environment: environment)
             case "tailnet": try tailnet(Array(args.dropFirst()), environment: environment)
             case "stop": try await control(nil)
             case "start", "restart":
                 let draft = args.dropFirst().first == "spec" ? LaunchCore.defaultDraft : nil
                 let plan = try LaunchCore.plan(.llama, model: LaunchCore.defaultModel, draft: draft, environment: environment)
-                if let draft {
+                if plan.role == .embeddings {
+                    print("Starting embeddings...")
+                } else if let draft {
                     print("Starting WITH speculative decoding...\n  Main:  \(LaunchCore.defaultModel)\n  Draft: \(draft)")
                 } else {
                     print("Starting (no speculative decoding)...")

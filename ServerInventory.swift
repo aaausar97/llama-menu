@@ -379,6 +379,19 @@ struct ObservationSelection: Equatable, Sendable {
     // actions; a menu item can outlive the socket it was rendered for.
     func isCurrent() async -> Bool { matchesInventory() }
 
+    func proveRole(_ role: ServerRole, key: BackendKey?) async throws -> String {
+        guard ownedEndpoint != nil, let url, matchesInventory() else { throw ProbeError.cancelled }
+        let client = ProbeClient(baseURL: url, bearer: key?.value, timeout: 8)
+        do {
+            let model = try await client.verifyRole(role) { matchesInventory() }
+            guard matchesInventory() else { throw ProbeError.cancelled }
+            return model
+        } catch {
+            guard matchesInventory() else { throw ProbeError.cancelled }
+            throw error
+        }
+    }
+
     // The caller supplies the key only after proof for this exact launch socket.
     func details(key: BackendKey?, configuration: URLSessionConfiguration? = nil,
                  observations: ((RuntimeID?) -> [Observation])? = nil) async -> Details? {

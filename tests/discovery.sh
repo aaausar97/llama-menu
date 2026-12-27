@@ -9,11 +9,16 @@ tmp=$(mktemp -d "${TMPDIR:?}/llama-discovery.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 target="$(uname -m)-apple-macosx14.0"
 xcrun swiftc -target "$target" tests/Listener.swift -o "$tmp/llama-server"
-xcrun swiftc -target "$target" -D PROBE_TEST -o "$tmp/llama-launch" \
-    LaunchCore.swift OwnedChild.swift ProbeClient.swift ServerInventory.swift \
-    Tailnet.swift GatewayPublication.swift TailnetGateway.swift TailnetRelay.swift llama-launch.swift
-xcrun swiftc -target "$target" -D PROBE_TEST -o "$tmp/inventory-tests" \
-    LaunchCore.swift ProbeClient.swift ServerInventory.swift tests/InventoryTests.swift
+case "${1:-}" in
+    --profile|--wrong-role|--profile-ui) ;;
+    *)
+        xcrun swiftc -target "$target" -D PROBE_TEST -o "$tmp/llama-launch" \
+            LaunchCore.swift OwnedChild.swift ProbeClient.swift ServerInventory.swift \
+            Tailnet.swift GatewayPublication.swift TailnetGateway.swift TailnetRelay.swift llama-launch.swift
+        xcrun swiftc -target "$target" -D PROBE_TEST -o "$tmp/inventory-tests" \
+            LaunchCore.swift ProbeClient.swift ServerInventory.swift tests/InventoryTests.swift
+        ;;
+esac
 xcrun swiftc -target "$target" -D PROBE_TEST -D MENU_TEST -o "$tmp/menu-observability" \
     LaunchCore.swift OwnedChild.swift ProbeClient.swift ServerInventory.swift Tailnet.swift GatewayPublication.swift \
     MenuObservation.swift \
@@ -24,7 +29,8 @@ profile='(version 1)(allow default)(deny network*)(deny signal)
                       (global-name "com.apple.cfprefsd.daemon"))
     (allow signal (target self) (target children))
     (allow network-bind network-inbound (local tcp "localhost:*"))
-    (allow network-outbound (remote tcp "localhost:*"))'
+    (allow network-outbound (remote tcp "localhost:*"))
+    (deny network-outbound (remote tcp "localhost:8081"))'
 if [[ ${1:-} == --owned-direct ]]; then
     host=$2
     # Profile literals are numeric IPv4 only, and the runner requires an exact local bind.

@@ -11,13 +11,48 @@ private final class FixtureMenu: AppDelegate {
     var completedDetails = 0
     var holdDetails = false
     var heldDetails: CheckedContinuation<Void, Never>?
+    var afterAvailability: ((Bind, Health) -> Void)?
+    var controlledProfile: URL?
+    private static let defaultPair: [UInt16: (role: ServerRole, file: String, id: String)] = [
+        11434: (.chat, "chat.gguf", "fixture/chat:current"),
+        8081: (.embeddings, "nomic-embed-text-v1.5.Q4_K_M.gguf", "fixture/embeddings:v1.5")
+    ]
+    override func health(at endpoint: Bind) async -> Health {
+        if controlledProfile != nil { return .failed(.refused) }
+        let result = await super.health(at: endpoint)
+        afterAvailability?(endpoint, result)
+        return result
+    }
     override func inventory(childPID: pid_t?, target: Bind?) async -> (RuntimeID?, Inventory) {
         inventoryCalls += 1
+        if let controlledProfile {
+            guard let pid = childPID, let owner = RuntimeID.readLive(pid), let target,
+                  let data = try? Data(contentsOf: controlledProfile.appending(path: "\(pid).argv")),
+                  let args = try? JSONDecoder().decode([String].self, from: data),
+                  let model = Self.defaultPair[target.port],
+                  args.prefix(6).elementsEqual(["-m", controlledProfile.appending(path: model.file).path,
+                                                "--host", "127.0.0.1", "--port", String(target.port)])
+            else { return (nil, Inventory()) }
+            let listener = Listener(bind: target, generation: 1)
+            return (owner, Inventory(rows: [.init(observation: .init(runtime: owner, destination: target, sockets: [listener]),
+                                                 health: .ready)]))
+        }
         let (owner, report) = await super.inventory(childPID: childPID, target: target)
         ownedListener = report.preferred(owner)?.observation
         return (owner, report)
     }
+    override func proveRole(_ selection: ObservationSelection, role: ServerRole, key: BackendKey?) async throws -> String {
+        if controlledProfile != nil {
+            guard let endpoint = selection.ownedEndpoint, let model = Self.defaultPair[endpoint.port],
+                  model.role == role else { throw ProbeError.invalidPayload }
+            return model.id
+        }
+        return try await super.proveRole(selection, role: role, key: key)
+    }
     override func fetchDetails(for selection: ObservationSelection, key: BackendKey?) async -> ObservationSelection.Details? {
+        if controlledProfile != nil, let endpoint = selection.ownedEndpoint {
+            return .init(metrics: .success(Metrics()), modelID: Self.defaultPair[endpoint.port]?.id)
+        }
         if holdDetails { await withCheckedContinuation { heldDetails = $0 } }
         defer { completedDetails += 1 }
         return await super.fetchDetails(for: selection, key: key)
@@ -50,9 +85,492 @@ struct MenuObservability {
         catch { print("FAIL: \(error)"); exit(1) }
     }
 
+    @MainActor private static func runProfileUI(_ env: [String: String]) throws {
+        let suite = "llama-menu-profile-ui.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        let home = URL(fileURLWithPath: env["PROFILE_FIXTURE"]!, isDirectory: true)
+        let chatPort = env["LLAMA_SERVER_PORT"]!, embedPort = env["EMBEDDINGS_PORT"]!
+        var copied: [String] = []
+        let menu = FixtureMenu(preferences: defaults, clipboard: { copied.append($0) })
+        menu.launchEnvironment.env.removeValue(forKey: "LLAMA_SERVER_HOST")
+        menu.launchEnvironment.env.removeValue(forKey: "LLAMA_SERVER_PORT")
+        menu.launchEnvironment.env["LLAMA_SERVER_BIN"] = env["CONTROLLED_SERVER"]!
+        menu.controlledProfile = home
+        menu.copyListenerIsCurrent = { [weak menu] selection in
+            if menu?.controlledProfile != nil { return RuntimeID.readLive(selection.observation.runtime.pid) == selection.observation.runtime }
+            return await selection.isCurrent()
+        }
+        let app = NSApplication.shared
+        func wait(_ condition: () -> Bool) -> Bool {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !condition() && ContinuousClock.now < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            }
+            return condition()
+        }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        menu.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        defer {
+            var quit = false
+            if menu.prepareToQuit(reply: { quit = $0 }) == .terminateLater { _ = wait { quit } }
+            NSStatusBar.system.removeStatusItem(menu.statusItem)
+        }
+        app.sendAction(NSSelectorFromString("openInspection"), to: menu, from: nil)
+        guard let panel = app.windows.first(where: { $0.title == "Settings & Inspection" && $0.isVisible }),
+              let content = panel.contentView else { throw Failure(message: "settings panel did not open") }
+        defer { panel.close() }
+        func views<T: NSView>(_ view: NSView, _ type: T.Type) -> [T] {
+            (view as? T).map { [$0] } ?? view.subviews.flatMap { views($0, type) }
+        }
+        func visible(_ view: NSView) -> Bool {
+            panel.isVisible && !view.isHiddenOrHasHiddenAncestor && !view.visibleRect.isEmpty
+        }
+        func popup(_ label: String) -> NSPopUpButton? {
+            views(content, NSPopUpButton.self).first { $0.accessibilityLabel() == label && visible($0) }
+        }
+        func button(_ label: String) -> NSButton? {
+            views(content, NSButton.self).first { ($0.title == label || $0.accessibilityLabel() == label) && visible($0) }
+        }
+        func choose(_ title: String, in control: NSPopUpButton) -> Bool {
+            guard let action = control.action, control.item(withTitle: title) != nil else { return false }
+            control.selectItem(withTitle: title)
+            return app.sendAction(action, to: control.target, from: control)
+        }
+        func portShown(_ label: String, _ value: String, in window: NSWindow) -> Bool {
+            guard let content = window.contentView else { return false }
+            return views(content, NSTextField.self).contains {
+                $0.stringValue == "\(label): \(value)" && window.isVisible &&
+                    !$0.isHiddenOrHasHiddenAncestor && !$0.visibleRect.isEmpty
+            }
+        }
+        func checkPorts(_ chat: String, _ embed: String, in window: NSWindow) throws {
+            guard portShown("Chat Port", chat, in: window), portShown("Embeddings Port", embed, in: window) else {
+                throw Failure(message: "expected visible Chat Port: \(chat) and Embeddings Port: \(embed)")
+            }
+        }
+        func checkReopen(_ chat: String, _ embed: String) throws {
+            let reopened = AppDelegate(preferences: UserDefaults(suiteName: suite)!)
+            app.sendAction(NSSelectorFromString("openInspection"), to: reopened, from: nil)
+            guard let next = app.windows.first(where: { $0 !== panel && $0.title == panel.title && $0.isVisible }),
+                  let nextView = next.contentView else { throw Failure(message: "new settings instance did not open") }
+            defer { next.close() }
+            guard views(nextView, NSPopUpButton.self).contains(where: {
+                $0.accessibilityLabel() == "Server Profile" && $0.titleOfSelectedItem == "Chat + Embeddings"
+            }) else { throw Failure(message: "a new settings instance lost saved profile intent") }
+            try checkPorts(chat, embed, in: next)
+        }
+        func edit(_ label: String, from original: String, to value: String) throws {
+            guard let control = button("Edit \(label)"), control.isEnabled else {
+                throw Failure(message: "missing accessible Edit \(label) action")
+            }
+            var saved = false
+            let deadline = ContinuousClock.now + .seconds(2)
+            let timer = Timer(timeInterval: 0.05, repeats: true) { _ in
+                MainActor.assumeIsolated {
+                    if ContinuousClock.now >= deadline { app.abortModal(); return }
+                    guard let view = app.modalWindow?.contentView,
+                          let field = views(view, NSTextField.self).first(where: { $0.isEditable }),
+                          let save = views(view, NSButton.self).first(where: { $0.title == "Save" }) else { return }
+                    guard field.stringValue == original,
+                          views(view, NSTextField.self).contains(where: { $0.stringValue == label }) else {
+                        app.abortModal()
+                        return
+                    }
+                    field.stringValue = value
+                    saved = true
+                    save.performClick(nil)
+                }
+            }
+            RunLoop.main.add(timer, forMode: .modalPanel)
+            control.performClick(nil)
+            timer.invalidate()
+            guard saved && panel.isVisible else { throw Failure(message: "\(label) dialog did not show or save the expected value") }
+        }
+        func reset(_ label: String) throws {
+            guard let control = button("Reset \(label)"), control.isEnabled else {
+                throw Failure(message: "missing accessible Reset \(label) action")
+            }
+            control.performClick(nil)
+        }
+        func checkCopies(_ chat: String, _ embed: String) throws {
+            for (title, expected) in [("Copy API Endpoint (/v1)", "http://127.0.0.1:\(chat)/v1"),
+                                      ("Copy Advertised Model ID", "fixture/chat:current"),
+                                      ("Copy Embeddings Endpoint (/v1)", "http://127.0.0.1:\(embed)/v1"),
+                                      ("Copy Embeddings Model ID", "fixture/embeddings:v1.5")] {
+                guard let control = button(title), wait({ control.isEnabled }) else {
+                    throw Failure(message: "missing or disabled \(title)")
+                }
+                let count = copied.count
+                control.performClick(nil)
+                guard wait({ copied.count > count }), copied.last == expected, panel.isVisible else {
+                    throw Failure(message: "\(title) did not copy \(expected) and preserve the panel")
+                }
+            }
+        }
+        guard let profile = popup("Server Profile"), profile.titleOfSelectedItem == "Single Server",
+              portShown("Server Port", "11434", in: panel), button("Edit Server Port")?.isEnabled == true,
+              button("Reset Server Port")?.isEnabled == true, button("Edit Embeddings Port") == nil,
+              let role = popup("Server Role"), role.titleOfSelectedItem == "Auto",
+              choose("Embeddings", in: role), role.titleOfSelectedItem == "Embeddings",
+              choose("Chat + Embeddings", in: profile),
+              let chat = popup("Chat Model"), let embed = popup("Embeddings Model"),
+              choose("chat.gguf", in: chat), choose("nomic-embed-text-v1.5.Q4_K_M.gguf", in: embed),
+              let start = button("Start / Apply Pair"), start.isEnabled,
+              let readout = views(content, NSTextView.self).first,
+              let chatStatus = views(content, NSTextField.self).first(where: { $0.stringValue.hasPrefix("Web chat:") })
+        else { throw Failure(message: "settings has no usable single-server or combined profile controls") }
+        try checkPorts("11434", "8081", in: panel)
+        guard button("Edit Server Port") == nil, button("Reset Server Port") == nil else {
+            throw Failure(message: "combined primary port actions still use the single-server accessibility labels")
+        }
+
+        start.performClick(nil)
+        try checkCopies("11434", "8081")
+        guard readout.string.contains(":11434 — ready"), readout.string.contains(":8081 — ready") else {
+            throw Failure(message: "controlled default launches not shown at both exact endpoints: \(readout.string)")
+        }
+        var stopped = false
+        guard menu.prepareToQuit(reply: { stopped = $0 }) == .terminateLater, wait({ stopped }) else {
+            throw Failure(message: "controlled launch fixtures did not stop")
+        }
+
+        try edit("Chat Port", from: "11434", to: chatPort)
+        try checkPorts(chatPort, "8081", in: panel)
+        try edit("Embeddings Port", from: "8081", to: embedPort)
+        try checkPorts(chatPort, embedPort, in: panel)
+        try checkReopen(chatPort, embedPort)
+        try reset("Chat Port")
+        try checkPorts("11434", embedPort, in: panel)
+        try checkReopen("11434", embedPort)
+        try edit("Chat Port", from: "11434", to: chatPort)
+        try reset("Embeddings Port")
+        try checkPorts(chatPort, "8081", in: panel)
+        try checkReopen(chatPort, "8081")
+        try edit("Embeddings Port", from: "8081", to: embedPort)
+        guard choose("Single Server", in: profile), portShown("Server Port", chatPort, in: panel),
+              button("Edit Server Port")?.isEnabled == true, button("Reset Server Port")?.isEnabled == true,
+              choose("Chat + Embeddings", in: profile) else {
+            throw Failure(message: "profile switch changed the saved primary port or single-server controls")
+        }
+        try checkPorts(chatPort, embedPort, in: panel)
+
+        menu.launchEnvironment.env["LLAMA_SERVER_BIN"] = env["LLAMA_SERVER_BIN"]!
+        menu.launchEnvironment.env["LLAMA_SERVER_ALLOW_REMOTE"] = "1"
+        menu.launchEnvironment.readBackendKey = { Data("fixture_only_Llama_Backend_0123456789".utf8) }
+        menu.controlledProfile = nil
+        let hold = home.appending(path: "hold-chat")
+        try Data().write(to: hold)
+        try Data().write(to: home.appending(path: "embed-ready"))
+        start.performClick(nil)
+        guard wait({ readout.string.contains(":\(embedPort) — ready") }),
+              !readout.string.contains(":\(chatPort) — ready"), !chatStatus.stringValue.hasSuffix("server ready"),
+              panel.isVisible else { throw Failure(message: "slow chat blocked embeddings or reported false readiness: \(readout.string)") }
+        try FileManager.default.removeItem(at: hold)
+        guard wait({ readout.string.contains(":\(chatPort) — ready") && readout.string.contains("Embeddings · Prompt total: 81 tokens") }),
+              button("Stop Embeddings")?.isEnabled == true, button("Restart Embeddings")?.isEnabled == true
+        else { throw Failure(message: "settings did not expose both live roles and verified actions: \(readout.string)") }
+        try checkCopies(chatPort, embedPort)
+        let metricPath = home.appending(path: "embed-metrics")
+        for (fixture, expected) in [("114", "114 tokens"), ("stale", "stale"), ("disabled", "not supported")] {
+            try Data(fixture.utf8).write(to: metricPath, options: .atomic)
+            guard wait({ menu.checkHealth(); return readout.string.contains("Embeddings · Prompt total: \(expected)") }),
+                  readout.string.contains("Prompt total: 23 tokens"), panel.isVisible
+            else { throw Failure(message: "metrics did not update in place or stale/disabled leaked across roles: \(readout.string)") }
+        }
+        try checkReopen(chatPort, embedPort)
+        // Populate the pre-upgrade keys directly, independent of what the current edit actions write.
+        defaults.set(embedPort, forKey: "serverPort")
+        defaults.set(chatPort, forKey: "embeddingsPort")
+        try checkReopen(embedPort, chatPort)
+        guard !FileManager.default.fileExists(atPath: env["AUTH_VIOLATION"]!) else {
+            throw Failure(message: "paired launch sent a key on public health or accessed protected routes before authentication")
+        }
+        print("PASS: native pair defaults, independent port edits/resets, saved and legacy values on reopen, controlled default argv/copies, real dynamic socket launches and four verified copies, authenticated independent readiness and metrics")
+    }
+
+    @MainActor private static func runProfile(_ env: [String: String], mode: String) throws {
+        let suite = "llama-menu-profile.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        let home = URL(fileURLWithPath: env["PROFILE_FIXTURE"]!, isDirectory: true)
+        let chatPort = env["LLAMA_SERVER_PORT"]!, embedPort = env["EMBEDDINGS_PORT"]!
+        let embedding = "nomic-embed-text-v1.5.Q4_K_M.gguf"
+        let api = "Copy API Endpoint (/v1)", model = "Copy Advertised Model ID"
+        var copied: [String] = []
+        let menu = FixtureMenu(preferences: defaults, clipboard: { copied.append($0) })
+        let app = NSApplication.shared
+        defer { defaults.removePersistentDomain(forName: suite) }
+        func require(_ condition: Bool, _ message: String) throws {
+            if !condition { throw Failure(message: "\(message); \(menu.failure ?? ""); \(menu.titles)") }
+        }
+        func wait(_ condition: () -> Bool) -> Bool {
+            let until = ContinuousClock.now + .seconds(4)
+            while !condition() && ContinuousClock.now < until {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            }
+            return condition()
+        }
+        func item(_ title: String) -> NSMenuItem? { menu.rendered?.item(withTitle: title) }
+        func send(_ title: String) throws {
+            guard let item = item(title) ?? menu.rendered?.items.first(where: { $0.title.hasPrefix(title + " (") }),
+                  item.isEnabled, let action = item.action else { throw Failure(message: "missing or disabled action: \(title)") }
+            app.sendAction(action, to: item.target, from: item)
+        }
+        func logs() -> [String] {
+            ((try? String(contentsOf: home.appending(path: "requests"), encoding: .utf8)) ?? "")
+                .split(separator: "\n").map(String.init)
+        }
+        func pid(_ port: String, _ file: String) -> String? {
+            logs().last(where: { $0.contains(" \(port) \(file) /health ") })?.split(separator: " ").first.map(String.init)
+        }
+        func stopped(_ id: String) -> Bool { RuntimeID.readLive(pid_t(id)!) == nil }
+        func ready(_ port: String) -> Bool { menu.titles.contains { $0.contains(":\(port) — ready") } }
+        func copy(_ title: String, _ exact: String) throws {
+            let before = copied.count
+            try send(title)
+            try require(wait { copied.count > before } && copied.last == exact, "wrong copy for \(title)")
+        }
+        defer {
+            // Use the ownership path before leaving even when an assertion fails.
+            if let item = item("Stop Embeddings"), let action = item.action, item.isEnabled {
+                app.sendAction(action, to: item.target, from: item)
+                _ = wait { pid(embedPort, embedding).map(stopped) ?? true }
+            }
+            menu.stopServer()
+            _ = wait { !menu.isRunning }
+        }
+        menu.updateMenu()
+        if mode == "wrong-role" {
+            try send("reject.gguf")
+            try require(wait { menu.titles.contains(where: { $0.contains("/v1/chat/completions") && $0.contains("unsupported") }) },
+                        "healthy wrong-role model never reported /v1/chat/completions rejection")
+            try require(!menu.modelLoaded && item(api)?.isEnabled == false, "wrong-role model was ready or copyable")
+            let healthChecks = logs().filter { $0.contains("/health ") }.count
+            try send("Refresh Chat")
+            try require(wait { menu.checkHealth(); return logs().filter { $0.contains("/health ") }.count >= healthChecks + 2 },
+                        "wrong-role refresh did not finish")
+            try require(logs().filter { $0.hasSuffix("/v1/chat/completions 501") }.count == 1,
+                        "refresh replayed permanent wrong-role evidence or the initial probe was missing")
+            try Data().write(to: home.appending(path: "embed-ready"))
+            try send(embedding)
+            try require(wait { ready(chatPort) && item(model)?.isEnabled == true } && item("Open Web Chat")?.isEnabled == false,
+                        "single Auto embeddings was not ready, or offered web chat")
+            try copy(model, "fixture/embeddings:v1.5")
+            try require(logs().filter { $0.contains(" \(embedding) /v1/") && $0.hasSuffix("/v1/embeddings 200") }.count == 1,
+                        "single Auto model did not make exactly one actual embeddings probe")
+            print("PASS: HTTP-healthy generation rejection withheld readiness; single Auto embeddings verified its route and did not offer web chat")
+            return
+        }
+        let chatGate = home.appending(path: "hold-chat-route")
+        try Data().write(to: chatGate)
+        try send("chat.gguf")
+        try require(wait { menu.titles.contains { $0.contains("/v1/chat/completions") && $0.contains("HTTP 503") } }
+                    && !ready(chatPort) && item(api)?.isEnabled == false, "transient chat failure did not withhold readiness and copies")
+        let original = pid(chatPort, "chat.gguf")!
+        try FileManager.default.removeItem(at: chatGate)
+        let polls = menu.inventoryCalls
+        try require(wait { menu.checkHealth(); return menu.inventoryCalls >= polls + 2 },
+                    "periodic chat poll did not finish")
+        try require(logs().filter { $0.contains("/v1/chat/completions ") }.count == 1 && !ready(chatPort),
+                    "periodic poll replayed failed chat evidence")
+        try send("Refresh Server")
+        try require(wait { ready(chatPort) && item(api)?.isEnabled == true } && pid(chatPort, "chat.gguf") == original,
+                    "Refresh Server did not recover chat on the original listener")
+        defaults.set(true, forKey: "combinedProfile")
+        defaults.set("chat.gguf", forKey: "chatModel")
+        defaults.set(embedding, forKey: "embeddingsModel")
+        for (port, diagnostic) in [(chatPort, "different ports"), (env["COLLISION_PORT"]!, "occupied")] {
+            defaults.set(port, forKey: "embeddingsPort")
+            menu.updateMenu()
+            try send("Start / Apply Pair")
+            try require(wait { menu.titles.contains(where: { $0.contains(diagnostic) }) },
+                        "did not report pair preflight failure: \(diagnostic)")
+            try require(!stopped(original) && ready(chatPort) && !stopped(env["COLLISION_PID"]!),
+                        "pair preflight disturbed original chat or unrelated listener")
+        }
+        defaults.set(embedPort, forKey: "embeddingsPort")
+        menu.updateMenu()
+        try send("Start / Apply Pair")
+        try require(wait { pid(embedPort, embedding) != nil && ready(chatPort) } && !ready(embedPort) && !stopped(original),
+                    "embedding load blocked ready chat or either child launched at the wrong address")
+        let embedGate = home.appending(path: "hold-embed-route")
+        try Data().write(to: embedGate)
+        try Data().write(to: home.appending(path: "embed-ready"))
+        try require(wait { menu.titles.contains { $0.contains("/v1/embeddings") && $0.contains("HTTP 503") } }
+                    && !ready(embedPort) && ready(chatPort) && item("Copy Embeddings Endpoint (/v1)")?.isEnabled == false,
+                    "transient embedding failure affected chat readiness or exposed embeddings copies")
+        let firstEmbed = pid(embedPort, embedding)!
+        try FileManager.default.removeItem(at: embedGate)
+        try send("Refresh Chat")
+        try require(wait { ready(embedPort) && ready(chatPort) } && pid(embedPort, embedding) == firstEmbed,
+                    "Refresh Chat did not recover embeddings on the original listener")
+        try require(firstEmbed != original, "pair did not have distinct children")
+        try copy(api, "http://127.0.0.1:\(chatPort)/v1")
+        try copy(model, "fixture/chat:current")
+        try copy("Copy Embeddings Endpoint (/v1)", "http://127.0.0.1:\(embedPort)/v1")
+        try copy("Copy Embeddings Model ID", "fixture/embeddings:v1.5")
+        try require(menu.measurements.contains("Prompt total: 23 tokens") &&
+                    menu.titles.contains("Embeddings · Prompt total: 81 tokens"), "metrics landed on the wrong role")
+        let chatPath = "chat/completions", embedPath = "embeddings"
+        try require(logs().filter { $0.hasSuffix("/v1/\(chatPath) 200") }.count == 1 &&
+                    logs().filter { $0.hasSuffix("/v1/\(embedPath) 200") }.count == 1,
+                    "readiness sent extra inference requests or sent them to the wrong listener")
+        try require(logs().filter { $0.hasSuffix("/v1/\(chatPath) 503") }.count == 1 &&
+                    logs().filter { $0.hasSuffix("/v1/\(embedPath) 503") }.count == 1,
+                    "transient role evidence was retried more than once")
+        for title in ["Refresh Server", "Refresh Chat"] {
+            let samples = menu.completedDetails
+            try send(title)
+            try require(wait { menu.completedDetails >= samples + 2 }, "\(title) did not resample both roles")
+            try require(logs().filter { $0.contains("/v1/\(chatPath) ") || $0.contains("/v1/\(embedPath) ") }.count == 4,
+                        "\(title) replayed successful role evidence")
+        }
+        print("PASS: transient chat and embeddings evidence retried via explicit refresh on the same listeners; periodic poll and successful cache did not replay inference")
+        let chatBody = #"{"model":"fixture/chat:current","messages":[{"role":"user","content":"fixture request"}]}"#
+        let embedBody = #"{"model":"fixture/embeddings:v1.5","input":"fixture request"}"#
+        for (port, path, body, expected) in [(chatPort, chatPath, chatBody, 200), (embedPort, embedPath, embedBody, 200),
+                                             (chatPort, embedPath, embedBody, 501), (embedPort, chatPath, chatBody, 501)] {
+            var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/\(path)")!, timeoutInterval: 2)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = Data(body.utf8)
+            var status: Int?
+            let client = URLSession(configuration: .ephemeral)
+            Task { status = (try? await client.data(for: request).1 as? HTTPURLResponse)?.statusCode ?? 0 }
+            try require(wait { status != nil } && status == expected, "wrong route isolation on \(port)/v1/\(path): \(status ?? 0)")
+        }
+        try send("Restart Server")
+        try require(wait { stopped(original) && ready(chatPort) && pid(chatPort, "chat.gguf") != original } &&
+                    !stopped(firstEmbed) && ready(embedPort), "chat restart affected embeddings")
+        let secondChat = pid(chatPort, "chat.gguf")!
+        try send("Restart Embeddings")
+        try require(wait { stopped(firstEmbed) && ready(embedPort) && pid(embedPort, embedding) != firstEmbed } &&
+                    !stopped(secondChat) && ready(chatPort), "embeddings restart affected chat")
+        let secondEmbed = pid(embedPort, embedding)!
+        try send("Stop Server")
+        try require(wait { stopped(secondChat) && !ready(chatPort) && item("Start Server")?.isEnabled == true } &&
+                    ready(embedPort) && !stopped(secondEmbed),
+                    "chat stop affected embeddings")
+        try send("Start Server")
+        try require(wait { ready(chatPort) }, "chat did not restart beside live embeddings")
+        let beforeOccupiedRestart = pid(chatPort, "chat.gguf")!
+        try send("Stop Embeddings")
+        try require(wait { stopped(secondEmbed) && !ready(embedPort) && item("Start / Apply Pair")?.isEnabled == true } &&
+                    ready(chatPort) && !stopped(beforeOccupiedRestart),
+                    "embeddings stop affected chat")
+
+        let collisionPort = env["COLLISION_PORT"]!, collisionPID = env["COLLISION_PID"]!
+        let embedRequests = logs().filter { $0.contains(" \(embedding) ") }
+        defaults.set(collisionPort, forKey: "embeddingsPort")
+        menu.updateMenu()
+        try send("Restart Server")
+        try require(wait { stopped(beforeOccupiedRestart) && ready(chatPort) &&
+                           pid(chatPort, "chat.gguf") != beforeOccupiedRestart },
+                    "Chat restart was blocked by the stopped Embeddings role's occupied saved port")
+        var collisionHealth: Health?
+        Task { collisionHealth = await menu.health(at: Bind(host: "127.0.0.1", port: UInt16(collisionPort)!)) }
+        try require(wait { collisionHealth != nil } && collisionHealth?.endpoint == .occupied && !stopped(collisionPID) &&
+                    item("Start Embeddings")?.isEnabled == true && logs().filter { $0.contains(" \(embedding) ") } == embedRequests,
+                    "Chat restart disturbed the unrelated listener or started Embeddings")
+        print("PASS: enabled Chat restart reached readiness with a new PID despite the stopped Embeddings role's occupied port")
+
+        defaults.set(embedPort, forKey: "embeddingsPort")
+        menu.updateMenu()
+        try send("Start / Apply Pair")
+        try require(wait { ready(embedPort) && ready(chatPort) }, "pair did not recover after independent stops")
+        let beforeMissingStart = pid(chatPort, "chat.gguf")!, retainedEmbed = pid(embedPort, embedding)!
+        try send("Stop Server")
+        try require(wait { stopped(beforeMissingStart) && item("Start Server")?.isEnabled == true },
+                    "Chat did not stop before the individual start")
+        defaults.set("missing-embeddings.gguf", forKey: "embeddingsModel")
+        menu.updateMenu()
+        try send("Start Server")
+        try require(wait { ready(chatPort) } && pid(chatPort, "chat.gguf") != beforeMissingStart &&
+                    ready(embedPort) && pid(embedPort, embedding) == retainedEmbed && !stopped(retainedEmbed),
+                    "missing saved Embeddings model blocked Chat start or disturbed running Embeddings")
+        let thirdChat = pid(chatPort, "chat.gguf")!
+        defaults.set(embedding, forKey: "embeddingsModel")
+        defaults.set("missing-chat.gguf", forKey: "chatModel")
+        menu.updateMenu()
+        try send("Restart Embeddings")
+        try require(wait { stopped(retainedEmbed) && ready(embedPort) && pid(embedPort, embedding) != retainedEmbed } &&
+                    ready(chatPort) && pid(chatPort, "chat.gguf") == thirdChat && !stopped(thirdChat),
+                    "missing saved Chat model blocked Embeddings restart or disturbed running Chat")
+        let thirdEmbed = pid(embedPort, embedding)!
+        print("PASS: individual Chat start and Embeddings restart ignored missing sibling models and retained live sibling PIDs and readiness")
+        defaults.set("chat.gguf", forKey: "chatModel")
+
+        let racePort = env["OTHER_PORT"]!
+        for (primaryPort, secondaryPort, host, diagnostic) in [
+            (chatPort, chatPort, "127.0.0.1", "different ports"),
+            (racePort, chatPort, "127.0.0.1", "occupied"),
+            (chatPort, embedPort, "::1", "shared Host")
+        ] {
+            menu.launchEnvironment.env["LLAMA_SERVER_PORT"] = primaryPort
+            menu.launchEnvironment.env["LLAMA_SERVER_HOST"] = host
+            defaults.set(secondaryPort, forKey: "embeddingsPort")
+            menu.updateMenu()
+            try send("Restart Embeddings")
+            try require(wait { menu.titles.contains(where: { $0.contains(diagnostic) }) } &&
+                        ready(chatPort) && ready(embedPort) && pid(chatPort, "chat.gguf") == thirdChat &&
+                        pid(embedPort, embedding) == thirdEmbed && !stopped(thirdChat) && !stopped(thirdEmbed),
+                        "individual restart failed to guard \(diagnostic) or disturbed a running child")
+        }
+        print("PASS: individual restart rejected equal configured ports and live sibling port/host conflicts without replacing either child")
+        menu.launchEnvironment.env["LLAMA_SERVER_PORT"] = chatPort
+        menu.launchEnvironment.env["LLAMA_SERVER_HOST"] = "127.0.0.1"
+        // Make a distinct role fail after healthy preflight; the chat child
+        // must never be replaced or mistaken for the embeddings listener.
+        defaults.set(racePort, forKey: "embeddingsPort")
+        menu.updateMenu()
+        var checks = 0, racer: Int32 = -1
+        defer { if racer >= 0 { close(racer) } }
+        menu.afterAvailability = { endpoint, health in
+            guard endpoint.port == UInt16(racePort), health == .failed(.refused) else { return }
+            checks += 1
+            guard checks == 2 else { return }
+            racer = socket(AF_INET, SOCK_STREAM, 0)
+            precondition(racer >= 0 && fcntl(racer, F_SETFD, FD_CLOEXEC) != -1)
+            var address = sockaddr_in()
+            address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            address.sin_family = sa_family_t(AF_INET)
+            address.sin_port = UInt16(racePort)!.bigEndian
+            address.sin_addr.s_addr = inet_addr("127.0.0.1")
+            let length = socklen_t(address.sin_len)
+            let result = withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(racer, $0, length) }
+            }
+            precondition(result == 0 && listen(racer, 4) == 0)
+        }
+        try send("Restart Embeddings")
+        try require(wait { menu.titles.contains(where: { $0.contains("Embeddings") && $0.contains(racePort) && $0.contains("exited") }) }
+                    && stopped(thirdEmbed) && !stopped(thirdChat) && ready(chatPort) && !ready(racePort)
+                    && item("Copy Embeddings Endpoint (/v1)")?.isEnabled == false,
+                    "post-preflight foreign bind was adopted or affected healthy chat")
+        menu.afterAvailability = nil
+        close(racer)
+        racer = -1
+        defaults.set("reject.gguf", forKey: "embeddingsModel")
+        menu.updateMenu()
+        try send("Start Embeddings")
+        try require(wait { menu.titles.contains(where: { $0.contains("Embeddings") && $0.contains("/v1/embeddings") && $0.contains("unsupported") }) } &&
+                    !stopped(thirdChat) && ready(chatPort) && !ready(racePort),
+                    "wrong embedding role was marked ready or chat stopped")
+        let rejectedEmbed = pid(racePort, "reject.gguf")!
+        var quit: Bool?
+        try require(menu.prepareToQuit { quit = $0 } == .terminateLater &&
+                    wait { quit == true } && stopped(thirdChat) && stopped(rejectedEmbed) && !stopped(env["COLLISION_PID"]!),
+                    "quit did not reap both owned children or touched the unrelated listener")
+        print("PASS: equal ports and occupied/racing listener retained chat; isolated chat/embedding requests; exact copies, metrics, independent restart/stop, wrong-role errors and owned quit")
+    }
+
     @MainActor static func run() throws {
         let env = ProcessInfo.processInfo.environment
         if CommandLine.arguments[1] == "direct" { try runDirect(env); return }
+        if CommandLine.arguments[1] == "profile-ui" { try runProfileUI(env); return }
+        if ["wrong-role", "profile"].contains(CommandLine.arguments[1]) {
+            try runProfile(env, mode: CommandLine.arguments[1])
+            return
+        }
         let gui = CommandLine.arguments[1] == "gui"
         let kind = gui ? "GUI-owned" : "CLI read-only"
         let suite = "llama-menu-observability.\(UUID())"
@@ -199,7 +717,15 @@ struct MenuObservability {
             Set(["Gen: checking after reset", "Prompt: checking after reset", "Generated: 0 tokens",
                  "Prompt total: 3 tokens", "Processing: not reported", "Queued: 0"]).isSubset(of: menu.measurements)
         }
-        try verifyCopy(model, expected: "new-advertisement")
+        if gui {
+            guard !item(model).isEnabled else { throw Failure(message: "unproven replacement model ID was copyable") }
+            try write(#"{"data":[{"id":" advertised/opaque:β "}]}"#, to: "MODELS_FILE")
+            menu.checkHealth()
+            try wait("restored original proven model ID") { item(model).isEnabled }
+            try verifyCopy(model, expected: " advertised/opaque:β ")
+        } else {
+            try verifyCopy(model, expected: "new-advertisement")
+        }
 
         try write("""
             llamacpp:predicted_tokens_seconds 7

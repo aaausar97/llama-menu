@@ -1,6 +1,12 @@
 # Maintenance
 
-Keep the newest five dated entries here. See [README.md](README.md) for setup and checks.
+Keep the newest five dated entries here. See the [README](README.md) for no-install use and the [guide](docs/guide.md#checks) for checks.
+
+## 2026-12-28 — Source and asset layout (t_15151ed1)
+
+- Swift sources are grouped by compile consumer; the tracked app template is under `resources/`, legacy tools under `scripts/`, and detailed guidance under `docs/`. Root build and CLI entry points and `.build/` outputs are unchanged. `setup.sh` remains explicit installation only.
+- OMP implementation checks (exit 0): `bash tests/tailnet.sh --bundle-rebuild` passed fresh build, rebuild, deep strict signature verification, and protected-output refusal checks. In a scratch source copy, `bash build.sh` produced both default `.build/` outputs and `/usr/bin/codesign --verify --deep --strict .build/llama-menu.app` passed.
+- Independent replay evidence is a separate handoff. Graphical acceptance was not run.
 
 ## 2026-12-28 — Memory in the status dropdown (t_dbaacd90)
 
@@ -31,19 +37,10 @@ Keep the newest five dated entries here. See [README.md](README.md) for setup an
 - A multiline filename in a genuine fixture launch error could forge the decode trace with a scratch-only text-scanning mutation (RED). The tagged telemetry rows reject the forgery, preserve the visible Embeddings value, and report the missing Chat row as absent. During two stock ticks, the profile UI fixture checks the entire request delta per managed listener with tracing off/on: two public health checks, six auth-control requests, two metrics scrapes and two model reads, with no role probes or other requests.
 - GREEN (exit 0): `bash tests/discovery.sh --profile-ui` with trace unset, `1`, and `01`; discovery `--profile` and `--wrong-role`; `bash tests/auth-launch.sh`; `bash tests/tailnet.sh --menu-endpoint`; `bash tests/check.sh --offline`. The profile fixture recorded two distinct automatic decode changes in one open view and the same request counts with tracing off/on. The time window and event cap were tested with a fake clock. No live models, owner session, real credentials, remote test or assigned-IPv4 check.
 
-## 2026-12-27 — Embeddings decode/input telemetry semantics
-
-- Owned embeddings now use one role-specific telemetry layout in the compact dropdown, **Settings & Inspection**, and **Advanced Settings → 📊 Metrics**: `Generation: n/a`, `Input throughput`, `Input tokens`, `Backend decode calls` (from `llamacpp:n_decode_total`), `Completed requests: not reported`, plus `Processing now` and `Queued now`.
-- Legacy all-zero embeddings prompt fields are no longer rendered as measured zero activity before any positive input evidence. Missing/stale/disabled/reset states keep their own labels, rates are suppressed on reset, and genuine `Input throughput: 0 tok/s` is still shown when the same fresh sample reports positive cumulative input tokens.
-- `tests/MenuObservability.swift` now replays copied raw captures from b8500 `before.prom` and `after.prom` plus b13735 `metrics-3`, keeps the compact dropdown open, and checks glyph-bounds visibility for `Embeddings · Backend decode calls` and `Embeddings · Input tokens` inside the default viewport across successive periodic samples.
-- Single-role embeddings fixtures now inject nonzero generation counters/rates and still require generation suppression (`Generation: n/a`, no `Gen`/`Generated` rows or tok/s badge).
-- RED: `bash tests/discovery.sh --profile-ui` (with `TMPDIR` set to a physical scratch parent) exited 1 with `settings did not expose both live roles and verified actions`, showing the previous embeddings rows (`Gen`, `Prompt`, `Generated`, `Prompt total`, `Decodes`).
-- GREEN: `bash tests/discovery.sh --profile-ui`, `--wrong-role`, `--profile`, and `bash tests/check.sh --offline` (same physical `TMPDIR`) all exited 0.
-- Paired viewport re-review (`--profile-ui`): RED (1) clipped `Prompt total`; GREEN (0) kept all seven Chat rows and the three Embeddings highlights visible without scrolling across the initial b8500 sample and both periodic updates, and verified profile resizing on reuse.
-
 ## Ongoing launch and verification guidance
 
 - Individual Start and Restart check only the requested role’s model and listener. Configured ports must differ, and a running sibling’s actual endpoint is protected. **Start / Apply Pair** checks both before replacing either. Saved settings do not change live listeners until applied.
 - **Chat + Embeddings** has independently editable and resettable **Chat Port** (`11434`) and **Embeddings Port** (`8081`). Existing explicit port preferences are reused; Single Server keeps **Server Port**.
 - Generated GUI and CLI launches support explicit roles and Auto Nomic detection. Owned readiness proves the actual role once per verified listener; authentication and live metrics remain separate. The one-token Chat probe accepts a typed assistant reply with an empty string, but not untyped content, wrong roles or payloads, or error envelopes. Generated launches use native request-aware idle sleep.
 - The default pair fixture checks actual spawn arguments and copy actions with injected listener and probe results and no sockets on the default ports. The override fixture uses dynamic loopback sockets to check authenticated readiness, exact copies, and metrics. Scratch fixture and bundle checks do not substitute for live or packaged acceptance.
+- Owned embeddings use role-specific telemetry in the dropdown, **Settings & Inspection**, and **Advanced Settings → Metrics**. Generation is not applicable, completed requests are not reported, and a throughput of zero is meaningful when the same fresh sample reports positive input tokens. Missing, stale, disabled and reset states remain distinct; rates are suppressed on reset.

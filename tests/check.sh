@@ -3,9 +3,10 @@ run_menu_fixture() {
     local tmp=$1 fixture=$2
     shift 2
     xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -D MENU_TEST -o "$tmp/menu-tests" \
-        LaunchCore.swift OwnedChild.swift ProbeClient.swift ServerInventory.swift Tailnet.swift GatewayPublication.swift \
-        TailnetGateway.swift TailnetRelay.swift MenuObservation.swift \
-        llama-menu.swift tests/MenuTests.swift -framework Cocoa
+        Sources/Shared/LaunchCore.swift Sources/Shared/OwnedChild.swift Sources/Shared/ProbeClient.swift \
+        Sources/Shared/ServerInventory.swift Sources/Shared/Tailnet.swift Sources/Shared/GatewayPublication.swift \
+        Sources/CLI/TailnetGateway.swift Sources/CLI/TailnetRelay.swift \
+        Sources/Menu/MenuObservation.swift Sources/Menu/llama-menu.swift tests/MenuTests.swift -framework Cocoa
     if [[ -n "$fixture" ]]; then
         LLAMA_SERVER_BIN=/bin/bash LLAMA_MODELS_DIR="$tmp" "$tmp/menu-tests" "$tmp" "$fixture"
     else
@@ -15,7 +16,7 @@ run_menu_fixture() {
 
 run_bundle_rebuild_fixture() {
     local root=$1 tmp=$2 build="$2/build" app="$2/build/llama-menu.app"
-    local template="$root/llama-menu.app" snapshot="$2/template.app" out
+    local template="$root/resources/llama-menu.app" snapshot="$2/template.app" out
     /usr/bin/ditto "$template" "$snapshot"
 
     /bin/bash "$root/build.sh" "$build"
@@ -30,7 +31,7 @@ run_bundle_rebuild_fixture() {
     /usr/bin/codesign --verify --deep --strict "$app"
     echo 'PASS: rebuild removed stale resource and executable and passed deep strict signature verification'
 
-    if /bin/bash "$root/build.sh" "$root" >"$tmp/refusal" 2>&1 ||
+    if /bin/bash "$root/build.sh" "${template%/*}" >"$tmp/refusal" 2>&1 ||
         ! grep -Fq 'output must not be the tracked app bundle' "$tmp/refusal"; then
         echo 'FAIL: build did not refuse to replace the tracked template' >&2
         return 1
@@ -63,7 +64,8 @@ run_bundle_rebuild_fixture() {
 
 run_probe_fixture() {
     local tmp=$1 mode=$2
-    xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -o "$tmp/probe-tests" LaunchCore.swift ProbeClient.swift tests/ProbeTests.swift
+    xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -o "$tmp/probe-tests" \
+        Sources/Shared/LaunchCore.swift Sources/Shared/ProbeClient.swift tests/ProbeTests.swift
     if [[ "$mode" == --offline ]]; then
         "$tmp/probe-tests" --offline
     else
@@ -79,13 +81,13 @@ cd "$1"
 tmp=$(mktemp -d "${TMPDIR:?}/llama-check.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
-for script in llama models ./*.sh tests/*.sh; do bash -n "$script"; done
-echo 'PASS: shell syntax (including setup.sh and setup-wired-memory.sh)'
+for script in llama models ./*.sh scripts/*.sh tests/*.sh; do bash -n "$script"; done
+echo 'PASS: shell syntax (including setup.sh and scripts/setup-wired-memory.sh)'
 
-xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -o "$tmp/core-tests" LaunchCore.swift tests/LaunchCoreTests.swift
+xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -o "$tmp/core-tests" Sources/Shared/LaunchCore.swift tests/LaunchCoreTests.swift
 "$tmp/core-tests" "$tmp"
 xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -o "$tmp/child-tests" \
-    LaunchCore.swift OwnedChild.swift tests/OwnedChildTests.swift
+    Sources/Shared/LaunchCore.swift Sources/Shared/OwnedChild.swift tests/OwnedChildTests.swift
 profile='(version 1)(allow default)(deny network*)(deny signal)(allow signal (target self) (target children))'
 if [[ "$offline" == --offline ]]; then
     "$tmp/child-tests"

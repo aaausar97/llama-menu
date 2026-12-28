@@ -3,7 +3,7 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
-template="$root/llama-menu.app"
+template="$root/resources/llama-menu.app"
 out=${1:-"$root/.build"}
 [[ "$out" = /* ]] || out="$PWD/$out"
 # Check the nearest existing directory before mkdir can touch the template.
@@ -36,18 +36,20 @@ if ! xcrun --find swiftc >/dev/null; then
 fi
 
 target="$(uname -m)-apple-macosx14.0"
-shared=("$root/LaunchCore.swift" "$root/OwnedChild.swift" "$root/ProbeClient.swift" "$root/ServerInventory.swift"
-    "$root/Tailnet.swift" "$root/GatewayPublication.swift")
+src="$root/Sources"
+shared=("$src/Shared/LaunchCore.swift" "$src/Shared/OwnedChild.swift"
+    "$src/Shared/ProbeClient.swift" "$src/Shared/ServerInventory.swift"
+    "$src/Shared/Tailnet.swift" "$src/Shared/GatewayPublication.swift")
 stage=$(mktemp -d "$out/.llama-build.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 staged_app="$stage/llama-menu.app"
 
 xcrun swiftc -target "$target" -o "$stage/llama-launch" "${shared[@]}" \
-    "$root/TailnetGateway.swift" "$root/TailnetRelay.swift" "$root/llama-launch.swift"
+    "$src/CLI/TailnetGateway.swift" "$src/CLI/TailnetRelay.swift" "$src/CLI/llama-launch.swift"
 ditto "$template" "$staged_app"
 mkdir -p "$staged_app/Contents/MacOS"
 xcrun swiftc -target "$target" -o "$staged_app/Contents/MacOS/llama-menu" \
-    "${shared[@]}" "$root/MenuObservation.swift" "$root/llama-menu.swift" -framework Cocoa
+    "${shared[@]}" "$src/Menu/MenuObservation.swift" "$src/Menu/llama-menu.swift" -framework Cocoa
 /usr/bin/codesign --force --sign - --timestamp=none "$staged_app"
 /usr/bin/codesign --verify --deep --strict "$staged_app"
 

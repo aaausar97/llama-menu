@@ -13,16 +13,17 @@ case "${1:-}" in
     --host-port|--profile|--wrong-role|--profile-ui|--server-logs|--server-memory) ;;
     *)
         xcrun swiftc -target "$target" -D PROBE_TEST -o "$tmp/llama-launch" \
-            LaunchCore.swift OwnedChild.swift ProbeClient.swift ServerInventory.swift \
-            Tailnet.swift GatewayPublication.swift TailnetGateway.swift TailnetRelay.swift llama-launch.swift
+            Sources/Shared/LaunchCore.swift Sources/Shared/OwnedChild.swift Sources/Shared/ProbeClient.swift \
+            Sources/Shared/ServerInventory.swift Sources/Shared/Tailnet.swift Sources/Shared/GatewayPublication.swift \
+            Sources/CLI/TailnetGateway.swift Sources/CLI/TailnetRelay.swift Sources/CLI/llama-launch.swift
         xcrun swiftc -target "$target" -D PROBE_TEST -o "$tmp/inventory-tests" \
-            LaunchCore.swift ProbeClient.swift ServerInventory.swift tests/InventoryTests.swift
+            Sources/Shared/LaunchCore.swift Sources/Shared/ProbeClient.swift Sources/Shared/ServerInventory.swift tests/InventoryTests.swift
         ;;
 esac
 xcrun swiftc -target "$target" -D PROBE_TEST -D MENU_TEST -o "$tmp/menu-observability" \
-    LaunchCore.swift OwnedChild.swift ProbeClient.swift ServerInventory.swift Tailnet.swift GatewayPublication.swift \
-    MenuObservation.swift \
-    llama-menu.swift tests/MenuObservability.swift -framework Cocoa
+    Sources/Shared/LaunchCore.swift Sources/Shared/OwnedChild.swift Sources/Shared/ProbeClient.swift \
+    Sources/Shared/ServerInventory.swift Sources/Shared/Tailnet.swift Sources/Shared/GatewayPublication.swift \
+    Sources/Menu/MenuObservation.swift Sources/Menu/llama-menu.swift tests/MenuObservability.swift -framework Cocoa
 if [[ ${1:-} == --build-only ]]; then exit 0; fi
 profile='(version 1)(allow default)(deny network*)(deny signal)
     (deny mach-lookup (global-name "com.apple.cfprefsd.agent")

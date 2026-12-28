@@ -286,7 +286,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     private func updateDropdown(_ surface: StatusSurface, chatStatus: String) {
         var size = StatusSurface.compactSize
         // Keep both roles' compact measurement highlights visible without scrolling.
-        if combined { size.height += 56 }
+        if combined { size.height = 494 }
         if statusPopover.contentSize != size { statusPopover.contentSize = size }
         let capture = refreshTrace?.canCapturePresentation == true
         surface.update(from: makeMenu(compact: true, traceRows: capture), chatStatus: chatStatus, traceRows: capture)
@@ -2108,7 +2108,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         private static let tuningGroups = ["Context Size", "KV Cache", "Batch Size", "Parallel Slots", "Workload Presets"]
         static let directGroups = [hostTitle] + tuningGroups
         static let moreTitle = "More Settings"
-        static let compactSize = NSSize(width: 490, height: 438)
+        // Leave room for the Mac memory row in the single-server readout.
+        static let compactSize = NSSize(width: 490, height: 454)
 
         let content: NSView
         let panel: NSPanel?

@@ -898,7 +898,7 @@ struct MenuObservability {
                                 forbidden: placeholders + ["stale", "not supported", "not available"], capture: false)
         }
         popover.close()
-        for (name, size) in [("Single Server", NSSize(width: 490, height: 438)), ("Chat + Embeddings", pairedSize)] {
+        for (name, size) in [("Single Server", NSSize(width: 490, height: 454)), ("Chat + Embeddings", pairedSize)] {
             shownPopover = nil
             guard choose(name, in: profile), app.sendAction(action, to: primary.target, from: primary),
                   wait({ shownPopover != nil }), shownPopover === popover, popover.contentSize == size else {
@@ -935,11 +935,27 @@ struct MenuObservability {
                 }
                 shownPopover = nil
                 guard app.sendAction(action, to: primary.target, from: primary), wait({ shownPopover === popover }),
-                      popover.contentSize == NSSize(width: 490, height: 438) else {
+                      popover.contentSize == NSSize(width: 490, height: 454) else {
                     throw Failure(message: "could not show single \(roleName) at stock size")
                 }
+                var required = ["\(roleName) · Ready · 127.0.0.1:\(chatPort)", "Model: \(advertised)"] + requiredMetrics
+                if !captureBaseline {
+                    menu.readMacMemory = { .init(swap: 2097152, pressure: 1) }
+                    menu.checkHealth()
+                    let text = dropdownReadout.string
+                    let lines = text.components(separatedBy: "\n")
+                    let mac = "Mac · Swap used: 2 MiB · Pressure: Normal"
+                    guard lines.contains(mac) else {
+                        throw Failure(message: "single \(roleName): missing Mac memory backing line '\(mac)'\n\(text)")
+                    }
+                    let rss = lines.filter { $0.hasPrefix("RSS: ") }
+                    guard rss.count == 1, rss[0] != "RSS: 0 B" else {
+                        throw Failure(message: "single \(roleName): expected exactly one nonzero owned fixture RSS backing line\n\(text)")
+                    }
+                    required += [rss[0], mac]
+                }
                 try compactGeometry(dropdownReadout, popover, label: "single \(roleName)",
-                                    required: ["\(roleName) · Ready · 127.0.0.1:\(chatPort)", "Model: \(advertised)"] + requiredMetrics,
+                                    required: required,
                                     forbidden: placeholders + [isChat ? "Embeddings ·" : "Chat ·"])
                 if checkStoppedTrace { try awaitViewport(.primary, .embeddings, .visible, decode: 4) }
                 popover.close()

@@ -1427,10 +1427,180 @@ struct MenuObservability {
         print("PASS: invalid Host rejected, native IPv4→IPv6 save applied only on Restart; exact argv, HTTP and [::1]/v1 copy, no IPv4 fallback, Stop reaped and invalidated copy")
     }
 
+    @MainActor private static func runServerLogs(_ env: [String: String]) throws {
+        let suite = "llama-menu-server-logs.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        let home = URL(fileURLWithPath: env["SERVER_LOG_FIXTURE"]!)
+        defaults.set("chat.gguf", forKey: "chatModel")
+        defaults.set("nomic-embed-text-v1.5.Q4_K_M.gguf", forKey: "embeddingsModel")
+        defaults.set(env["EMBEDDINGS_PORT"]!, forKey: "embeddingsPort")
+        let app = NSApplication.shared
+        let menu = FixtureMenu(preferences: defaults, clipboard: { _ in fatalError("view wrote to clipboard") })
+        let single = "Server Log · Single Server (Chat)"
+        let chat = "Server Log · Chat + Embeddings (Chat)"
+        let embed = "Server Log · Chat + Embeddings (Embeddings)"
+        func require(_ condition: Bool, _ message: String) throws {
+            if !condition { throw Failure(message: message) }
+        }
+        func wait(_ message: String, _ condition: () throws -> Bool) throws {
+            let end = ContinuousClock.now + .seconds(4)
+            while ContinuousClock.now < end {
+                if try condition() { return }
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+            try require(condition(), message)
+        }
+        func mark(_ name: String) throws { try Data().write(to: home.appending(path: name)) }
+        func marked(_ name: String) -> Bool { FileManager.default.fileExists(atPath: home.appending(path: name).path) }
+        func item(_ title: String) -> NSMenuItem? { menu.makeMenu().item(withTitle: title) }
+        func send(_ item: NSMenuItem?, _ title: String) throws {
+            guard let item, item.isEnabled, let action = item.action,
+                  app.sendAction(action, to: item.target, from: item) else {
+                throw Failure(message: "missing enabled \(title) action")
+            }
+        }
+        func views<T: NSView>(_ view: NSView, _ type: T.Type) -> [T] {
+            (view as? T).map { [$0] } ?? view.subviews.flatMap { views($0, type) }
+        }
+        func snapshot(_ title: String, from action: NSMenuItem? = nil) throws -> String {
+            try send(action ?? item(title + "…"), title)
+            guard let panel = app.windows.first(where: { $0.title == title && $0.isVisible }),
+                  let content = panel.contentView,
+                  let text = views(content, NSTextView.self).first else {
+                throw Failure(message: "no visible AppKit log snapshot for \(title)")
+            }
+            defer { panel.close() }
+            try require(!text.isEditable && !text.isRichText && text.enclosingScrollView?.hasVerticalScroller == true,
+                        "log snapshot is not scrollable read-only plain text")
+            return text.string
+        }
+        func requests() -> Data { (try? Data(contentsOf: home.appending(path: "requests"))) ?? Data() }
+        defer {
+            try? mark("late")
+            var quit = false
+            if menu.prepareToQuit(reply: { quit = $0 }) == .terminateLater {
+                try? wait("fixture cleanup") { quit }
+            }
+            defaults.removePersistentDomain(forName: suite)
+        }
+        guard let external = RuntimeID.readLive(pid_t(env["COLLISION_PID"]!)!) else {
+            throw Failure(message: "external fixture is not alive")
+        }
+        let bind = Bind(host: "127.0.0.1", port: UInt16(env["COLLISION_PORT"]!)!)
+        menu.externalFixture = (Observation(runtime: external, destination: bind, sockets: [Listener(bind: bind, generation: 1)]),
+                                .success(Metrics()))
+        menu.checkHealth()
+        try wait("external listener not shown") { menu.makeDropdownMenu().item(withTitle: "Started outside llama-menu · read-only") != nil }
+        try require(menu.makeMenu().items.allSatisfy { !$0.title.hasPrefix("Server Log") },
+                    "external listener offered a managed log action")
+        menu.externalFixture = nil
+        try send(menu.makeMenu().items.first { $0.title.hasPrefix("chat.gguf (") }, "single model")
+        try wait("single server not ready or initial fixture writes blocked") { menu.modelLoaded && marked("initial-written") }
+        // The first red assertion is on a real process reached through the AppKit launch action.
+        let initialAction = item(single + "…")
+        let before = requests(), inventory = menu.inventoryCalls
+        try wait("both streams and post-overlong recovery did not reach the log") {
+            try snapshot(single).contains("Model loaded.")
+        }
+        let initial = try snapshot(single)
+        let lines = initial.split(separator: "\n")
+        try require(lines.count == 4 && lines.dropFirst().contains("Server loop starting.") &&
+                    lines.filter { $0 != "Server loop starting." } == ["Server process started.", "Model loading started.", "Model loaded."],
+                    "unexpected initial categories or private output")
+        try require(requests() == before && menu.inventoryCalls == inventory,
+                    "viewing the log caused a request or a new poll")
+        try require(app.sendAction(NSSelectorFromString("openInspection"), to: menu, from: nil),
+                    "could not open Settings & Inspection")
+        guard let inspection = app.windows.first(where: { $0.title == "Settings & Inspection" && $0.isVisible }),
+              let content = inspection.contentView,
+              let more = views(content, NSPopUpButton.self).first(where: { $0.title == "More Settings" }),
+              let nativeMenu = more.menu else { throw Failure(message: "missing native inspection menu") }
+        menu.menuNeedsUpdate(nativeMenu)
+        guard let nativeAction = nativeMenu.item(withTitle: single + "…") else {
+            throw Failure(message: "missing log action in native inspection")
+        }
+        _ = try snapshot(single, from: nativeAction)
+        inspection.close()
+
+        defaults.set(true, forKey: "combinedProfile")
+        let secret = "fake-log-fixture-key-01234567890123456789"
+        menu.launchEnvironment.env["LLAMA_SERVER_ALLOW_REMOTE"] = "1"
+        menu.launchEnvironment.readBackendKey = { Data(secret.utf8) }
+        try mark("embed-ready")
+        try send(item("Start Embeddings"), "Start Embeddings")
+        try wait("authenticated sibling not ready") { item("Copy Embeddings Model ID")?.isEnabled == true }
+        try wait("sibling diagnostic missing") { try snapshot(embed).contains("Server loop starting.") }
+        let sibling = try snapshot(embed)
+        try require(sibling == "Server process started.\nServer loop starting." && item(chat + "…") == nil,
+                    "sibling leaked data or profile setting relabeled the single launch")
+        try mark("flood")
+        try wait("flood did not fill the bounded newest history") {
+            guard marked("flood-active") else { return false }
+            let lines = try snapshot(single).split(separator: "\n")
+            return lines.count == 128 && lines.allSatisfy { $0 == "Server loop starting." }
+        }
+        var turns = 0
+        let timer = Timer(timeInterval: 0.01, repeats: true) { _ in MainActor.assumeIsolated { turns += 1 } }
+        RunLoop.main.add(timer, forMode: .common)
+        defer { timer.invalidate() }
+        try wait("main run loop did not progress during continuous writes") { turns >= 5 }
+        let tickSample = turns
+        _ = try snapshot(single)
+        try send(item("Stop Server"), "Stop Server")
+        try wait("stop could not reap the flooded child and retain history") {
+            if menu.isRunning { return false }
+            return try snapshot(single).hasSuffix("Server stopped.")
+        }
+        let stopped = try snapshot(single)
+
+        menu.launchEnvironment.env["LLAMA_SERVER_BIN"] = env["UNSPAWNABLE_SERVER"]!
+        try send(item("Start Server"), "Start Server")
+        try wait("fixture did not reach failed spawn") {
+            menu.makeMenu().items.contains { $0.title.contains("Cannot spawn") }
+        }
+        try require(try snapshot(single) == stopped, "failed spawn erased or relabeled ended history")
+        menu.launchEnvironment.env["LLAMA_SERVER_BIN"] = env["LLAMA_SERVER_BIN"]!
+        try mark("replacement")
+        try send(item("Start Server"), "Start Server")
+        try wait("replacement did not get a fresh Chat history") {
+            guard item(chat + "…") != nil, menu.modelLoaded else { return false }
+            return try snapshot(chat) == "Server process started.\nModel loaded."
+        }
+        try require(item(single + "…") == nil, "old single history survived replacement")
+        if let initialAction, let action = initialAction.action {
+            _ = app.sendAction(action, to: initialAction.target, from: initialAction)
+        }
+        try require(!app.windows.contains { $0.title == single && $0.isVisible }, "stale action reopened old history")
+        try mark("late")
+        try wait("late old-generation write not attempted") { marked("late-attempted") }
+        try require(marked("late-closed"), "old capture still had a reader after replacement")
+        try require(try snapshot(chat) == "Server process started.\nModel loaded." && snapshot(embed) == sibling,
+                    "late pipe output or replacement contaminated another history")
+        let priorPID = menu.ownedListener?.runtime.pid
+        try mark("restart")
+        try send(item("Restart Server"), "Restart Server")
+        try wait("same-role Restart retained prior history or PID") {
+            guard menu.modelLoaded, let pid = menu.ownedListener?.runtime.pid, pid != priorPID else { return false }
+            return try snapshot(chat) == "Server process started.\nModel loading failed."
+        }
+        defaults.set(false, forKey: "combinedProfile")
+        try mark("exit-embed")
+        menu.checkHealth()
+        try wait("sibling unexpected exit lost its final diagnostic or launch-mode label") {
+            menu.checkHealth()
+            return try snapshot(embed).hasSuffix("Server cleanup started.\nServer process exited.")
+        }
+        try require(item(single + "…") == nil && (try snapshot(chat)) == "Server process started.\nModel loading failed." &&
+                    !marked("auth-violation"),
+                    "mode switch or sibling exit contaminated Chat, or a protected request violated auth")
+        print("PASS: both streams, exact categories, privacy, 128 newest lines, read-only inspection, no view requests, stop/exit, failed spawn, sibling and stale-generation isolation; \(tickSample) main run-loop timer turns sampled during flood")
+    }
+
     @MainActor static func run() throws {
         let env = ProcessInfo.processInfo.environment
         if CommandLine.arguments[1] == "direct" { try runDirect(env); return }
         if CommandLine.arguments[1] == "host-port" { try runHostPort(env); return }
+        if CommandLine.arguments[1] == "server-logs" { try runServerLogs(env); return }
         if CommandLine.arguments[1] == "profile-ui" { try runProfileUI(env); return }
         if ["wrong-role", "profile"].contains(CommandLine.arguments[1]) {
             try runProfile(env, mode: CommandLine.arguments[1])

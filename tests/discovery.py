@@ -312,6 +312,28 @@ def profile_fixture(mode):
                            COLLISION_PORT=str(ports[3]), COLLISION_PID=str(pid), PROFILE_FIXTURE=str(home),
                            PATH='/usr/bin:/bin')
             fixture.pop('CLOSE_AFTER', None)
+            if mode == 'server-logs':
+                broken = home / 'unspawnable'
+                broken.write_text('#!/nonexistent-fixture-interpreter\n')
+                broken.chmod(0o700)
+                fixture.update(SERVER_LOG_FIXTURE=str(home), UNSPAWNABLE_SERVER=str(broken),
+                               AUTH_VIOLATION=str(home / 'auth-violation'))
+                with (home / 'app-stdout').open('wb') as out, (home / 'app-stderr').open('wb') as err:
+                    result = subprocess.run([root / 'menu-observability', mode], env=fixture,
+                                            timeout=25, stdout=out, stderr=err)
+                stdout, stderr = ((home / name).read_bytes() for name in ('app-stdout', 'app-stderr'))
+                if result.returncode:
+                    # Don't echo arbitrary child output even on the red build.
+                    for line in stdout.splitlines():
+                        if line.startswith(b'FAIL: '):
+                            print(line.decode())
+                    return result.returncode
+                for raw in (b'raw-log-canary', b'fake-log-fixture-key', b'main: loading model',
+                            b'POST /v1/chat/completions', b'main: starting the main loop...'):
+                    assert raw not in stdout and raw not in stderr, 'child output escaped GUI capture'
+                sys.stdout.buffer.write(stdout)
+                print('PASS: GUI stdout/stderr did not echo child lines in either auth mode')
+                return 0
             if mode == 'profile-ui':
                 controlled = home / 'controlled-llama-server'
                 shutil.copy2(root / 'llama-server', controlled)
@@ -336,7 +358,7 @@ def profile_fixture(mode):
             return result.returncode
 
 
-if sys.argv[2:] in (['--profile'], ['--wrong-role'], ['--profile-ui']):
+if sys.argv[2:] in (['--profile'], ['--wrong-role'], ['--profile-ui'], ['--server-logs']):
     sys.exit(profile_fixture(sys.argv[2][2:]))
 
 

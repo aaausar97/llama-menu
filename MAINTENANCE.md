@@ -2,6 +2,13 @@
 
 Keep the newest five dated entries here. See [README.md](README.md) for setup and checks.
 
+## 2026-12-28 — Read-only logs for app-owned servers
+
+- **Settings & Inspection → More Settings** opens a read-only snapshot without refreshing the server. Each owned slot keeps its newest 128 fixed lines in memory. Only successful spawn replaces that slot’s history, even if the new child fails readiness. Stop, exit, preflight/spawn failure and profile edits retain the ended history and its launch label; the sibling is independent.
+- Both GUI streams are drained off main. Only exact, LF-terminated signatures produce fixed categories before history insertion; no values, request records or partial lines are carried into history. The bounded final drain does not wait for inherited writers. CLI output and exact-child wait policy are unchanged. Other formatter variants may show only app lifecycle events; a child can imitate an allowlisted line, so categories are not readiness or authentication evidence.
+- RED (1): `bash tests/discovery.sh --server-logs` reached a ready real fixture child and failed with `missing enabled Server Log · Single Server (Chat) action`. GREEN (0, twice): same command. The fixture checked both streams, synthetic request/key canaries, split and 128 KiB overlong input, eviction, zero view-triggered requests, failed spawn retention, restart, sibling isolation, and a late old writer that got `EPIPE`. It opened and stopped the flooded child and observed five main-run-loop timer ticks during continuous writes in each run; this is not a latency guarantee.
+- Also GREEN (0): `bash tests/discovery.sh --profile`, `--profile-ui`, `--host-port`, `--menu-only`, `--wrong-role`; `bash tests/check.sh --offline` (including strict scratch bundle signature); `bash tests/auth-launch.sh` (loopback Seatbelt wrapper); `bash tests/tailnet.sh --menu-endpoint`. Used physical workspace scratch, synthetic listeners/credentials and programmatic AppKit actions. No packaged-app open, compositor, live backend, Keychain or remote checks.
+
 ## 2026-12-28 — Sandbox Host/Port and role isolation regressions (t_75653c5c)
 
 - Test-only on `68bede747b2c99687aa80a875714a5323da561af`. `--host-port` uses independently owned loopback sockets to block single-server Restart on either side of stop. It checks exact child reaping, HTTP and copy behavior, and explicit recovery. Native Host/Port controls reject an invalid Host and save IPv4 → `::1` without changing the live endpoint until Restart; the new child serves IPv6 only and Stop invalidates retained copies.
@@ -29,13 +36,13 @@ Keep the newest five dated entries here. See [README.md](README.md) for setup an
 - GREEN: `bash tests/discovery.sh --profile-ui`, `--wrong-role`, `--profile`, and `bash tests/check.sh --offline` (same physical `TMPDIR`) all exited 0.
 - Paired viewport re-review (`--profile-ui`): RED (1) clipped `Prompt total`; GREEN (0) kept all seven Chat rows and the three Embeddings highlights visible without scrolling across the initial b8500 sample and both periodic updates, and verified profile resizing on reuse.
 
-## 2026-12-27 — Independent Chat and Embeddings launches
+## 2026-12-27 — Independent Chat and Embeddings launches and pair controls
 
 - Individual Start and Restart check only the requested role’s model and listener. Configured ports must still differ, and a running sibling’s actual host and port are protected. **Start / Apply Pair** still checks both before replacing either.
 - Sandbox RED: `bash tests/discovery.sh --profile` exited 1 with `Chat restart was blocked by the stopped Embeddings role's occupied saved port`. The fixture also covers missing sibling model files, retained PIDs and readiness, and live sibling endpoint conflicts.
 - GREEN (independent Hermes rerun, exit 0): `bash tests/discovery.sh --profile` covered an occupied sibling port, missing sibling settings, and live sibling endpoint conflicts. `--profile-ui`, `--wrong-role`, `--owned-direct` on the assigned IPv4, and the full discovery suite also passed. No live validation ran.
 
-## 2026-12-27 — Combined port controls and empty chat probe replies
+### Combined port controls and empty chat probe replies
 
 - **Chat + Embeddings** exposes **Chat Port** (`11434`) and **Embeddings Port** (`8081`) with independent edits and resets. Existing explicit port preferences are reused; Single Server keeps **Server Port**.
 - RED: `bash tests/discovery.sh --profile-ui` failed on the missing **Chat Port** label. The focused offline `ProbeTests` failed on a typed assistant response with an empty string. The one-token chat check now accepts that reply without accepting untyped content, wrong roles or payloads, or error envelopes.

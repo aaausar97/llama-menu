@@ -7,6 +7,7 @@ import Foundation
 class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDelegate {
     var statusItem: NSStatusItem!
     private var inspection: StatusSurface?
+    private var logPanel: NSPanel?
     private var dropdown: StatusSurface?
     private let refreshTrace = RefreshTrace.launch
     private var traceSurface: RefreshTrace.Surface?
@@ -24,6 +25,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     private static let metricsTitle = "📊 Metrics"
     private final class Managed {
         var child: OwnedChild?
+        var log: (title: String, history: ServerLogHistory)?
         var plan: LaunchPlan?
         var model = ""
         var health: Health?
@@ -312,7 +314,52 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             return item.action != nil && item.action != #selector(revertModelTuning)
         }
         advanced.removeAllItems()
-        menu.items = [NSMenuItem(title: StatusSurface.moreTitle, action: nil, keyEquivalent: "")] + actions
+        menu.items = [NSMenuItem(title: StatusSurface.moreTitle, action: nil, keyEquivalent: "")] + actions + logItems()
+    }
+
+    private func logItems() -> [NSMenuItem] {
+        [primary.log, embeddings.log].compactMap { log in
+            guard let log else { return nil }
+            let item = NSMenuItem(title: log.title + "…", action: #selector(openServerLog(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = log.history.id
+            return item
+        }
+    }
+
+    @objc private func openServerLog(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? UUID,
+              let log = [primary.log, embeddings.log].compactMap({ $0 }).first(where: { $0.history.id == id }) else { return }
+        let panel: NSPanel
+        if let logPanel {
+            panel = logPanel
+        } else {
+            panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 260),
+                            styleMask: [.titled, .closable, .resizable, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+            panel.isReleasedWhenClosed = false
+            panel.hidesOnDeactivate = false
+            panel.subtitle = "Read-only snapshot · Reopen to update"
+            panel.center()
+            let scroll = NSTextView.scrollableTextView()
+            scroll.hasVerticalScroller = true
+            if let text = scroll.documentView as? NSTextView {
+                text.isEditable = false
+                text.isRichText = false
+                text.isSelectable = false
+                text.font = .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+                text.textContainerInset = NSSize(width: 8, height: 8)
+                text.setAccessibilityLabel("Managed server log snapshot")
+            }
+            panel.contentView = scroll
+            logPanel = panel
+        }
+        panel.title = log.title
+        if let scroll = panel.contentView as? NSScrollView, let text = scroll.documentView as? NSTextView {
+            text.string = log.history.snapshot()
+            text.scrollToEndOfDocument(nil)
+        }
+        panel.orderFront(nil)
     }
 
     @objc private func chooseInspectionSetting(_ control: NSSegmentedControl) {
@@ -501,6 +548,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         menu.addItem(NSMenuItem.separator())
 
         if !compact {
+            for item in logItems() { menu.addItem(item) }
             let ai = NSMenuItem(title: Self.advancedTitle, action: nil, keyEquivalent: "")
             ai.submenu = makeAdvancedMenu(configured: configured, metrics: legacyExternalReadout ? nil : metrics,
                                           role: isRunning ? primaryRole : nil, drafts: files.drafts)
@@ -933,6 +981,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         let settings: GUISettings
         let model: String
         let flags: [String]
+        let paired: Bool
     }
 
     private func applyPair(_ only: ServerRole?) {
@@ -964,7 +1013,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                         let plan = try LaunchCore.plan(.gui(settings), model: model, draft: role == .chat ? draft : nil,
                                                        role: role == .chat ? .chat : .embeddings,
                                                        portOverride: portOverride, environment: environment)
-                        return PreparedLaunch(plan: plan, settings: settings, model: model, flags: [])
+                        return PreparedLaunch(plan: plan, settings: settings, model: model, flags: [], paired: true)
                     } catch { throw LaunchFailure("\(role.title) · \(error.localizedDescription)") }
                 }
                 let chatPlan = only == .embeddings ? nil : try prepare(.chat, chat, stagedChat)
@@ -1072,7 +1121,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         func apply(_ result: Result<LaunchPlan, Error>) {
             do {
                 let plan = try result.get()
-                checkAndStart(PreparedLaunch(plan: plan, settings: staged, model: model, flags: flags))
+                checkAndStart(PreparedLaunch(plan: plan, settings: staged, model: model, flags: flags, paired: false))
             } catch { updateMenu(); sa("Failed", error.localizedDescription) }
         }
         if (try? environment.backendMode()) == .authenticated {
@@ -1154,7 +1203,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     }
 
     private func spawn(_ prepared: PreparedLaunch, in server: Managed) throws {
-        let owned = try OwnedChild(prepared.plan)
+        let history = ServerLogHistory()
+        let owned = try OwnedChild(prepared.plan, log: history)
+        // A successful spawn alone replaces this slot's history. Pipe
+        // callbacks own their original history and never look up a slot.
+        let profile = prepared.paired ? "Chat + Embeddings" : "Single Server"
+        server.log = ("Server Log · \(profile) (\(prepared.plan.role.title))", history)
         cancelPolling(server)
         server.child = owned
         server.plan = prepared.plan

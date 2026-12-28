@@ -10,7 +10,7 @@ trap 'rm -rf "$tmp"' EXIT
 target="$(uname -m)-apple-macosx14.0"
 xcrun swiftc -target "$target" tests/Listener.swift -o "$tmp/llama-server"
 case "${1:-}" in
-    --host-port|--profile|--wrong-role|--profile-ui) ;;
+    --host-port|--profile|--wrong-role|--profile-ui|--server-logs) ;;
     *)
         xcrun swiftc -target "$target" -D PROBE_TEST -o "$tmp/llama-launch" \
             LaunchCore.swift OwnedChild.swift ProbeClient.swift ServerInventory.swift \

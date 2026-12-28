@@ -9,6 +9,71 @@ let model = args.first == "-m" ? URL(fileURLWithPath: args[1]).lastPathComponent
 let embeddingModel = model.hasPrefix("nomic-embed-text-v1.5.")
 let embedded = args.contains("--embeddings")
 let advertised = embeddingModel ? "fixture/embeddings:v1.5" : "fixture/chat:current"
+if let directory = env["SERVER_LOG_FIXTURE"] {
+    func marker(_ name: String) -> Bool { FileManager.default.fileExists(atPath: directory + "/" + name) }
+    func mark(_ name: String) { precondition(FileManager.default.createFile(atPath: directory + "/" + name, contents: nil)) }
+    @discardableResult
+    func emit(_ text: String, to fd: Int32) -> Bool {
+        text.utf8CString.withUnsafeBufferPointer { bytes in
+            var offset = 0
+            while offset < bytes.count - 1 {
+                let n = write(fd, bytes.baseAddress! + offset, bytes.count - 1 - offset)
+                if n < 0 && errno == EINTR { continue }
+                if n <= 0 { return false }
+                offset += n
+            }
+            return true
+        }
+    }
+    if args == ["--late-log-writer"] {
+        for _ in 0..<800 {
+            if marker("late") { break }
+            usleep(10_000)
+        }
+        if !emit("main: exiting due to model loading error\n", to: STDERR_FILENO) && errno == EPIPE {
+            mark("late-closed")
+        }
+        mark("late-attempted")
+        exit(0)
+    }
+    if !model.isEmpty {
+        DispatchQueue.global().async {
+            if embeddingModel {
+                emit("main: starting the main loop...\n", to: STDERR_FILENO)
+                emit("Authorization: Bearer \(env["LLAMA_API_KEY"] ?? "raw-log-canary")\n", to: STDOUT_FILENO)
+                while !marker("exit-embed") { usleep(10_000) }
+                emit("main: cleaning up before exit...\nmain: exiting due to model loading error", to: STDERR_FILENO)
+                exit(7)
+            } else if marker("restart") {
+                emit("main: exiting due to model loading error\n", to: STDERR_FILENO)
+            } else if marker("replacement") {
+                emit("main: model loaded\n", to: STDOUT_FILENO)
+            } else {
+                emit("main: load", to: STDOUT_FILENO)
+                emit("main: starting the main loop...\n", to: STDERR_FILENO)
+                usleep(50_000)
+                emit("ing model\n", to: STDOUT_FILENO)
+                emit("POST /v1/chat/completions HTTP/1.1\nAuthorization: Bearer raw-log-", to: STDOUT_FILENO)
+                usleep(50_000)
+                emit("canary\nX-Request-ID: raw-log-canary\n{\"prompt\":\"raw-log-canary\",\n \"completion\":\"raw-log-canary\", \"embedding\":[987654]}\n", to: STDOUT_FILENO)
+                emit("main: exiting due to model loading error raw-log-canary\n", to: STDERR_FILENO)
+                emit("raw-log-canary https://fixture.invalid/private /private/fixture-model LLAMA_ARG_SECRET\n", to: STDERR_FILENO)
+                emit(String(repeating: "x", count: 131_072) + "main: exiting due to model loading error\n", to: STDOUT_FILENO)
+                emit("main: model loaded\n", to: STDOUT_FILENO)
+                let writer = Process()
+                writer.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+                writer.arguments = ["--late-log-writer"]
+                try! writer.run()
+                mark("initial-written")
+                while !marker("flood") { usleep(10_000) }
+                emit(String(repeating: "main: starting the main loop...\n", count: 512), to: STDERR_FILENO)
+                mark("flood-active")
+                let batch = String(repeating: "raw-log-canary\nmain: starting the main loop...\n", count: 512)
+                while true { emit(batch, to: STDERR_FILENO) }
+            }
+        }
+    }
+}
 if URL(fileURLWithPath: CommandLine.arguments[0]).lastPathComponent == "controlled-llama-server" {
     let log = URL(fileURLWithPath: profile!).appending(path: "\(getpid()).argv")
     try JSONEncoder().encode(args).write(to: log, options: .atomic)
@@ -107,7 +172,7 @@ for fd in descriptors {
                 return "200 OK\r\n\r\n" + body
             }
             let route = request.split(separator: " ").dropFirst().first
-            let violation = env["AUTH_VIOLATION"]
+            let violation = env["SERVER_LOG_FIXTURE"] != nil && env["LLAMA_API_KEY"] == nil ? nil : env["AUTH_VIOLATION"]
             let authorization = request.components(separatedBy: "\r\n").first {
                 $0.lowercased().hasPrefix("authorization:")
             }?.dropFirst("authorization:".count).trimmingCharacters(in: .whitespaces)

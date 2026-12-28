@@ -1318,6 +1318,52 @@ struct MenuObservability {
                         "profile selection mislabeled single Embeddings as Chat")
             try send("Stop Embeddings")
             try require(wait { !menu.isRunning }, "named action missed single Embeddings")
+            defaults.set("chat.gguf", forKey: "chatModel")
+            defaults.set(embedding, forKey: "embeddingsModel")
+            defaults.set(embedPort, forKey: "embeddingsPort")
+            let delay = home.appending(path: "delay-stop")
+            defer { try? FileManager.default.removeItem(at: delay) }
+            func spawns() throws -> Set<String> {
+                Set(try FileManager.default.contentsOfDirectory(atPath: home.path).filter { $0.hasPrefix("spawn-") })
+            }
+            menu.readMacMemory = { .init(swap: nil, pressure: 1) }
+            for protection in [false, true] {
+                defaults.set(protection, forKey: "memoryProtection")
+                for scenario in ["timeout", "lost", "success"] {
+                    if scenario != "success" { try Data().write(to: delay) }
+                    defaults.set(false, forKey: "combinedProfile")
+                    menu.updateMenu()
+                    try send(embedding)
+                    try require(wait { ready(chatPort) && item(model)?.isEnabled == true }, "single not ready")
+                    let single = pid(chatPort, embedding)!
+                    let before = try spawns()
+                    defaults.set(true, forKey: "combinedProfile")
+                    menu.updateMenu()
+                    if scenario == "lost" {
+                        try FileManager.default.removeItem(at: delay)
+                        var status: Int32 = 0
+                        try require(waitpid(pid_t(single)!, &status, 0) == pid_t(single)!, "fixture wait failed")
+                    }
+                    try send("Start Pair")
+                    if scenario == "success" {
+                        try require(wait { ready(chatPort) && ready(embedPort) } && stopped(single), "transition failed")
+                        try require(try spawns().subtracting(before).count == 2, "unexpected pair spawn count")
+                        try send("Stop Pair")
+                        try require(wait { !menu.isRunning && item("Start Pair")?.isEnabled == true }, "pair cleanup")
+                    } else {
+                        if scenario == "timeout" {
+                            try require(wait { menu.titles.contains { $0.contains("Stop timed out") } } && !stopped(single), "expected timeout")
+                            let unchanged = try spawns() == before && !ready(embedPort)
+                            try FileManager.default.removeItem(at: delay)
+                            try require(unchanged, "spawn before verified Single exit; protection=\(protection)")
+                        }
+                        try require(wait { menu.checkHealth(); return !menu.isRunning && item("Start Pair")?.isEnabled == true }, "missing reap")
+                        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+                        try require(try spawns() == before && !ready(embedPort), "spawn after failed stop or late reap")
+                    }
+                    print("PASS Single Embeddings → Pair: \(scenario), protection=\(protection)")
+                }
+            }
             return
         }
         let chatGate = home.appending(path: "hold-chat-route")

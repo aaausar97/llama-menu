@@ -8,6 +8,9 @@ let args = Array(CommandLine.arguments.dropFirst())
 let model = args.first == "-m" ? URL(fileURLWithPath: args[1]).lastPathComponent : ""
 let embeddingModel = model.hasPrefix("nomic-embed-text-v1.5.")
 let embedded = args.contains("--embeddings")
+if let profile, profile.hasSuffix("/wrong-role"), !model.isEmpty {
+    try Data().write(to: URL(fileURLWithPath: profile).appending(path: "spawn-\(getpid())"))
+}
 if embedded, let profile, FileManager.default.fileExists(atPath: profile + "/delay-stop") {
     signal(SIGTERM, SIG_IGN)
     DispatchQueue.global().async {

@@ -1107,6 +1107,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         let paired: Bool
     }
 
+    // Single Embeddings owns the future Chat slot. Both pair starts depend
+    // on its exit. A vanished slot alone is not evidence of a successful wait.
+    private func vacateSingleEmbeddings(_ original: OwnedChild) async throws {
+        if primary.child === original {
+            let verified = await withCheckedContinuation { continuation in
+                stopOwned(primary) { continuation.resume(returning: $0) }
+            }
+            if !verified { throw LaunchFailure("Pair skipped: Embeddings exit not verified") }
+        }
+        guard original.reaped, primary.child == nil else {
+            throw LaunchFailure("Pair skipped: Embeddings exit not verified")
+        }
+    }
+
     private func applyPair(_ only: ServerRole?) {
         guard combined, !changing, only == nil || primary.plan?.role != .embeddings else { return }
         guard customFlags.isEmpty else {
@@ -1115,6 +1129,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             return
         }
         let chat = chatModel, embed = embeddingsModel, port = embeddingsPortText
+        let singleEmbeddings = primary.plan?.role == .embeddings ? primary.child : nil
         var chatSettings = settings
         let embedSettings = settings, environment = launchEnvironment, draft = selectedDraft
         if only != .embeddings, !chat.isEmpty { chatSettings.applyModelTuning(loadedModelTuning(for: chat)) }
@@ -1166,6 +1181,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                     try await checkBind(embedPlan, in: embeddings)
                     guard !Task.isCancelled else { return }
                     preflight = nil
+                    if let singleEmbeddings { try await vacateSingleEmbeddings(singleEmbeddings) }
                     // Each slot reaps, checks availability and polls readiness independently.
                     async let chatStarted: Void = applyPrepared(chatPlan, in: primary, replaceUnchanged: false)
                     async let embedStarted: Void = applyPrepared(embedPlan, in: embeddings, replaceUnchanged: false)

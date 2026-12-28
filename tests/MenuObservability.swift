@@ -1374,16 +1374,63 @@ struct MenuObservability {
             // never the system pressure source, default preferences or real models.
             let hold = home.appending(path: "hold-chat")
             try Data().write(to: hold)
+            let idle = "llamacpp:requests_processing 0\nllamacpp:requests_deferred 0\n"
+            let activity = home.appending(path: "chat-metrics")
+            for evidence in ["llamacpp:requests_processing 1\nllamacpp:requests_deferred 0",
+                             "llamacpp:requests_processing 0\nllamacpp:requests_deferred 2",
+                             "llamacpp:requests_processing 0", "disabled", "stale",
+                             "llamacpp:requests_processing 1\n" + idle] {
+                try Data(evidence.utf8).write(to: activity, options: .atomic)
+                menu.readMacMemory = { .init(swap: nil, pressure: 1) }
+                try send("Start Pair")
+                try require(wait { menu.titles.contains { $0.contains(":\(chatPort) — loading") } &&
+                    logs().last?.hasSuffix("/health 503") == true }, "missing protected load")
+                let original = pid(chatPort, "chat.gguf")!
+                menu.readMacMemory = { .init(swap: nil, pressure: 4) }
+                for second in 0...3 { menu.testPressureTick(at: Double(second)) }
+                try require(menu.testCheckingLoad && wait { !menu.testCheckingLoad } && !menu.testStoppingChat &&
+                    !stopped(original) && pid(chatPort, "chat.gguf") == original &&
+                    logs().contains { $0.hasPrefix(original + " ") && $0.contains(" /metrics ") },
+                    "active or ambiguous child not protected: \(evidence)")
+                try send("Stop Pair")
+                try require(wait { !menu.isRunning && item("Start Pair")?.isEnabled == true }, "manual cleanup")
+            }
+            print("PASS: processing, queued, incomplete, unavailable and contradictory activity vetoed cancellation")
+            try Data(idle.utf8).write(to: activity, options: .atomic)
+            try Data(idle.utf8).write(to: home.appending(path: "embed-metrics"), options: .atomic)
+            menu.readMacMemory = { .init(swap: nil, pressure: 1) }
             let beforeCancel = try spawns()
             try send("Start Pair")
             try require(wait { menu.titles.contains { $0.contains(":\(chatPort) — loading") } &&
                 logs().last?.hasSuffix("/health 503") == true }, "missing loading fixture")
-            menu.readMacMemory = { .init(swap: nil, pressure: 4) }
-            for second in 0...3 { menu.testPressureTick(at: Double(second)) }
+            let interruptions: [Int32?] = [2, nil]
+            for (index, level) in interruptions.enumerated() {
+                let start = index * 3
+                menu.readMacMemory = { .init(swap: nil, pressure: 4) }
+                for second in start...start+2 { menu.testPressureTick(at: Double(second)) }
+                menu.readMacMemory = { .init(swap: nil, pressure: level) }
+                menu.checkHealth()
+                menu.readMacMemory = { .init(swap: nil, pressure: 4) }
+                menu.testPressureTick(at: Double(start+3))
+                try require(!menu.testCheckingLoad && !menu.testStoppingChat, "display reading failed to interrupt Critical")
+            }
+            for second in 7...9 { menu.testPressureTick(at: Double(second)) }
             try require(wait { !menu.isRunning && menu.titles.contains { $0.contains("load canceled") } }, "no verified cancellation")
             try FileManager.default.removeItem(at: hold)
             menu.readMacMemory = { .init(swap: nil, pressure: 1) }
-            for second in 4...9 { menu.testPressureTick(at: Double(second)) }
+            for (index, level) in interruptions.enumerated() {
+                let start = 10 + index * 5
+                for second in start...start+4 { menu.testPressureTick(at: Double(second)) }
+                menu.readMacMemory = { .init(swap: nil, pressure: level) }
+                menu.checkHealth()
+                menu.readMacMemory = { .init(swap: nil, pressure: 1) }
+                menu.testPressureTick(at: Double(start+5))
+                try send("Start Pair")
+                try require(wait { menu.titles.contains { $0.contains("Wait for 5 seconds") } &&
+                    item("Start Pair")?.isEnabled == true }, "display reading failed to interrupt recovery")
+            }
+            for second in 21...25 { menu.testPressureTick(at: Double(second)) }
+            print("PASS: Warning and unknown via checkHealth interrupted Critical and Normal windows")
             try require(try spawns().subtracting(beforeCancel).count == 1, "queued role survived cancellation")
             print("PASS: strict owned Loading verified, cancellation reaped, queued role dropped")
             try Data().write(to: delay)
@@ -1393,7 +1440,7 @@ struct MenuObservability {
                         "partial pair not loading")
             let peer = pid(chatPort, "chat.gguf")!, loading = pid(embedPort, embedding)!
             menu.readMacMemory = { .init(swap: nil, pressure: 4) }
-            for second in 10...13 { menu.testPressureTick(at: Double(second)) }
+            for second in 26...29 { menu.testPressureTick(at: Double(second)) }
             try require(wait { menu.titles.contains { $0.contains("stop timed out · Critical") } } &&
                         !stopped(peer) && !stopped(loading) && !menu.titles.contains { $0.contains("load canceled") },
                         "guard timeout claimed success, escalated or disturbed peer")
@@ -1404,7 +1451,7 @@ struct MenuObservability {
             try require(wait { stopped(peer) && item("Start Pair")?.isEnabled == true }, "survivor stop failed")
             try Data().write(to: home.appending(path: "embed-ready"))
             menu.readMacMemory = { .init(swap: nil, pressure: 1) }
-            for second in 14...19 { menu.testPressureTick(at: Double(second)) }
+            for second in 30...35 { menu.testPressureTick(at: Double(second)) }
             print("PASS: timeout did not escalate, claim cancellation or stop the ready peer")
             let beforePair = try spawns()
             menu.readMacMemory = { [weak menu] in .init(swap: UInt64.max, pressure: menu?.modelLoaded == true ? 4 : 2) }

@@ -28,11 +28,17 @@ struct MemoryProtection {
     private var last: Double?
     private var normalSince: Double?
 
-    private mutating func observe(_ level: Int32?, at now: Double) {
+    // Display samples may break either window, never start or extend one.
+    mutating func invalidateInterruptedWindows(_ level: Int32?, at now: Double) {
+        guard enabled else { return }
         let contiguous = last.map { now >= $0 && now - $0 <= 1.5 } ?? false
         if !contiguous || level != 4 { critical = nil }
-        last = now
         if !contiguous || level != 1 { normalSince = nil }
+    }
+
+    private mutating func observe(_ level: Int32?, at now: Double) {
+        invalidateInterruptedWindows(level, at: now)
+        last = now
         if recovering && level == 1 {
             let start = normalSince ?? now
             normalSince = start
@@ -55,6 +61,24 @@ struct MemoryProtection {
         attempted = ticket.load.generation
         recovering = true
         return true
+    }
+
+    // Display metrics tolerate partial/duplicate samples. Stop authorization
+    // requires exactly one unlabelled zero per gauge and no evidence of work.
+    static func confirmsIdle(_ data: Data) -> Bool {
+        guard let text = String(data: data, encoding: .utf8) else { return false }
+        var required: Set<String> = ["llamacpp:requests_processing", "llamacpp:requests_deferred"]
+        let work = ["llamacpp:prompt_tokens_total", "llamacpp:tokens_predicted_total", "llamacpp:n_decode_total",
+                    "llamacpp:prompt_tokens_seconds", "llamacpp:predicted_tokens_seconds"]
+        for line in text.split(whereSeparator: \.isNewline) {
+            let fields = line.split(whereSeparator: \.isWhitespace)
+            guard let name = fields.first, !name.hasPrefix("#") else { continue }
+            let gauge = name.hasPrefix("llamacpp:requests_")
+            guard gauge || work.contains(where: { name.hasPrefix($0) }) else { continue }
+            guard fields.count == 2, fields[1].wholeMatch(of: #/0(?:\.0+)?/#) != nil else { return false }
+            if gauge && required.remove(String(name)) == nil { return false }
+        }
+        return required.isEmpty
     }
 
     static func isLoading(_ status: Int, _ body: Data) -> Bool {

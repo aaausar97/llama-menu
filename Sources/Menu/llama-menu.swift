@@ -168,6 +168,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     private let clockOrigin = ContinuousClock.now
     #if MENU_TEST
     private var testTime: Double?
+    var testCheckingLoad: Bool { checkingLoad }
+    var testStoppingChat: Bool { primary.child?.stopping == true }
     func testPressureTick(at time: Double) {
         testTime = time
         sampleProtection()
@@ -1542,7 +1544,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             defer { checkingLoad = false }
             let response = await Self.verifyStartup(socket, at: endpoint)
             guard server.child === owned else { return }
-            if response == .ready { server.pastStartup = true }
+            if response == .veto { server.pastStartup = true }
             // The final read and signal below are synchronous on the menu actor.
             // Reject replies delayed by a busy main queue or a slow inventory.
             guard response == .loading, uptime - ticket.issued <= 1, server.loadSocket == socket, protectionEnabled,
@@ -1580,17 +1582,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
 
     // Never use a stale display row, a generic 503 or an unsuccessful
     // connection as authorization. Require the same exclusive socket on
-    // both sides of a new, public, credential-free health request.
-    nonisolated private static func verifyStartup(_ socket: Observation, at endpoint: Bind) async -> Health? {
+    // both sides of fresh public activity and health probes. A veto sticks
+    // even if a subsequent poll reports idle or loading again.
+    private enum StartupEvidence { case veto, loading }
+    nonisolated private static func verifyStartup(_ socket: Observation, at endpoint: Bind) async -> StartupEvidence? {
         let owner = socket.runtime
         func exclusive() -> Bool {
             let rows = Inventory.Snapshot.capture(owner: owner).observations
             return Inventory.ownsBind(endpoint, owner: owner, in: rows) &&
                 ObservationChoice(rows, owner: owner, ownedEndpoint: endpoint).selection?.observation == socket
         }
-        guard let url = socket.probeURL(owner: owner, ownedEndpoint: endpoint), exclusive(),
-              let (status, body) = try? await ProbeClient(baseURL: url, timeout: 0.75).startupResponse() else { return nil }
-        if status == 200 { return .ready }
+        guard let url = socket.probeURL(owner: owner, ownedEndpoint: endpoint), exclusive() else { return nil }
+        let client = ProbeClient(baseURL: url, timeout: 0.75)
+        guard let metrics = try? await client.startupMetrics() else { return nil }
+        guard MemoryProtection.confirmsIdle(metrics) else { return .veto }
+        guard exclusive(), let (status, body) = try? await client.startupResponse() else { return nil }
+        if status == 200 { return .veto }
         guard MemoryProtection.isLoading(status, body), exclusive() else { return nil }
         return .loading
     }
@@ -2032,6 +2039,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         // Sample even when the HTTP poll is still in flight. These bounded,
         // synchronous reads never publish an asynchronous result to a new child.
         let mac = readMacMemory()
+        protection.invalidateInterruptedWindows(mac.level, at: uptime)
         var memoryChanged = macMemory != mac
         macMemory = mac
         for server in [primary, embeddings] {

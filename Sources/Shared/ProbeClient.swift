@@ -305,6 +305,10 @@ final class ProbeClient: Sendable {
         }
     }
 
+    func startupMetrics() async throws -> Data {
+        try await exchange("metrics", bearer: nil, responseLimit: 64 * 1024)
+    }
+
     // A generic 503 (e.g. all slots busy) is not proof of model loading.
     // Return the bounded public health response without credentials or redirects.
     func startupResponse() async throws -> (Int, Data) {

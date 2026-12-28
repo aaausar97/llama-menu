@@ -24,7 +24,9 @@ When enabled, the app checks macOS memory pressure before replacing a server and
 
 During startup, the app samples once per second. Three continuous seconds of Critical pressure plus a final check can trigger one graceful stop of the newest verified app-owned load. A gap over 1.5 seconds or a non-Critical reading resets the countdown. The app requires a matching process birth identity, an exclusive listener and an explicit loading response. Missing evidence, generic HTTP errors, Warning, resident RAM (RSS) and system swap alone never trigger a stop. Ready, serving and external servers are not targets. A timeout does not force termination. Manual controls remain available after the stop attempt.
 
-This is best effort: the Mac can stall before a check runs, and builds without explicit loading evidence may only show a warning.
+The app checks `/metrics` without credentials for zero processing and queued requests, then confirms `/health` still says “Loading model” on the same listener. If startup metrics are unavailable, require a key, or conflict with loading, the app leaves the process alone. On those builds you may see only a warning during a load. Warning or unknown readings from a status refresh also interrupt both countdowns.
+
+This is best effort: the Mac can stall before a check runs, and the server can change state between the final check and the stop request.
 
 ## Checkout CLI
 

@@ -344,7 +344,9 @@ def profile_fixture(mode):
                 fixture.pop('LLAMA_MENU_REFRESH_TRACE', None)
                 fixture.pop('CAPTURE_BASELINE', None)
             if mode != 'profile-ui':
-                return subprocess.run([root / 'menu-observability', mode], env=fixture, timeout=35).returncode
+                # Wrong-role also exercises six independent guarded child lifecycles.
+                return subprocess.run([root / 'menu-observability', mode], env=fixture,
+                                      timeout=75 if mode == 'wrong-role' else 35).returncode
             trace_enabled = fixture.get('LLAMA_MENU_REFRESH_TRACE') == '1'
             baseline = fixture.get('CAPTURE_BASELINE') == '1'
             stderr_path = home / 'menu-stderr'

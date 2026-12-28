@@ -8,6 +8,16 @@ let args = Array(CommandLine.arguments.dropFirst())
 let model = args.first == "-m" ? URL(fileURLWithPath: args[1]).lastPathComponent : ""
 let embeddingModel = model.hasPrefix("nomic-embed-text-v1.5.")
 let embedded = args.contains("--embeddings")
+if embedded, let profile, FileManager.default.fileExists(atPath: profile + "/delay-stop") {
+    signal(SIGTERM, SIG_IGN)
+    DispatchQueue.global().async {
+        for _ in 0..<1000 {
+            if !FileManager.default.fileExists(atPath: profile + "/delay-stop") { break }
+            usleep(10_000)
+        }
+        exit(0)
+    }
+}
 let advertised = embeddingModel ? "fixture/embeddings:v1.5" : "fixture/chat:current"
 if let directory = env["SERVER_LOG_FIXTURE"] {
     func marker(_ name: String) -> Bool { FileManager.default.fileExists(atPath: directory + "/" + name) }

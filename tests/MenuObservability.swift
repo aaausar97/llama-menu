@@ -6,6 +6,12 @@ private final class FixtureMenu: AppDelegate {
     var failure: String?
     var ownedListener: Observation?
     var inventoryCalls = 0
+    var confirmations = 0
+    var allowReplacement = false
+    override func confirmSingleReplacement() -> Bool {
+        confirmations += 1
+        return allowReplacement
+    }
     var modelLaunches = 0
     var webOpens = 0
     var completedDetails = 0
@@ -364,8 +370,9 @@ struct MenuObservability {
             }
         }
         func compactGeometry(_ textView: NSTextView, _ popover: NSPopover, label: String,
-                             required: @autoclosure () -> [String], forbidden: [String] = [], capture: Bool = true) throws {
-            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+                             required: @autoclosure () -> [String], forbidden: [String] = [], capture: Bool = true,
+                             settled: Bool = false) throws {
+            if !settled { RunLoop.current.run(until: Date().addingTimeInterval(0.2)) }
             guard let clip = textView.enclosingScrollView?.contentView, clip.bounds.origin == .zero,
                   popover.isShown, popover.contentSize.width == 490 else {
                 throw Failure(message: "\(label): missing shown 490 pt dropdown at initial scroll position")
@@ -430,7 +437,7 @@ struct MenuObservability {
               choose("Chat + Embeddings", in: profile),
               let chat = popup("Chat Model"), let embed = popup("Embeddings Model"),
               choose("chat.gguf", in: chat), choose("nomic-embed-text-v1.5.Q4_K_M.gguf", in: embed),
-              let start = button("Start / Apply Pair"), start.isEnabled,
+              let start = button("Start Pair"), start.isEnabled,
               let readout = views(content, NSTextView.self).first,
               let chatStatus = views(content, NSTextField.self).first(where: { $0.stringValue.hasPrefix("Web chat:") })
         else { throw Failure(message: "settings has no usable single-server or combined profile controls") }
@@ -1046,12 +1053,25 @@ struct MenuObservability {
                                 forbidden: placeholders + ["stale", "not supported", "not available"], capture: false)
         }
         popover.close()
-        for (name, size) in [("Single Server", NSSize(width: 490, height: 454)), ("Chat + Embeddings", pairedSize)] {
+        for (name, size) in [("Single Server", NSSize(width: 490, height: 624)), ("Chat + Embeddings", pairedSize)] {
             shownPopover = nil
             guard choose(name, in: profile), app.sendAction(action, to: primary.target, from: primary),
                   wait({ shownPopover != nil }), shownPopover === popover, popover.contentSize == size else {
                 throw Failure(message: "\(name) did not restore the expected size \(size) on the reused dropdown: \(popover.contentSize)")
             }
+            let expected = name == "Single Server" ? ["Apply Single", "Stop Pair", "Stop Chat", "Stop Embeddings"] :
+                ["Start Pair", "Stop Pair", "Stop Chat", "Restart Chat", "Stop Embeddings", "Restart Embeddings"]
+            for view in [dropdownContent, content] {
+                view.layoutSubtreeIfNeeded()
+                for title in expected {
+                    guard let control = views(view, NSButton.self).first(where: { $0.title == title }),
+                          control.isEnabled, !control.isHiddenOrHasHiddenAncestor,
+                          control.visibleRect.width >= control.intrinsicContentSize.width - 1,
+                          control.visibleRect.height > 0 else { throw Failure(message: "\(name): clipped or missing \(title)") }
+                }
+            }
+            try compactGeometry(dropdownReadout, popover, label: "live pair under \(name)",
+                                required: chatLines + embedLines, capture: false)
             popover.close()
         }
 
@@ -1102,6 +1122,9 @@ struct MenuObservability {
                       popover.contentSize == NSSize(width: 490, height: 454) else {
                     throw Failure(message: "could not show single \(roleName) at stock size")
                 }
+                // Settle before sampling live RSS. Do not run another timer tick
+                // between reading the expected text and measuring its glyphs.
+                RunLoop.current.run(until: Date().addingTimeInterval(0.2))
                 var required = ["\(roleName) · Ready · 127.0.0.1:\(chatPort)", "Model: \(advertised)"] + requiredMetrics
                 if !captureBaseline {
                     let text = dropdownReadout.string
@@ -1118,7 +1141,7 @@ struct MenuObservability {
                 }
                 try compactGeometry(dropdownReadout, popover, label: "single \(roleName)",
                                     required: required,
-                                    forbidden: placeholders + [isChat ? "Embeddings ·" : "Chat ·"])
+                                    forbidden: placeholders + [isChat ? "Embeddings ·" : "Chat ·"], settled: true)
                 if checkStoppedTrace { try awaitViewport(.primary, .embeddings, .visible, decode: 4) }
                 popover.close()
                 done = false
@@ -1289,6 +1312,12 @@ struct MenuObservability {
             try require(logs().filter { $0.contains(" \(embedding) /v1/") && $0.hasSuffix("/v1/embeddings 200") }.count == 1,
                         "single Auto model did not make exactly one actual embeddings probe")
             print("PASS: HTTP-healthy generation rejection withheld readiness; single Auto embeddings verified its route and did not offer web chat")
+            defaults.set(true, forKey: "combinedProfile")
+            menu.updateMenu()
+            try require(item("Stop Chat")?.isEnabled != true && item("Stop Embeddings")?.isEnabled == true,
+                        "profile selection mislabeled single Embeddings as Chat")
+            try send("Stop Embeddings")
+            try require(wait { !menu.isRunning }, "named action missed single Embeddings")
             return
         }
         let chatGate = home.appending(path: "hold-chat-route")
@@ -1312,7 +1341,7 @@ struct MenuObservability {
         for (port, diagnostic) in [(chatPort, "different ports"), (env["COLLISION_PORT"]!, "occupied")] {
             defaults.set(port, forKey: "embeddingsPort")
             menu.updateMenu()
-            try send("Start / Apply Pair")
+            try send("Start Pair")
             try require(wait { menu.titles.contains(where: { $0.contains(diagnostic) }) },
                         "did not report pair preflight failure: \(diagnostic)")
             try require(!stopped(original) && ready(chatPort) && !stopped(env["COLLISION_PID"]!),
@@ -1320,7 +1349,7 @@ struct MenuObservability {
         }
         defaults.set(embedPort, forKey: "embeddingsPort")
         menu.updateMenu()
-        try send("Start / Apply Pair")
+        try send("Start Pair")
         try require(wait { pid(embedPort, embedding) != nil && ready(chatPort) } && !ready(embedPort) && !stopped(original),
                     "embedding load blocked ready chat or either child launched at the wrong address")
         let embedGate = home.appending(path: "hold-embed-route")
@@ -1335,6 +1364,7 @@ struct MenuObservability {
         try require(wait { ready(embedPort) && ready(chatPort) } && pid(embedPort, embedding) == firstEmbed,
                     "Refresh Chat did not recover embeddings on the original listener")
         try require(firstEmbed != original, "pair did not have distinct children")
+
         try copy(api, "http://127.0.0.1:\(chatPort)/v1")
         try copy(model, "fixture/chat:current")
         try copy("Copy Embeddings Endpoint (/v1)", "http://127.0.0.1:\(embedPort)/v1")
@@ -1373,7 +1403,7 @@ struct MenuObservability {
         try post(chatPort, embedPath, embedBody, expected: 501)
         try post(embedPort, chatPath, chatBody, expected: 501)
 
-        try send("Restart Server")
+        try send("Restart Chat")
         try require(wait { stopped(original) && ready(chatPort) && pid(chatPort, "chat.gguf") != original } &&
                     !stopped(firstEmbed) && ready(embedPort), "chat restart affected embeddings")
         let restartedChat = pid(chatPort, "chat.gguf")!
@@ -1432,13 +1462,13 @@ struct MenuObservability {
             try post(healthyPort, embeddings ? chatPath : embedPath, embeddings ? chatBody : embedBody, expected: 200)
             // Same-bind Restart requires the old child to still prove ownership
             // of the listener. With no socket, recover via explicit Stop/Start.
-            try send(embeddings ? "Restart Embeddings" : "Restart Server")
+            try send(embeddings ? "Restart Embeddings" : "Restart Chat")
             try require(wait { menu.titles.contains {
                 $0.contains("\(role) · endpoint 127.0.0.1:\(failedPort)") &&
                     $0.contains("could not be verified as an exclusive app-owned listener")
             } } && !stopped(failedPID) && !stopped(healthyPID), "\(role) lost-listener Restart did not fail closed")
-            try send(embeddings ? "Stop Embeddings" : "Stop Server")
-            let start = embeddings ? "Start Embeddings" : "Start Server"
+            try send(embeddings ? "Stop Embeddings" : "Stop Chat")
+            let start = embeddings ? "Start Embeddings" : "Start Chat"
             try require(wait { stopped(failedPID) && item(start)?.isEnabled == true }, "\(role) Stop did not reap child")
             try FileManager.default.removeItem(at: marker)
             try send(start)
@@ -1450,8 +1480,8 @@ struct MenuObservability {
         }
         let secondChat = try failAndRecover(embeddings: false, failedPID: restartedChat, healthyPID: restartedEmbed)
         let secondEmbed = try failAndRecover(embeddings: true, failedPID: restartedEmbed, healthyPID: secondChat)
-        try send("Stop Server")
-        try require(wait { stopped(secondChat) && !ready(chatPort) && item("Start Server")?.isEnabled == true } &&
+        try send("Stop Chat")
+        try require(wait { stopped(secondChat) && !ready(chatPort) && item("Start Chat")?.isEnabled == true } &&
                     ready(embedPort) && !stopped(secondEmbed),
                     "chat stop affected embeddings")
         let compactAfterChatStop = menu.makeDropdownMenu().items.prefix { !$0.isSeparatorItem }.map(\.title)
@@ -1459,11 +1489,11 @@ struct MenuObservability {
                     compactAfterChatStop.contains(where: { $0.hasPrefix("Embeddings · Ready") }) &&
                     !compactAfterChatStop.contains(where: { $0.hasPrefix("Generation:") || $0.hasPrefix("Generated:") }),
                     "compact dropdown showed phantom chat metrics after stopping chat with embeddings still running")
-        try send("Start Server")
+        try send("Start Chat")
         try require(wait { ready(chatPort) }, "chat did not restart beside live embeddings")
         let beforeOccupiedRestart = pid(chatPort, "chat.gguf")!
         try send("Stop Embeddings")
-        try require(wait { stopped(secondEmbed) && !ready(embedPort) && item("Start / Apply Pair")?.isEnabled == true } &&
+        try require(wait { stopped(secondEmbed) && !ready(embedPort) && item("Start Pair")?.isEnabled == true } &&
                     ready(chatPort) && !stopped(beforeOccupiedRestart),
                     "embeddings stop affected chat")
 
@@ -1471,7 +1501,7 @@ struct MenuObservability {
         let embedRequests = logs().filter { $0.contains(" \(embedding) ") }
         defaults.set(collisionPort, forKey: "embeddingsPort")
         menu.updateMenu()
-        try send("Restart Server")
+        try send("Restart Chat")
         try require(wait { stopped(beforeOccupiedRestart) && ready(chatPort) &&
                            pid(chatPort, "chat.gguf") != beforeOccupiedRestart },
                     "Chat restart was blocked by the stopped Embeddings role's occupied saved port")
@@ -1484,15 +1514,15 @@ struct MenuObservability {
 
         defaults.set(embedPort, forKey: "embeddingsPort")
         menu.updateMenu()
-        try send("Start / Apply Pair")
+        try send("Start Pair")
         try require(wait { ready(embedPort) && ready(chatPort) }, "pair did not recover after independent stops")
         let beforeMissingStart = pid(chatPort, "chat.gguf")!, retainedEmbed = pid(embedPort, embedding)!
-        try send("Stop Server")
-        try require(wait { stopped(beforeMissingStart) && item("Start Server")?.isEnabled == true },
+        try send("Stop Chat")
+        try require(wait { stopped(beforeMissingStart) && item("Start Chat")?.isEnabled == true },
                     "Chat did not stop before the individual start")
         defaults.set("missing-embeddings.gguf", forKey: "embeddingsModel")
         menu.updateMenu()
-        try send("Start Server")
+        try send("Start Chat")
         try require(wait { ready(chatPort) } && pid(chatPort, "chat.gguf") != beforeMissingStart &&
                     ready(embedPort) && pid(embedPort, embedding) == retainedEmbed && !stopped(retainedEmbed),
                     "missing saved Embeddings model blocked Chat start or disturbed running Embeddings")
@@ -1570,6 +1600,76 @@ struct MenuObservability {
                     wait { quit == true } && stopped(thirdChat) && stopped(rejectedEmbed) && !stopped(env["COLLISION_PID"]!),
                     "quit did not reap both owned children or touched the unrelated listener")
         print("PASS: equal ports and occupied/racing listener retained chat; isolated chat/embedding requests; exact copies, metrics, independent restart/stop, wrong-role errors and owned quit")
+        defaults.set(embedding, forKey: "embeddingsModel")
+        defaults.set(embedPort, forKey: "embeddingsPort")
+        func startBoth() throws -> (String, String) {
+            defaults.set(true, forKey: "combinedProfile")
+            menu.updateMenu()
+            try send("Start Pair")
+            try require(wait { ready(chatPort) && ready(embedPort) }, "pair failed to restart")
+            return (pid(chatPort, "chat.gguf")!, pid(embedPort, embedding)!)
+        }
+        let (chat, embed) = try startBoth()
+        try send("Stop Pair")
+        menu.startServer() // A restart during the stop must not spawn a replacement.
+        defaults.set(false, forKey: "combinedProfile")
+        menu.updateMenu()
+        try require(wait { stopped(chat) && stopped(embed) && item("Start Server")?.isEnabled == true }
+                    && !stopped(collisionPID), "pair stop then Single left a child or disturbed external listener")
+        let (nextChat, nextEmbed) = try startBoth()
+        try send("Stop Chat")
+        try require(wait { stopped(nextChat) && item("Stop Pair")?.isEnabled == true }, "partial pair not stoppable")
+        defaults.set(false, forKey: "combinedProfile")
+        menu.updateMenu()
+        try require(!stopped(nextEmbed) && ready(embedPort) && menu.makeDropdownMenu().items.contains {
+            $0.title.hasPrefix("Embeddings · Ready")
+        }, "Single hid or killed remaining role")
+        try send("Stop Pair")
+        try require(wait { stopped(nextEmbed) && item("Start Server")?.isEnabled == true }, "partial pair survived")
+        print("PASS: Stop Pair reaped both, then remaining Embeddings under Single; unrelated listener survived")
+        let (oldChat, oldEmbed) = try startBoth()
+        defaults.set(false, forKey: "combinedProfile")
+        menu.updateMenu()
+        try require(ready(chatPort) && ready(embedPort) && !stopped(oldChat) && !stopped(oldEmbed),
+                    "selection alone changed running pair")
+        try send("chat.gguf")
+        try require(wait { menu.confirmations == 1 } && !stopped(oldChat) && !stopped(oldEmbed),
+                    "model switch bypassed confirmation or Cancel disturbed pair")
+        menu.allowReplacement = true
+        try send("Apply Single")
+        try require(wait { stopped(oldChat) && stopped(oldEmbed) && ready(chatPort) && item("Stop Server") != nil }
+                    && menu.confirmations == 2 && !stopped(collisionPID), "confirmed Single did not replace exactly the pair")
+        try send("Stop Server")
+        try require(wait { !menu.isRunning }, "single failed to stop")
+        print("PASS: selecting Single and cancelling preserved both identities; explicit confirmation replaced both")
+        let delay = home.appending(path: "delay-stop")
+        try Data().write(to: delay)
+        let (fast, slow) = try startBoth()
+        defaults.set(false, forKey: "combinedProfile")
+        menu.updateMenu()
+        try send("Apply Single")
+        try require(wait { menu.titles.contains { $0.contains("Embeddings · Stop timed out") } }
+                    && stopped(fast) && !stopped(slow) && !menu.isRunning && !stopped(collisionPID),
+                    "partial stop did not identify survivor or started a replacement")
+        try FileManager.default.removeItem(at: delay)
+        try require(wait { menu.checkHealth(); return stopped(slow) && item("Start Server") != nil } && !menu.isRunning,
+                    "late exit left stale pair controls or restarted a child")
+        print("PASS: partial stop reported exact surviving role, cancelled replacement and verified late exit")
+        // Steal the wait for a fixture child only. ECHILD must not mean success.
+        try Data().write(to: delay)
+        defaults.set(true, forKey: "combinedProfile")
+        menu.updateMenu()
+        try send("Start Embeddings")
+        try require(wait { ready(embedPort) }, "ownership-loss fixture not ready")
+        let lost = pid_t(pid(embedPort, embedding)!)!
+        try FileManager.default.removeItem(at: delay)
+        var status: Int32 = 0
+        try require(Darwin.waitpid(lost, &status, 0) == lost, "fixture wait failed")
+        try send("Stop Pair")
+        let rows = menu.makeDropdownMenu().items.map(\.title)
+        try require(rows.contains { $0.contains("exit not verified") } && !rows.contains("Embeddings · Stopped")
+                    && !stopped(collisionPID), "lost wait falsely reported Stopped")
+        print("PASS: stolen wait revoked authority without claiming a verified exit")
     }
 
     @MainActor private static func runHostPort(_ env: [String: String]) throws {
@@ -1906,7 +2006,7 @@ struct MenuObservability {
         try wait("main run loop did not progress during continuous writes") { turns >= 5 }
         let tickSample = turns
         _ = try snapshot(single)
-        try send(item("Stop Server"), "Stop Server")
+        try send(item("Stop Chat"), "Stop Chat")
         try wait("stop could not reap the flooded child and retain history") {
             if menu.isRunning { return false }
             return try snapshot(single).hasSuffix("Server stopped.")
@@ -1914,14 +2014,14 @@ struct MenuObservability {
         let stopped = try snapshot(single)
 
         menu.launchEnvironment.env["LLAMA_SERVER_BIN"] = env["UNSPAWNABLE_SERVER"]!
-        try send(item("Start Server"), "Start Server")
+        try send(item("Start Chat"), "Start Chat")
         try wait("fixture did not reach failed spawn") {
             menu.makeMenu().items.contains { $0.title.contains("Cannot spawn") }
         }
         try require(try snapshot(single) == stopped, "failed spawn erased or relabeled ended history")
         menu.launchEnvironment.env["LLAMA_SERVER_BIN"] = env["LLAMA_SERVER_BIN"]!
         try mark("replacement")
-        try send(item("Start Server"), "Start Server")
+        try send(item("Start Chat"), "Start Chat")
         try wait("replacement did not get a fresh Chat history") {
             guard item(chat + "…") != nil, menu.modelLoaded else { return false }
             return try snapshot(chat) == "Server process started.\nModel loaded."
@@ -1938,7 +2038,7 @@ struct MenuObservability {
                     "late pipe output or replacement contaminated another history")
         let priorPID = menu.ownedListener?.runtime.pid
         try mark("restart")
-        try send(item("Restart Server"), "Restart Server")
+        try send(item("Restart Chat"), "Restart Chat")
         try wait("same-role Restart retained prior history or PID") {
             guard menu.modelLoaded, let pid = menu.ownedListener?.runtime.pid, pid != priorPID else { return false }
             return try snapshot(chat) == "Server process started.\nModel loading failed."

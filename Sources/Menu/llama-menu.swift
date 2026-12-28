@@ -131,6 +131,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         var retryRole = false
         var rows: [String] = []
         var error: String?
+        var exitUnverified = false
         var traceInFlight: Int?
         var traceDisplayedPoll: Int?
     }
@@ -182,6 +183,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     private var observation: MenuObservation { primary.observation }
     private var polling: Task<Void, Never>? { primary.polling }
     private var combined: Bool { preferences.bool(forKey: "combinedProfile") }
+    // Selection is next-launch intent. A retained, unchanged Chat child
+    // also belongs to the pair, even after its sibling exits.
+    private var pairedPrimary = false
+    private var livePair: Bool { pairedPrimary || embeddings.child != nil }
+    private var pairControls: Bool { combined || livePair }
     private var primaryPortTitle: String { combined ? "Chat Port" : "Server Port" }
     private var chatModel: String { preferences.string(forKey: "chatModel") ?? "" }
     private var embeddingsModel: String { preferences.string(forKey: "embeddingsModel") ?? "" }
@@ -290,6 +296,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     private var chatStatus: String? {
         guard let serverURL else { return "Web chat: no valid address configured" }
         if primary.plan?.role == .embeddings { return "Web chat: Embeddings only — no chat server" }
+        if child == nil, embeddings.child != nil { return "Web chat: Embeddings only — no chat server" }
         guard let child else { return "Web chat: \(serverURL) — configured address; no managed server" }
         // The managed Chat readout already shows the address used by Open Web Chat.
         if child.stopping { return nil }
@@ -306,7 +313,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     private func updateDropdown(_ surface: StatusSurface, chatStatus: String?) {
         var size = StatusSurface.compactSize
         // Keep both roles' compact measurement highlights visible without scrolling.
-        if combined { size.height = 494 }
+        if pairControls { size.height = combined ? 494 : 624 }
         if statusPopover.contentSize != size { statusPopover.contentSize = size }
         let capture = refreshTrace?.canCapturePresentation == true
         surface.update(from: makeMenu(compact: true, traceRows: capture), chatStatus: chatStatus, traceRows: capture)
@@ -380,7 +387,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                                           role: role, state: state, decode: decode, observation: phase))
         }
         if combined || primary.plan != nil || externalRows.isEmpty { read(primary, primaryRole, .primary) }
-        if combined || embeddings.child != nil || embeddings.error != nil {
+        if pairControls || embeddings.error != nil {
             read(embeddings, .embeddings, .secondary)
         }
         if !externalRows.isEmpty { read(primary, .external, .external) }
@@ -538,20 +545,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         }
         let inspectingExternal = !isRunning && !changing && externalStatus != nil
         let selection = inspectingExternal ? observation.choice.selection : nil
-        let showEmbeddings = combined || embeddings.child != nil || embeddings.error != nil
+        let showEmbeddings = (pairControls && primaryRole != .embeddings) || embeddings.child != nil || embeddings.error != nil
         if compact {
             func addDecode(_ value: Int, lane: RefreshTrace.Lane) {
                 let row = menu.addItem(withTitle: "\(Self.decodeLabel)\(value)", action: nil, keyEquivalent: "")
                 row.isEnabled = false
                 if traceRows { row.representedObject = TraceDecode(lane: lane, value: value) }
             }
-            if isRunning || combined {
+            if isRunning || pairControls {
                 addCompactRole(primaryRole ?? .chat, server: primary, metrics: metrics, add: addStatus) {
                     addDecode($0, lane: .primary)
                 }
                 if changing, !isRunning { addStatus("Checking endpoint...") }
             } else if externalStatus == nil {
-                addStatus(statusTitle == "○ Stopped" ? "Stopped" : statusTitle)
+                if !primary.exitUnverified { addStatus(statusTitle == "○ Stopped" ? "Stopped" : statusTitle) }
                 if let error = primary.error { addStatus(error) }
             }
             if showEmbeddings {
@@ -591,8 +598,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 if ownedCredential != nil && modelLoaded { addStatus("Auth: authenticated backend") }
                 if changing && !child.stopping { addStatus("Checking endpoint...") }
             } else {
-                addStatus(statusTitle)
-                if combined { addStatus("Chat · stopped") }
+                if statusTitle != "○ Stopped" || (!pairControls && !primary.exitUnverified) { addStatus(statusTitle) }
+                if pairControls && !primary.exitUnverified { addStatus("Chat · stopped") }
             }
             if let error = primary.error { addStatus(error) }
             for line in advancedMetrics ?? [] { addStatus(line) }
@@ -622,12 +629,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                     for line in measurementDisplay(embeddings.observation.metrics(), role: .embeddings) {
                         addStatus("Embeddings · \(line)")
                     }
-                } else if combined && embeddings.error == nil {
+                } else if pairControls && embeddings.error == nil {
                     addStatus("Embeddings · stopped")
                 }
             }
         }
-        if combined, let pairIssue { addStatus(pairIssue) }
+        if let pairIssue { addStatus(pairIssue) }
         menu.addItem(NSMenuItem.separator())
 
         // Model list with sizes
@@ -651,26 +658,43 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             menu.addItem(NSMenuItem.separator())
         }
 
-        // Server control
-        let ul = NSMenuItem(title: "Unload Model", action: #selector(unload), keyEquivalent: "u"); ul.target = self; menu.addItem(ul)
-        menu.addItem(NSMenuItem.separator())
-        let s = NSMenuItem(title: "Start Server", action: #selector(startServer), keyEquivalent: "s"); s.target = self; menu.addItem(s)
-        let x = NSMenuItem(title: "Stop Server", action: #selector(stopServer), keyEquivalent: "x"); x.target = self; menu.addItem(x)
-        let r = NSMenuItem(title: "Restart Server", action: #selector(restartServer), keyEquivalent: "r"); r.target = self; menu.addItem(r)
+        func control(_ title: String, _ action: Selector, _ enabled: Bool, key: String = "") {
+            let item = menu.addItem(withTitle: title, action: action, keyEquivalent: key)
+            item.target = self
+            item.isEnabled = !changing && enabled
+        }
+        let canStop = child?.stopping == false
+        if pairControls {
+            if combined {
+                control("Start Pair", #selector(startPair), true, key: "s")
+            } else {
+                control("Apply Single", #selector(applySingle), canLaunch, key: "s")
+            }
+            control("Stop Pair", #selector(stopServer), isRunning || embeddings.child != nil, key: "x")
+            if primaryRole == .embeddings {
+                // A Single Embeddings process still occupies the primary slot.
+                control("Stop Embeddings", #selector(stopEmbeddings), canStop)
+            } else {
+                control("Stop Chat", #selector(stopChat), canStop)
+                control("Stop Embeddings", #selector(stopEmbeddings), embeddings.child?.stopping == false)
+            }
+            if combined && primaryRole != .embeddings {
+                control("Start Chat", #selector(startServer), !isRunning)
+                control("Restart Chat", #selector(restartServer), canStop, key: "r")
+                control("Start Embeddings", #selector(startEmbeddings), embeddings.child == nil)
+                control("Restart Embeddings", #selector(restartEmbeddings), embeddings.child?.stopping == false)
+            }
+        } else {
+            control("Unload Model", #selector(unload), canStop, key: "u")
+            control("Start Server", #selector(startServer), canLaunch && !isRunning, key: "s")
+            control("Stop Server", #selector(stopServer), canStop, key: "x")
+            control("Restart Server", #selector(restartServer), canLaunch && isRunning, key: "r")
+        }
         menu.addItem(NSMenuItem.separator())
         let gateway = copyAssociation()
         addCopyItem(.apiEndpoint, gateway: gateway, to: menu)
         addCopyItem(.modelID, gateway: gateway, to: menu)
-        if combined || embeddings.child != nil {
-            func roleAction(_ title: String, _ action: Selector, enabled: Bool) {
-                let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
-                item.target = self
-                item.isEnabled = enabled
-            }
-            roleAction("Start / Apply Pair", #selector(startPair), enabled: combined && !changing)
-            roleAction("Start Embeddings", #selector(startEmbeddings), enabled: combined && !changing && embeddings.child == nil)
-            roleAction("Stop Embeddings", #selector(stopEmbeddings), enabled: !changing && embeddings.child?.stopping == false)
-            roleAction("Restart Embeddings", #selector(restartEmbeddings), enabled: combined && !changing && embeddings.child?.stopping == false)
+        if pairControls {
             addCopyItem(.apiEndpoint, gateway: nil, to: menu, forEmbeddings: true)
             addCopyItem(.modelID, gateway: nil, to: menu, forEmbeddings: true)
         }
@@ -679,10 +703,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         menu.addItem(withTitle: "Refresh Chat", action: #selector(refreshChat), keyEquivalent: "").target = self
         let q = NSMenuItem(title: "Quit", action: #selector(quitApp), keyEquivalent: "q"); q.target = self; menu.addItem(q)
 
-        s.isEnabled = (combined ? !changing : canLaunch) && !isRunning
-        x.isEnabled = !changing && child?.stopping == false
-        ul.isEnabled = x.isEnabled
-        r.isEnabled = (combined ? !changing && child?.stopping == false : canLaunch && isRunning)
         wl.isEnabled = primary.plan?.role != .embeddings && (!combined || modelLoaded) &&
             (ownedEndpoint ?? next?.endpoint)?.directURL != nil
         return menu
@@ -972,7 +992,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     private func editBindField(_ name: String, value: String, help: String, save: (String) throws -> Void) {
         let alert = NSAlert()
         alert.messageText = name
-        alert.informativeText = "\(help) \(combined ? "Use Start / Apply Pair to apply changes." : "Use Restart Server to apply changes to a running server.")"
+        alert.informativeText = "\(help) \(combined ? "Use Start Pair to apply changes." : "Use Restart Server to apply changes to a running server.")"
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
         field.stringValue = value
         alert.accessoryView = field
@@ -1060,6 +1080,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         else { launch(model: currentModel, flags: customFlags, applyPending: true) }
     }
 
+    @objc private func applySingle() {
+        guard !combined, livePair else { return }
+        launch(model: currentModel, flags: customFlags, applyPending: true)
+    }
+    @objc private func stopChat() {
+        guard primary.plan?.role == .chat else { return }
+        stop([primary]) { _ in }
+    }
     @objc private func startPair() { applyPair(nil) }
     @objc private func startEmbeddings() {
         if embeddings.child == nil { applyPair(.embeddings) }
@@ -1067,7 +1095,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     @objc private func restartEmbeddings() {
         if embeddings.child != nil { applyPair(.embeddings) }
     }
-    @objc private func stopEmbeddings() { stop(embeddings) { _ in } }
+    @objc private func stopEmbeddings() {
+        stop([primary.plan?.role == .embeddings ? primary : embeddings]) { _ in }
+    }
 
     private struct PreparedLaunch {
         let plan: LaunchPlan
@@ -1078,7 +1108,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     }
 
     private func applyPair(_ only: ServerRole?) {
-        guard combined, !changing else { return }
+        guard combined, !changing, only == nil || primary.plan?.role != .embeddings else { return }
         guard customFlags.isEmpty else {
             pairIssue = "Chat + Embeddings requires generated arguments. Clear Custom Flags or switch to Single Server."
             updateMenu()
@@ -1146,7 +1176,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                     let endpoint = prepared.plan.endpoint
                     if sibling.child?.running == true, let active = sibling.plan?.endpoint {
                         guard active.host == endpoint.host else {
-                            throw LaunchFailure("Use Start / Apply Pair to change the shared Host while both roles are running.")
+                            throw LaunchFailure("Use Start Pair to change the shared Host while both roles are running.")
                         }
                         guard active.port != endpoint.port else {
                             throw LaunchFailure("\(prepared.plan.role.title) · endpoint \(endpoint) is occupied by the other running role.")
@@ -1185,7 +1215,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         let plan = prepared.plan
         if !replaceUnchanged, server.child?.running == true, server.child?.stopping == false, server.error == nil,
            server.plan?.arguments == plan.arguments, server.plan?.executable == plan.executable,
-           server.plan?.credential?.value == plan.credential?.value { return }
+           server.plan?.credential?.value == plan.credential?.value {
+            if server === primary { pairedPrimary = true }
+            return
+        }
         if server.child != nil {
             let stopped = await withCheckedContinuation { continuation in
                 stopOwned(server) { continuation.resume(returning: $0) }
@@ -1234,6 +1267,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         }
     }
 
+    func confirmSingleReplacement() -> Bool {
+        let roles = [primary, embeddings].compactMap { $0.plan?.role.title }.joined(separator: " and ")
+        let alert = NSAlert()
+        alert.messageText = "Replace running pair with Single Server?"
+        alert.informativeText = "This stops the app-owned \(roles) before starting one server. Cancel keeps the current processes running."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Stop and Replace")
+        return runAlert(alert) == .alertSecondButtonReturn
+    }
+
     private func checkAndStart(_ prepared: PreparedLaunch) {
         // Keep the current child's observation alive while checking its replacement.
         let plan = prepared.plan
@@ -1244,9 +1287,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         changing = true
         updateMenu()
         preflight = Task { [self] in
-            let sameBind = child != nil && plan.endpoint == ownedEndpoint
+            let owner = [primary, embeddings].first { $0.plan?.endpoint == plan.endpoint }?.child
             let problem: String?
-            if sameBind, let child {
+            if let child = owner {
                 // A bind here would collide with our own child. Exempt only an
                 // observed exact owned bind without a competing listener.
                 let exclusive = await observesOwnedBind(child.pid, at: plan.endpoint)
@@ -1275,13 +1318,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 sa("Not starting", "Endpoint \(plan.endpoint) \(problem).\(retained)")
                 return
             }
-            if child != nil {
-                stop { [weak self] stopped in
+            if livePair {
+                changing = true
+                let confirmed = confirmSingleReplacement()
+                changing = false
+                guard confirmed, !combined else { updateMenu(); return }
+            }
+            if child != nil || livePair {
+                stop([primary, embeddings]) { [weak self] stopped in
                     if stopped { self?.checkAndStart(prepared) }
                 }
                 return
             }
-            if sameBind {
+            if owner != nil {
                 // The owner exited while its sockets were being inspected.
                 checkAndStart(prepared)
                 return
@@ -1307,6 +1356,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         server.log = ("Server Log · \(profile) (\(prepared.plan.role.title))", history)
         cancelPolling(server)
         server.child = owned
+        server.exitUnverified = false
         server.memoryIdentity = memory?.runtime
         server.rss = memory?.rss
         server.plan = prepared.plan
@@ -1315,6 +1365,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         server.proof = nil
         if server === primary {
             blockedEndpoint = nil
+            pairedPrimary = prepared.paired
             appliedSettings = prepared.settings
             currentModel = prepared.model
             customFlags = prepared.flags
@@ -1345,34 +1396,48 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
 
     private func clearChild(_ server: Managed, error: String? = nil) {
         cancelPolling(server)
+        server.exitUnverified = server.child?.reaped == false
+        let role = server.plan?.role.title ?? "Server"
         server.child = nil
         server.plan = nil
         server.proof = nil
-        server.error = error
-        if server === primary { appliedSettings = nil }
+        server.error = server.exitUnverified ? "\(role) · Ownership lost; exit not verified" : error
+        if server === primary { appliedSettings = nil; pairedPrimary = false }
         updateMenu()
     }
 
-    private func stop(_ server: Managed? = nil, completion: @escaping (Bool) -> Void) {
+    private func stop(_ servers: [Managed], completion: @escaping (Bool) -> Void) {
         guard !changing else { completion(false); return }
         changing = true
-        stopOwned(server ?? primary) { [self] stopped in
-            changing = false
-            updateMenu()
-            completion(stopped)
+        pairIssue = nil
+        var pending = servers.count
+        var complete = true
+        for server in servers {
+            stopOwned(server) { [self] stopped in
+                complete = complete && stopped
+                pending -= 1
+                guard pending == 0 else { return }
+                changing = false
+                updateMenu()
+                completion(complete)
+            }
         }
     }
 
     private func stopOwned(_ server: Managed, completion: @escaping (Bool) -> Void) {
         guard let owned = server.child else { completion(true); return }
+        let role = server.plan?.role.title ?? "Server"
+        func finish() {
+            clearChild(server)
+            completion(owned.reaped)
+        }
         if !owned.stopping {
             do { try owned.requestStop() }
             catch {
                 if !owned.running {
-                    clearChild(server)
-                    completion(owned.reaped)
+                    finish()
                 } else {
-                    server.error = "Cannot stop owned server"
+                    server.error = "\(role) · Cannot stop owned server"
                     completion(false)
                 }
                 return
@@ -1384,10 +1449,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         @MainActor func waitForExit() {
             guard server.child === owned else { completion(false); return }
             if !owned.running {
-                clearChild(server)
-                completion(owned.reaped)
+                finish()
             } else if DispatchTime.now() >= deadline {
-                server.error = "Stop timed out; server is still stopping"
+                server.error = "\(role) · Stop timed out; server is still stopping"
                 completion(false)
             } else {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { waitForExit() }
@@ -1396,7 +1460,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         DispatchQueue.main.async { waitForExit() }
     }
 
-    @objc func stopServer() { stop { _ in } }
+    @objc func stopServer() { stop([primary, embeddings]) { _ in } }
     @objc func unload() { stopServer() }
     @objc func openWeb() {
         if primary.plan?.role != .embeddings, (!combined || modelLoaded),
@@ -1415,25 +1479,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     func prepareToQuit(reply: @escaping (Bool) -> Void) -> NSApplication.TerminateReply {
         preflight?.cancel()
         if preflight != nil { preflight = nil; changing = false }
+        guard !changing else { return .terminateCancel }
         let owned = [primary, embeddings].filter { $0.child != nil }
         if owned.isEmpty {
             cancelPolling(primary)
             return .terminateNow
         }
-        guard !changing else { return .terminateCancel }
-        changing = true
-        var pending = owned.count, complete = true
-        for server in owned {
-            stopOwned(server) { [self] stopped in
-                pending -= 1
-                complete = complete && stopped
-                if pending == 0 {
-                    DispatchQueue.main.async {
-                        self.changing = false
-                        reply(complete)
-                    }
-                }
-            }
+        stop(owned) { complete in
+            DispatchQueue.main.async { reply(complete) }
         }
         return .terminateLater
     }
@@ -1563,7 +1616,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     private func addCompactRole(_ role: ServerRole, server: Managed, metrics: MenuObservation.Readout,
                                 add: (String) -> Void, decode: (Int) -> Void) {
         guard let child = server.child, let plan = server.plan else {
-            add("\(role.title) · Stopped")
+            if !server.exitUnverified { add("\(role.title) · Stopped") }
             if let error = server.error { add(error) }
             return
         }
@@ -1774,7 +1827,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             }
             if let owned = server.child, owned.stopping {
                 traceSkip(server, origin: origin, state: .stopping)
-                if !changing && !owned.running { clearChild(server) }
+                if !changing && !owned.running {
+                    clearChild(server)
+                }
                 continue
             }
             guard !changing || server.child != nil else {
@@ -2255,11 +2310,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 return row
             }
             let refresh = actionRow(["Refresh Server", "Refresh Chat", "Open Web Chat"])
-            let server = actionRow(["Start Server", "Stop Server", "Restart Server", "Unload Model"])
+            let server = actionRow(["Start Server", "Stop Server", "Restart Server", "Unload Model",
+                                    "Start Pair", "Apply Single", "Stop Pair", "Start Chat", "Stop Chat", "Restart Chat"])
             let footer = actionRow([CopyKind.apiEndpoint.title, CopyKind.modelID.title, "Quit"])
-            let pairs = actionRow(isInspection
-                ? ["Start / Apply Pair", "Start Embeddings", "Stop Embeddings", "Restart Embeddings"]
-                : ["Start / Apply Pair", "Stop Embeddings"])
+            let pairs = actionRow(["Start Embeddings", "Stop Embeddings", "Restart Embeddings"])
             let embeddingsCopies = actionRow(["Copy Embeddings Endpoint (/v1)", "Copy Embeddings Model ID"])
             pairActions = pairs
             pairCopies = embeddingsCopies
@@ -2442,13 +2496,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         private func updateProfile() {
             guard let target else { return }
             let combined = target.combined
-            let showSecondary = combined || target.embeddings.child != nil
-            pairActions?.isHidden = !showSecondary
-            pairCopies?.isHidden = !showSecondary
+            pairActions?.isHidden = !target.pairControls
+            pairCopies?.isHidden = !target.pairControls
             for view in modelViews { view.isHidden = combined }
-            for button in actionButtons where button.title == "Start / Apply Pair" ||
-                button.title == "Start Embeddings" || button.title == "Restart Embeddings" {
-                button.isHidden = !combined
+            for button in actionButtons {
+                let unavailable = actionItem(named: button.title) == nil
+                let redundant = (button.title == "Start Chat" && target.isRunning) ||
+                    (button.title == "Restart Chat" && !target.isRunning)
+                button.isHidden = unavailable || redundant
             }
             guard panel != nil else { return }
             singleRoleRow?.isHidden = combined

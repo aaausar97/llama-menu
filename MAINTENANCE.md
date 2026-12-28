@@ -41,7 +41,7 @@ Keep the newest five dated entries here. See the [README](README.md) for no-inst
 
 ## Ongoing launch and verification guidance
 
-- Individual Start and Restart check only the requested role’s model and listener. Configured ports must differ, and a running sibling’s actual endpoint is protected. **Start / Apply Pair** checks both before replacing either. Saved settings do not change live listeners until applied.
+- Individual Start and Restart check only the requested role’s model and listener. Configured ports must differ, and a running sibling’s actual endpoint is protected. **Start Pair** checks both before replacing either. Saved settings do not change live listeners until applied.
 - **Chat + Embeddings** has independently editable and resettable **Chat Port** (`11434`) and **Embeddings Port** (`8081`). Existing explicit port preferences are reused; Single Server keeps **Server Port**.
 - Generated GUI and CLI launches support explicit roles and Auto Nomic detection. Owned readiness proves the actual role once per verified listener; authentication and live metrics remain separate. The one-token Chat probe accepts a typed assistant reply with an empty string, but not untyped content, wrong roles or payloads, or error envelopes. Generated launches use native request-aware idle sleep.
 - The default pair fixture checks actual spawn arguments and copy actions with injected listener and probe results and no sockets on the default ports. The override fixture uses dynamic loopback sockets to check authenticated readiness, exact copies, and metrics. Scratch fixture and bundle checks do not substitute for live or packaged acceptance.

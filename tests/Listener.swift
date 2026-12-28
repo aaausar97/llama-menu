@@ -14,28 +14,45 @@ if URL(fileURLWithPath: CommandLine.arguments[0]).lastPathComponent == "controll
     try JSONEncoder().encode(args).write(to: log, options: .atomic)
     dispatchMain() // Record real spawn arguments, without opening any socket.
 }
-if CommandLine.arguments.dropFirst().first == "-m" {
-    let fd = socket(AF_INET, SOCK_STREAM, 0)
-    if env["MENU_DIRECT_HOST"] != nil || profile != nil {
-        // A replacement binds the same exact address after the old child exits,
-        // even when its completed HTTP requests have left TIME_WAIT sockets.
-        var reuse: Int32 = 1
-        precondition(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout.size(ofValue: reuse))) == 0)
+if args.first == "-m" {
+    let host = args.firstIndex(of: "--host").map { args[$0 + 1] } ?? "127.0.0.1"
+    let port = args.firstIndex(of: "--port").map { UInt16(args[$0 + 1])! } ?? 0
+    if let expected = env["LLAMA_SERVER_HOST"] { precondition(host == expected) }
+    let hostPort = env["HOST_PORT_FIXTURE"]
+    if let hostPort {
+        // Record attempted spawns even if they lose the bind.
+        let log = URL(fileURLWithPath: hostPort).appending(path: "\(getpid()).argv")
+        try JSONEncoder().encode(args).write(to: log, options: .atomic)
     }
-    var address = sockaddr_in()
-    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-    address.sin_family = sa_family_t(AF_INET)
-    address.sin_addr.s_addr = inet_addr("127.0.0.1")
-    if args.contains("--host"), args.contains("--port") {
-        let arguments = CommandLine.arguments
-        let host = arguments[arguments.firstIndex(of: "--host")! + 1]
-        if let expected = env["LLAMA_SERVER_HOST"] { precondition(host == expected) }
+    let v6 = host.contains(":")
+    let fd = socket(v6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0)
+    precondition(fd >= 0)
+    var enabled: Int32 = 1
+    if env["MENU_DIRECT_HOST"] != nil || profile != nil || hostPort != nil {
+        // A replacement can bind despite its predecessor's TIME_WAIT sockets.
+        precondition(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &enabled, socklen_t(MemoryLayout<Int32>.size)) == 0)
+    }
+    func bindAddress<T>(_ address: inout T) -> Int32 {
+        withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<T>.size)) }
+        }
+    }
+    let result: Int32
+    if v6 {
+        precondition(setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &enabled, socklen_t(MemoryLayout<Int32>.size)) == 0)
+        var address = sockaddr_in6()
+        address.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        address.sin6_family = sa_family_t(AF_INET6)
+        address.sin6_port = port.bigEndian
+        precondition(inet_pton(AF_INET6, host, &address.sin6_addr) == 1)
+        result = bindAddress(&address)
+    } else {
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = port.bigEndian
         precondition(inet_pton(AF_INET, host, &address.sin_addr) == 1)
-        address.sin_port = UInt16(arguments[arguments.firstIndex(of: "--port")! + 1])!.bigEndian
-    }
-    let size = socklen_t(address.sin_len)
-    let result = withUnsafeMutablePointer(to: &address) {
-        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, size) }
+        result = bindAddress(&address)
     }
     guard result == 0 else { exit(1) }
     precondition(listen(fd, 10) == 0)
@@ -72,7 +89,8 @@ for fd in descriptors {
                     remaining -= count
                 }
             }
-            if let marker = env["CLOSE_AFTER"], FileManager.default.fileExists(atPath: marker) {
+            let marker = env["CLOSE_AFTER"] ?? profile.map { $0 + (embeddingModel ? "/close-embed" : "/close-chat") }
+            if let marker, FileManager.default.fileExists(atPath: marker) {
                 close(duplicate)
                 close(fd)
                 return

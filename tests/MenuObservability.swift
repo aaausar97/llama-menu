@@ -85,6 +85,45 @@ private final class FixtureMenu: AppDelegate {
 
 private struct Failure: Error { let message: String }
 
+@MainActor
+private func editBindControl(_ control: NSButton?, label: String, from original: String, to value: String,
+                             in panel: NSWindow, rejection: String? = nil) throws {
+    guard let control, control.isEnabled else { throw Failure(message: "missing accessible Edit \(label) action") }
+    func views<T: NSView>(_ view: NSView, _ type: T.Type) -> [T] {
+        (view as? T).map { [$0] } ?? view.subviews.flatMap { views($0, type) }
+    }
+    let app = NSApplication.shared
+    var submitted = false, rejected = false
+    let deadline = ContinuousClock.now + .seconds(2)
+    let timer = Timer(timeInterval: 0.05, repeats: true) { _ in
+        MainActor.assumeIsolated {
+            if ContinuousClock.now >= deadline { app.abortModal(); return }
+            guard let view = app.modalWindow?.contentView else { return }
+            let fields = views(view, NSTextField.self)
+            let buttons = views(view, NSButton.self)
+            if submitted {
+                guard let rejection, !rejected, fields.contains(where: { $0.stringValue.contains(rejection) }),
+                      let cancel = buttons.first(where: { $0.title == "Cancel" }) else { return }
+                rejected = true
+                cancel.performClick(nil)
+            } else {
+                guard fields.contains(where: { $0.stringValue == label }),
+                      let field = fields.first(where: { $0.isEditable }), field.stringValue == original,
+                      let save = buttons.first(where: { $0.title == "Save" }) else { return }
+                field.stringValue = value
+                submitted = true
+                save.performClick(nil)
+            }
+        }
+    }
+    RunLoop.main.add(timer, forMode: .modalPanel)
+    control.performClick(nil)
+    timer.invalidate()
+    guard submitted && rejected == (rejection != nil) && panel.isVisible else {
+        throw Failure(message: "\(label) editor did not \(rejection == nil ? "save \(value)" : "reject \(value)") on the same panel")
+    }
+}
+
 @main
 struct MenuObservability {
     @MainActor static func main() {
@@ -274,31 +313,7 @@ struct MenuObservability {
             try checkPorts(chat, embed, in: next)
         }
         func edit(_ label: String, from original: String, to value: String) throws {
-            guard let control = button("Edit \(label)"), control.isEnabled else {
-                throw Failure(message: "missing accessible Edit \(label) action")
-            }
-            var saved = false
-            let deadline = ContinuousClock.now + .seconds(2)
-            let timer = Timer(timeInterval: 0.05, repeats: true) { _ in
-                MainActor.assumeIsolated {
-                    if ContinuousClock.now >= deadline { app.abortModal(); return }
-                    guard let view = app.modalWindow?.contentView,
-                          let field = views(view, NSTextField.self).first(where: { $0.isEditable }),
-                          let save = views(view, NSButton.self).first(where: { $0.title == "Save" }) else { return }
-                    guard field.stringValue == original,
-                          views(view, NSTextField.self).contains(where: { $0.stringValue == label }) else {
-                        app.abortModal()
-                        return
-                    }
-                    field.stringValue = value
-                    saved = true
-                    save.performClick(nil)
-                }
-            }
-            RunLoop.main.add(timer, forMode: .modalPanel)
-            control.performClick(nil)
-            timer.invalidate()
-            guard saved && panel.isVisible else { throw Failure(message: "\(label) dialog did not show or save the expected value") }
+            try editBindControl(button("Edit \(label)"), label: label, from: original, to: value, in: panel)
         }
         func reset(_ label: String) throws {
             guard let control = button("Reset \(label)"), control.isEnabled else {
@@ -441,22 +456,29 @@ struct MenuObservability {
         let b8500After = try fixtureText("embeddings-b8500-after.prom")
         let b13735Modern = try fixtureText("embeddings-b13735-metrics-3.prom")
         let compactStarting = "Chat · Starting · 127.0.0.1:\(chatPort)"
-        try Data("""
-            llamacpp:prompt_tokens_total 23
-            llamacpp:tokens_predicted_total 17
-            llamacpp:predicted_tokens_seconds 19
-            llamacpp:prompt_tokens_seconds 64
-            llamacpp:n_decode_total 31
-            llamacpp:requests_processing 0
-            llamacpp:requests_deferred 2
-            """.utf8).write(to: home.appending(path: "chat-metrics"))
+        func writeChatMetrics(decode: Int) throws {
+            try Data("""
+                llamacpp:prompt_tokens_total 23
+                llamacpp:tokens_predicted_total 17
+                llamacpp:predicted_tokens_seconds 19
+                llamacpp:prompt_tokens_seconds 64
+                llamacpp:n_decode_total \(decode)
+                llamacpp:requests_processing 0
+                llamacpp:requests_deferred 2
+                """.utf8).write(to: home.appending(path: "chat-metrics"), options: .atomic)
+        }
+        try writeChatMetrics(decode: 31)
         func writeEmbeddingsMetrics(_ text: String) throws {
             try Data(text.utf8).write(to: metricPath, options: .atomic)
         }
         var shownPopover: NSPopover?
+        var shows = 0
         let observer = NotificationCenter.default.addObserver(forName: NSPopover.didShowNotification,
                                                                object: nil, queue: nil) { notification in
-            MainActor.assumeIsolated { shownPopover = notification.object as? NSPopover }
+            MainActor.assumeIsolated {
+                shownPopover = notification.object as? NSPopover
+                shows += 1
+            }
         }
         defer { NotificationCenter.default.removeObserver(observer) }
         guard let primary = menu.statusItem.button, let statusView = primary.superview,
@@ -526,33 +548,39 @@ struct MenuObservability {
             _ = try traceLog.seekToEnd()
         }
         let (popover, dropdownContent, dropdownReadout) = try showCompact()
-        let chatLines = ["Chat · Ready · 127.0.0.1:\(chatPort)", "Model: fixture/chat:current",
-                         "Generation: 19 tok/s · Input: 64 tok/s", "Generated: 17 tokens · Input tokens: 23 tokens",
-                         "Backend Decode Calls: 31", "Processing: 0 · Queued: 2"]
+        let openCount = shows
+        let chatBase = ["Chat · Ready · 127.0.0.1:\(chatPort)", "Model: fixture/chat:current",
+                        "Generation: 19 tok/s · Input: 64 tok/s", "Generated: 17 tokens · Input tokens: 23 tokens",
+                        "Processing: 0 · Queued: 2"]
         let embedLines = ["Embeddings · Ready · 127.0.0.1:\(embedPort)", "Model: fixture/embeddings:v1.5"]
         let placeholders = ["not reported", "Generation: n/a", "Completed requests", "PID:"]
-        func paired(_ label: String, decode: Int, input: [String] = []) throws {
-            guard shownPopover === popover, popover.contentViewController?.view === dropdownContent,
+        func paired(_ label: String, chatDecode: Int, embedDecode: Int, input: [String] = []) throws {
+            guard shows == openCount, shownPopover === popover, popover.contentViewController?.view === dropdownContent,
                   views(dropdownContent, NSTextView.self).first === dropdownReadout else {
-                throw Failure(message: "\(label): open dropdown view identity changed")
+                throw Failure(message: "\(label): dropdown reopened or changed views")
             }
+            let chatLine = "Backend Decode Calls: \(chatDecode)"
+            let embedLine = "Backend Decode Calls: \(embedDecode)"
             try compactGeometry(dropdownReadout, popover, label: label,
-                                required: chatLines + embedLines + ["Backend Decode Calls: \(decode)"] + input,
+                                required: chatBase + embedLines + [chatLine, embedLine] + input,
                                 forbidden: placeholders)
             if !captureBaseline {
                 let text = dropdownReadout.string
-                guard let chat = text.range(of: chatLines[0]), let embed = text.range(of: embedLines[0]),
+                func decodeRows(_ section: Substring) -> [String] {
+                    section.split(separator: "\n").map(String.init).filter { $0.hasPrefix("Backend Decode Calls:") }
+                }
+                guard let chat = text.range(of: chatBase[0]), let embed = text.range(of: embedLines[0]),
                       chat.lowerBound < embed.lowerBound,
-                      text[..<embed.lowerBound].contains("Backend Decode Calls: 31"),
-                      text[embed.lowerBound...].contains("Backend Decode Calls: \(decode)") else {
-                    throw Failure(message: "\(label): measurements not grouped under their role")
+                      decodeRows(text[chat.lowerBound..<embed.lowerBound]) == [chatLine],
+                      decodeRows(text[embed.lowerBound...]) == [embedLine] else {
+                    throw Failure(message: "\(label): expected only Chat \(chatDecode) and Embeddings \(embedDecode) in their respective sections:\n\(text)")
                 }
                 if input.isEmpty && text[embed.lowerBound...].contains("Input") {
                     throw Failure(message: "\(label): legacy embeddings input zeros were not suppressed")
                 }
             }
         }
-        try paired("initial paired b8500", decode: 0)
+        try paired("initial paired b8500", chatDecode: 31, embedDecode: 0)
         try awaitViewport(.secondary, .embeddings, .visible, decode: 0)
 
         func automatic(_ text: String, in readout: NSTextView) throws {
@@ -577,15 +605,21 @@ struct MenuObservability {
         }
         let beforeAutomatic = try requests().count
         // No refresh calls or actions between this write and the second automatic update.
+        try writeChatMetrics(decode: 37)
         try writeEmbeddingsMetrics(b8500After)
+        try automatic(captureBaseline ? "Chat · Backend decode calls: 37" : "Backend Decode Calls: 37\n", in: dropdownReadout)
         try automatic(captureBaseline ? "Embeddings · Backend decode calls: 3" : "Backend Decode Calls: 3\n", in: dropdownReadout)
-        try paired("first automatic paired b8500", decode: 3)
+        try paired("first automatic paired b8500", chatDecode: 37, embedDecode: 3)
         try awaitViewport(.secondary, .embeddings, .visible, decode: 3)
         let modernWithDistinctDecode = b13735Modern.replacingOccurrences(
             of: "llamacpp:n_decode_total 3", with: "llamacpp:n_decode_total 4")
+        try writeChatMetrics(decode: 42)
         try writeEmbeddingsMetrics(modernWithDistinctDecode)
+        try automatic(captureBaseline ? "Chat · Backend decode calls: 42" : "Backend Decode Calls: 42\n", in: dropdownReadout)
         try automatic(captureBaseline ? "Embeddings · Backend decode calls: 4" : "Backend Decode Calls: 4\n", in: dropdownReadout)
-        try paired("second automatic paired modern", decode: 4, input: ["Input: 1354 tok/s", "Input tokens: 34 tokens"])
+        try paired("second automatic paired modern", chatDecode: 42, embedDecode: 4,
+                   input: ["Input: 1354 tok/s", "Input tokens: 34 tokens"])
+        let chatLines = chatBase + ["Backend Decode Calls: 42"]
         try awaitViewport(.secondary, .embeddings, .visible, decode: 4)
         if !captureBaseline {
             let delta = Dictionary(try requests().dropFirst(beforeAutomatic).map { ($0, 1) }, uniquingKeysWith: +)
@@ -605,7 +639,7 @@ struct MenuObservability {
                 throw Failure(message: "no real compact viewport to clip")
             }
             let original = clip.bounds
-            let row = (range: (dropdownReadout.string as NSString).range(of: "Backend Decode Calls: 31"), value: 31)
+            let row = (range: (dropdownReadout.string as NSString).range(of: "Backend Decode Calls: 42"), value: 42)
             do {
                 defer { clip.bounds = original }
                 // Test only: move the viewport edge through the first decode line;
@@ -964,8 +998,7 @@ struct MenuObservability {
         print("PASS: transient chat and embeddings evidence retried via explicit refresh on the same listeners; periodic poll and successful cache did not replay inference")
         let chatBody = #"{"model":"fixture/chat:current","messages":[{"role":"user","content":"fixture request"}]}"#
         let embedBody = #"{"model":"fixture/embeddings:v1.5","input":"fixture request"}"#
-        for (port, path, body, expected) in [(chatPort, chatPath, chatBody, 200), (embedPort, embedPath, embedBody, 200),
-                                             (chatPort, embedPath, embedBody, 501), (embedPort, chatPath, chatBody, 501)] {
+        func post(_ port: String, _ path: String, _ body: String, expected: Int) throws {
             var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/\(path)")!, timeoutInterval: 2)
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -975,14 +1008,88 @@ struct MenuObservability {
             Task { status = (try? await client.data(for: request).1 as? HTTPURLResponse)?.statusCode ?? 0 }
             try require(wait { status != nil } && status == expected, "wrong route isolation on \(port)/v1/\(path): \(status ?? 0)")
         }
+        try post(chatPort, chatPath, chatBody, expected: 200)
+        try post(embedPort, embedPath, embedBody, expected: 200)
+        try post(chatPort, embedPath, embedBody, expected: 501)
+        try post(embedPort, chatPath, chatBody, expected: 501)
+
         try send("Restart Server")
         try require(wait { stopped(original) && ready(chatPort) && pid(chatPort, "chat.gguf") != original } &&
                     !stopped(firstEmbed) && ready(embedPort), "chat restart affected embeddings")
-        let secondChat = pid(chatPort, "chat.gguf")!
+        let restartedChat = pid(chatPort, "chat.gguf")!
         try send("Restart Embeddings")
         try require(wait { stopped(firstEmbed) && ready(embedPort) && pid(embedPort, embedding) != firstEmbed } &&
-                    !stopped(secondChat) && ready(chatPort), "embeddings restart affected chat")
-        let secondEmbed = pid(embedPort, embedding)!
+                    !stopped(restartedChat) && ready(chatPort), "embeddings restart affected chat")
+        let restartedEmbed = pid(embedPort, embedding)!
+
+        // Close each actual listener without killing the child. The sibling
+        // must serve its own route, publish a fresh sample and keep its copies.
+        func failAndRecover(embeddings: Bool, failedPID: String, healthyPID: String) throws -> String {
+            let role = embeddings ? "Embeddings" : "Chat"
+            let failedPort = embeddings ? embedPort : chatPort
+            let healthyPort = embeddings ? chatPort : embedPort
+            let failedFile = embeddings ? embedding : "chat.gguf"
+            let healthyFile = embeddings ? "chat.gguf" : embedding
+            let embedAPI = "Copy Embeddings Endpoint (/v1)", embedModel = "Copy Embeddings Model ID"
+            let failedCopies = embeddings ? [embedAPI, embedModel] : [api, model]
+            let retained = failedCopies.map { item($0)! }
+            try require(retained.allSatisfy(\.isEnabled), "\(role) had no proven copies before disconnect")
+            let marker = home.appending(path: embeddings ? "close-embed" : "close-chat")
+            try Data().write(to: marker)
+            defer { try? FileManager.default.removeItem(at: marker) }
+            let client = ProbeClient(baseURL: URL(string: "http://127.0.0.1:\(failedPort)")!)
+            var observed: Health?
+            Task {
+                // The first request triggers the fixture close (or finds it
+                // already closed); the next must fail to connect.
+                _ = await client.health()
+                observed = await client.health()
+            }
+            try require(wait { observed != nil } && observed == .failed(.refused),
+                        "\(role) endpoint did not refuse a real connection: \(String(describing: observed))")
+            let newTotal = embeddings ? "53" : "97"
+            try Data(newTotal.utf8).write(to: home.appending(path: embeddings ? "chat-metrics" : "embed-metrics"), options: .atomic)
+            try send("Refresh Server")
+            try require(wait {
+                failedCopies.allSatisfy { item($0)?.isEnabled == false } &&
+                    menu.titles.contains(embeddings
+                        ? "Embeddings · \(embedding) · This app PID: \(failedPID) · 127.0.0.1:\(failedPort) — checking readiness"
+                        : "Chat · 127.0.0.1:\(failedPort) — checking readiness") &&
+                    (embeddings ? menu.measurements.contains("Prompt total: 53 tokens") :
+                        menu.titles.contains("Embeddings · Input tokens: 97 tokens"))
+            } && !ready(failedPort) && ready(healthyPort) && !stopped(failedPID) &&
+                !stopped(healthyPID) && pid(healthyPort, healthyFile) == healthyPID,
+                "\(role) refusal kept a stale ready/copy or prevented a fresh healthy sibling sample")
+            let compact = menu.makeDropdownMenu().items.prefix { !$0.isSeparatorItem }.map(\.title)
+            try require(compact.contains("\(role) · Starting · 127.0.0.1:\(failedPort)") &&
+                        !compact.contains(where: { $0.hasPrefix("\(role) · Ready") }),
+                        "\(role) refusal retained a ready compact readout")
+            let before = copied.count
+            for stale in retained { app.sendAction(stale.action!, to: stale.target, from: stale) }
+            try copy(embeddings ? api : embedAPI, "http://127.0.0.1:\(healthyPort)/v1")
+            try copy(embeddings ? model : embedModel, embeddings ? "fixture/chat:current" : "fixture/embeddings:v1.5")
+            try require(copied.count == before + 2, "\(role) refused endpoint still copied via a retained action")
+            try post(healthyPort, embeddings ? chatPath : embedPath, embeddings ? chatBody : embedBody, expected: 200)
+            // Same-bind Restart requires the old child to still prove ownership
+            // of the listener. With no socket, recover via explicit Stop/Start.
+            try send(embeddings ? "Restart Embeddings" : "Restart Server")
+            try require(wait { menu.titles.contains {
+                $0.contains("\(role) · endpoint 127.0.0.1:\(failedPort)") &&
+                    $0.contains("could not be verified as an exclusive app-owned listener")
+            } } && !stopped(failedPID) && !stopped(healthyPID), "\(role) lost-listener Restart did not fail closed")
+            try send(embeddings ? "Stop Embeddings" : "Stop Server")
+            let start = embeddings ? "Start Embeddings" : "Start Server"
+            try require(wait { stopped(failedPID) && item(start)?.isEnabled == true }, "\(role) Stop did not reap child")
+            try FileManager.default.removeItem(at: marker)
+            try send(start)
+            try require(wait { ready(failedPort) && pid(failedPort, failedFile) != failedPID } &&
+                        ready(healthyPort) && pid(healthyPort, healthyFile) == healthyPID && !stopped(healthyPID),
+                        "\(role) explicit Stop/Start failed to recover independently")
+            print("PASS: \(role) real connection refusal cleared ready and retained copies; unchanged sibling served and updated its own metric/copies; explicit Stop/Start recovered")
+            return pid(failedPort, failedFile)!
+        }
+        let secondChat = try failAndRecover(embeddings: false, failedPID: restartedChat, healthyPID: restartedEmbed)
+        let secondEmbed = try failAndRecover(embeddings: true, failedPID: restartedEmbed, healthyPID: secondChat)
         try send("Stop Server")
         try require(wait { stopped(secondChat) && !ready(chatPort) && item("Start Server")?.isEnabled == true } &&
                     ready(embedPort) && !stopped(secondEmbed),
@@ -1105,9 +1212,225 @@ struct MenuObservability {
         print("PASS: equal ports and occupied/racing listener retained chat; isolated chat/embedding requests; exact copies, metrics, independent restart/stop, wrong-role errors and owned quit")
     }
 
+    @MainActor private static func runHostPort(_ env: [String: String]) throws {
+        let suite = "llama-menu-host-port.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        let home = URL(fileURLWithPath: env["HOST_PORT_FIXTURE"]!, isDirectory: true)
+        let old = Bind(host: "127.0.0.1", port: UInt16(env["OLD_PORT"]!)!)
+        let early = Bind(host: "127.0.0.1", port: UInt16(env["EARLY_PORT"]!)!)
+        let late = Bind(host: "127.0.0.1", port: UInt16(env["LATE_PORT"]!)!)
+        let v6 = Bind(host: "::1", port: UInt16(env["V6_PORT"]!)!)
+        defaults.set(String(old.port), forKey: "serverPort")
+        var copied: [String] = []
+        let menu = FixtureMenu(preferences: defaults, clipboard: { copied.append($0) })
+        let app = NSApplication.shared
+        let api = "Copy API Endpoint (/v1)", model = "Copy Advertised Model ID"
+        func wait(_ condition: () -> Bool) -> Bool {
+            let deadline = ContinuousClock.now + .seconds(4)
+            while !condition(), ContinuousClock.now < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+            return condition()
+        }
+        func require(_ condition: Bool, _ message: String) throws {
+            guard condition else {
+                throw Failure(message: "\(message); \(menu.failure ?? "no alert"); \(menu.makeMenu().items.map(\.title))")
+            }
+        }
+        func item(_ title: String) -> NSMenuItem? { menu.makeMenu().item(withTitle: title) }
+        func send(_ item: NSMenuItem?) throws {
+            guard let item, item.isEnabled, let action = item.action,
+                  app.sendAction(action, to: item.target, from: item) else {
+                throw Failure(message: "missing or disabled action: \(item?.title ?? "(missing)")")
+            }
+        }
+        func copy(_ exact: String) throws {
+            let count = copied.count
+            try send(item(api))
+            try require(wait { copied.count == count + 1 } && copied.last == exact, "wrong live copy, expected \(exact)")
+        }
+        func checkNoCopy(_ retained: [NSMenuItem], _ label: String) throws {
+            try require(item(api)?.isEnabled == false && item(model)?.isEnabled == false, "\(label): fresh copies enabled")
+            let count = copied.count
+            for action in retained { try send(action) }
+            var dispatched = false
+            Task { dispatched = true }
+            try require(wait { dispatched } && copied.count == count, "\(label): retained copy wrote")
+        }
+        func health(_ bind: Bind) throws -> Health {
+            var result: Health?
+            Task { result = await ProbeClient(baseURL: URL(string: "http://\(bind)")!).health() }
+            try require(wait { result != nil }, "no HTTP result from \(bind)")
+            return result!
+        }
+        func owned(_ bind: Bind) -> Observation? {
+            guard menu.modelLoaded, let listener = menu.ownedListener, listener.isBound(to: bind) else { return nil }
+            return listener
+        }
+        func launches() throws -> Set<String> {
+            Set(try FileManager.default.contentsOfDirectory(atPath: home.path).filter { $0.hasSuffix(".argv") })
+        }
+        func argv(_ id: RuntimeID) throws -> [String] {
+            try JSONDecoder().decode([String].self, from: Data(contentsOf: home.appending(path: "\(id.pid).argv")))
+        }
+        func sentinel(_ bind: Bind) throws -> Process {
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            try require(fd >= 0, "sentinel socket")
+            let socketHandle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            defer { try? socketHandle.close() }
+            var reuse: Int32 = 1
+            try require(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size)) == 0,
+                        "sentinel reuse")
+            var address = sockaddr_in()
+            address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            address.sin_family = sa_family_t(AF_INET)
+            address.sin_port = bind.port.bigEndian
+            address.sin_addr.s_addr = inet_addr("127.0.0.1")
+            let result = withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+            }
+            try require(result == 0 && listen(fd, 4) == 0, "sentinel could not listen at \(bind)")
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: env["SENTINEL_BIN"]!)
+            process.arguments = ["0"]
+            process.standardInput = socketHandle
+            try process.run()
+            return process
+        }
+        func stopSentinel(_ process: Process?) {
+            if let process, process.isRunning {
+                process.terminate()
+                _ = wait { !process.isRunning }
+            }
+        }
+        var beforeStop: Process?, afterStop: Process?
+        menu.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        defer {
+            menu.afterAvailability = nil
+            var quit = false
+            if menu.prepareToQuit(reply: { quit = $0 }) == .terminateLater { _ = wait { quit } }
+            NSStatusBar.system.removeStatusItem(menu.statusItem)
+            stopSentinel(afterStop)
+            stopSentinel(beforeStop)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        app.sendAction(NSSelectorFromString("openInspection"), to: menu, from: nil)
+        guard let panel = app.windows.first(where: { $0.title == "Settings & Inspection" && $0.isVisible }),
+              let content = panel.contentView else { throw Failure(message: "settings panel did not open") }
+        defer { panel.close() }
+        func button(_ title: String, in view: NSView) -> NSButton? {
+            if let b = view as? NSButton, !b.isHiddenOrHasHiddenAncestor, !b.visibleRect.isEmpty,
+               b.title == title || b.accessibilityLabel() == title { return b }
+            return view.subviews.lazy.compactMap { button(title, in: $0) }.first
+        }
+        func edit(_ label: String, _ old: String, _ new: String, rejection: String? = nil) throws {
+            try editBindControl(button("Edit \(label)", in: content), label: label, from: old, to: new,
+                                in: panel, rejection: rejection)
+        }
+
+        try send(menu.makeMenu().items.first(where: { $0.title.hasPrefix("fixture.gguf (") }))
+        try require(wait { owned(old) != nil && item(model)?.isEnabled == true }, "saved IPv4 launch did not become ready")
+        let original = owned(old)!.runtime
+        let originalArgs = try argv(original)
+        try require(originalArgs.prefix(6).elementsEqual(
+            ["-m", home.appending(path: "fixture.gguf").path, "--host", "127.0.0.1", "--port", String(old.port)]),
+            "initial generated argv did not use the saved endpoint")
+        try require(try health(old) == .ready, "old fixture did not serve HTTP")
+        try copy("http://127.0.0.1:\(old.port)/v1")
+
+        beforeStop = try sentinel(early)
+        try require(try health(early) == .ready, "early sentinel did not serve HTTP")
+        try edit("Server Port", String(old.port), String(early.port))
+        try send(item("Restart Server"))
+        try require(wait { menu.failure != nil } &&
+                    menu.failure!.contains("Endpoint \(early) is occupied") && menu.failure!.contains("was not stopped"),
+                    "pre-stop contention: missing occupied/retained diagnostic")
+        try require(owned(old)?.runtime == original && RuntimeID.readLive(original.pid) == original &&
+                    beforeStop!.isRunning && (try launches()) == ["\(original.pid).argv"],
+                    "pre-stop contention disturbed the original child, sentinel, or spawned a replacement")
+        try require(try health(old) == .ready && health(early) == .ready, "pre-stop listeners no longer serve")
+        try copy("http://127.0.0.1:\(old.port)/v1")
+        print("PASS: single-server pre-stop contention retained exact old PID, HTTP and copy; sentinel still serves")
+
+        try edit("Server Port", String(early.port), String(late.port))
+        let retained = [item(api)!, item(model)!]
+        menu.failure = nil
+        var checks: [Health] = []
+        var ownershipAtCheck: [RuntimeID?] = []
+        var sentinelError: Error?
+        menu.afterAvailability = { bind, health in
+            guard bind == late else { return }
+            checks.append(health)
+            ownershipAtCheck.append(RuntimeID.read(original.pid))
+            if checks.count == 1, health == .failed(.refused) {
+                do { afterStop = try sentinel(late) }
+                catch { sentinelError = error }
+            }
+        }
+        try send(item("Restart Server"))
+        try require(wait { menu.failure != nil || sentinelError != nil } &&
+                    menu.failure?.contains("Endpoint \(late) is occupied") == true &&
+                    menu.failure?.contains("was not stopped") == false,
+                    "post-stop contention: missing second-check occupied diagnostic (checks: \(checks), sentinel: \(String(describing: sentinelError)))")
+        menu.afterAvailability = nil
+        try require(checks == [.failed(.refused), .failed(.occupied)] && ownershipAtCheck == [original, nil] &&
+                    RuntimeID.read(original.pid) == nil && !menu.isRunning &&
+                    (try launches()) == ["\(original.pid).argv"], "post-stop contention did not reap the old PID without a replacement spawn")
+        try require(try health(old) == .failed(.refused) && health(late) == .ready && afterStop!.isRunning &&
+                    beforeStop!.isRunning && health(early) == .ready,
+                    "post-stop contention lost a sentinel or left the old endpoint serving")
+        try checkNoCopy(retained, "post-stop contention")
+        print("PASS: single-server post-stop recheck refused a real racing listener; old PID reaped, no replacement or stale copy; both sentinels still serve")
+
+        stopSentinel(afterStop)
+        try require(!afterStop!.isRunning && (try health(late)) == .failed(.refused), "late sentinel did not release the port")
+        try send(item("Refresh Server"))
+        try require(wait { item("Start Server")?.isEnabled == true }, "refresh did not clear the released conflict")
+        try send(item("Start Server"))
+        try require(wait { owned(late) != nil && item(model)?.isEnabled == true }, "explicit Start did not recover the freed port")
+        let recovered = owned(late)!.runtime
+        try require(recovered != original && (try health(late)) == .ready && beforeStop!.isRunning &&
+                    (try health(early)) == .ready, "recovery did not serve or disturbed the remaining sentinel")
+        try copy("http://127.0.0.1:\(late.port)/v1")
+        print("PASS: explicit Refresh Server and Start Server recovered the freed IPv4 endpoint")
+
+        let prior = GUISettings.load(from: defaults).serverHost
+        try edit("Server Host", "127.0.0.1", "not-an-ip", rejection: "numeric unicast IP")
+        try require(GUISettings.load(from: defaults).serverHost == prior, "invalid Host was saved")
+        try edit("Server Host", "127.0.0.1", "::1")
+        try edit("Server Port", String(late.port), String(v6.port))
+        let saved = GUISettings.load(from: UserDefaults(suiteName: suite)!)
+        try require(saved.serverHost == "::1" && saved.serverPort == v6.port &&
+                    owned(late)?.runtime == recovered && RuntimeID.readLive(recovered.pid) == recovered &&
+                    (try health(late)) == .ready && (try health(v6)) == .failed(.refused) &&
+                    (try launches()) == ["\(original.pid).argv", "\(recovered.pid).argv"],
+                    "native Host/Port saves did not persist or replaced the running IPv4 server before Restart")
+        try copy("http://127.0.0.1:\(late.port)/v1")
+
+        try send(item("Restart Server"))
+        try require(wait { owned(v6) != nil && item(model)?.isEnabled == true }, "saved IPv6 endpoint did not become ready on Restart")
+        let replacement = owned(v6)!.runtime
+        var expected = originalArgs
+        expected[3] = "::1"
+        expected[5] = String(v6.port)
+        try require(replacement != recovered && (try argv(replacement)) == expected &&
+                    RuntimeID.read(recovered.pid) == nil && (try health(late)) == .failed(.refused) &&
+                    (try health(v6)) == .ready &&
+                    (try health(Bind(host: "127.0.0.1", port: v6.port))) == .failed(.refused),
+                    "Restart did not use exact saved IPv6 argv/HTTP, allowed IPv4 fallback, or left old PID/endpoint")
+        try copy("http://[::1]:\(v6.port)/v1")
+        let v6Copies = [item(api)!, item(model)!]
+        try send(item("Stop Server"))
+        try require(wait { !menu.isRunning && RuntimeID.read(replacement.pid) == nil } &&
+                    (try health(v6)) == .failed(.refused), "Stop left IPv6 child or HTTP endpoint alive")
+        try checkNoCopy(v6Copies, "IPv6 Stop")
+        print("PASS: invalid Host rejected, native IPv4→IPv6 save applied only on Restart; exact argv, HTTP and [::1]/v1 copy, no IPv4 fallback, Stop reaped and invalidated copy")
+    }
+
     @MainActor static func run() throws {
         let env = ProcessInfo.processInfo.environment
         if CommandLine.arguments[1] == "direct" { try runDirect(env); return }
+        if CommandLine.arguments[1] == "host-port" { try runHostPort(env); return }
         if CommandLine.arguments[1] == "profile-ui" { try runProfileUI(env); return }
         if ["wrong-role", "profile"].contains(CommandLine.arguments[1]) {
             try runProfile(env, mode: CommandLine.arguments[1])
@@ -1192,8 +1515,15 @@ struct MenuObservability {
         }
         try wait("copy menu items enabled") { item(api).isEnabled && item(model).isEnabled }
         if !gui {
-            guard !menu.isRunning, !item("Stop Server").isEnabled, !item("Restart Server").isEnabled,
-                  !item("Unload Model").isEnabled else { throw Failure(message: "CLI child was adopted") }
+            let pid = env["FIXTURE_PIDS"]!
+            guard menu.titles.contains("External (read-only)  PID: \(pid)  127.0.0.1:\(env["LLAMA_SERVER_PORT"]!) — ready"),
+                  !menu.isRunning, !menu.modelLoaded, !item("Stop Server").isEnabled, !item("Restart Server").isEnabled,
+                  !item("Unload Model").isEnabled, !item("Start Server").isEnabled,
+                  menu.rendered?.items.first(where: { $0.title.hasPrefix("fixture.gguf (") })?.isEnabled == false,
+                  menu.rendered?.item(withTitle: "Copy Embeddings Endpoint (/v1)") == nil,
+                  menu.rendered?.item(withTitle: "Copy Embeddings Model ID") == nil else {
+                throw Failure(message: "verified external PID acquired managed launch/stop or role-copy controls: \(menu.titles)")
+            }
             let compact = menu.makeDropdownMenu().items.prefix { !$0.isSeparatorItem }.map(\.title)
             guard compact.first == "Started outside llama-menu · read-only",
                   compact.contains("Generation: 19 tok/s · Input: 64 tok/s"),
@@ -1287,6 +1617,11 @@ struct MenuObservability {
         var health: Health?
         Task { health = await ProbeClient(baseURL: URL(string: endpoint)!).health() }
         try wait("fixture closed its old listening socket") { health != nil && health != .ready }
+        // The trigger request can fail mid-connection. A separate connection
+        // must now be refused, while the fixture process itself is still alive.
+        health = nil
+        Task { health = await ProbeClient(baseURL: URL(string: endpoint)!).health() }
+        try wait("old endpoint no longer accepts connections") { health == .failed(.refused) }
         try verifyNoCopy(formerAPI, formerModel) // Deliberately before the next inventory poll.
         menu.checkHealth()
         try wait("disabled copy actions after listener disappeared") { !item(api).isEnabled && !item(model).isEnabled }
@@ -1294,8 +1629,11 @@ struct MenuObservability {
             try assertNoAuthViolation()
         } else {
             let compact = menu.makeDropdownMenu().items.prefix { !$0.isSeparatorItem }.map(\.title)
-            guard compact == ["Started outside llama-menu · read-only", "No verified loopback listener"] else {
-                throw Failure(message: "external fixture lost its socket but is still a read-only process: \(compact)")
+            guard compact == ["Started outside llama-menu · read-only", "No verified loopback listener"],
+                  RuntimeID.readLive(pid_t(env["FIXTURE_PIDS"]!)!) != nil,
+                  !menu.titles.contains(where: { $0.contains("127.0.0.1:\(env["LLAMA_SERVER_PORT"]!) — ready") }),
+                  !item("Stop Server").isEnabled, !item("Restart Server").isEnabled, !item("Unload Model").isEnabled else {
+                throw Failure(message: "external listener disappeared but kept a live endpoint or managed claim: \(compact)")
             }
         }
         print("PASS: \(kind) retained copy items cannot write after the listener disappears")

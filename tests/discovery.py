@@ -26,7 +26,7 @@ def bound(port=0, host='127.0.0.1', *, v6only=None, reuseport=False):
     if reuseport:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
     sock.bind((host, port))
-    assert sock.getsockname()[1] != 11434
+    assert sock.getsockname()[1] not in (8081, 11434)
     return sock
 
 
@@ -141,6 +141,28 @@ if len(sys.argv) == 5 and sys.argv[2] == '--owned-direct':
 
 if sys.argv[2:] == ['--menu-only']:
     sys.exit(not menu_observability())
+
+
+def host_port_fixture():
+    home = root / 'host-port'
+    home.mkdir(mode=0o700)
+    (home / 'fixture.gguf').touch()
+    # Hold all assignments simultaneously, including the IPv4 side of the
+    # IPv6 port, so the negative probe has a distinct, unused destination.
+    with bound() as old, bound() as early, bound() as late, bound() as spare:
+        v6_port = spare.getsockname()[1]
+        with bound(v6_port, '::1', v6only=1):
+            ports = [s.getsockname()[1] for s in (old, early, late, spare)]
+    fixture = dict(HOME=str(home), CFFIXED_USER_HOME=str(home), TMPDIR=str(root),
+                   PATH='/usr/bin:/bin', LLAMA_MODELS_DIR=str(home),
+                   LLAMA_SERVER_BIN=str(root / 'llama-server'), HOST_PORT_FIXTURE=str(home),
+                   SENTINEL_BIN=str(other))
+    fixture.update(zip(('OLD_PORT', 'EARLY_PORT', 'LATE_PORT', 'V6_PORT'), map(str, ports)))
+    return subprocess.run([root / 'menu-observability', 'host-port'], env=fixture, timeout=40).returncode
+
+
+if sys.argv[2:] == ['--host-port']:
+    sys.exit(host_port_fixture())
 
 
 def check_refresh_trace(stderr, enabled):
@@ -479,4 +501,5 @@ with bound() as responder:
 
 menu_result = menu_observability()
 profile_results = [profile_fixture(mode) for mode in ('wrong-role', 'profile', 'profile-ui')]
-sys.exit(not (menu_result and mapped_result.wasSuccessful() and not any(profile_results)))
+host_port_result = host_port_fixture()
+sys.exit(not (menu_result and mapped_result.wasSuccessful() and not any(profile_results) and not host_port_result))

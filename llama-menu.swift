@@ -3,6 +3,83 @@
 import Cocoa
 import Foundation
 
+enum MemoryTelemetry {
+    struct ProcessSample {
+        let runtime: RuntimeID
+        let rss: UInt64
+    }
+
+    struct MacSample: Equatable {
+        let swap: UInt64?
+        private let pressure: Pressure?
+
+        private enum Pressure: Int32 {
+            case normal = 1, warning = 2, critical = 4
+
+            var label: String {
+                switch self {
+                case .normal: return "Normal"
+                case .warning: return "Warning"
+                case .critical: return "Critical"
+                }
+            }
+        }
+
+        init(swap: UInt64?, pressure: Int32?) {
+            self.swap = swap
+            self.pressure = pressure.flatMap(Pressure.init(rawValue:))
+        }
+
+        var row: String? {
+            switch (swap, pressure) {
+            case let (swap?, pressure?): return "Mac · Swap used: \(MemoryTelemetry.bytes(swap)) · Pressure: \(pressure.label)"
+            case let (swap?, nil): return "Mac · Swap used: \(MemoryTelemetry.bytes(swap))"
+            case let (nil, pressure?): return "Mac · Pressure: \(pressure.label)"
+            case (nil, nil): return nil
+            }
+        }
+    }
+
+    static func readProcess(_ pid: pid_t) -> ProcessSample? {
+        var info = proc_taskallinfo()
+        let size = Int32(MemoryLayout.size(ofValue: info))
+        // SZOMB is an exited process awaiting collection. Take identity and
+        // RSS from the same snapshot, not separate PID-indexed reads.
+        guard pid > 0, proc_pidinfo(pid, PROC_PIDTASKALLINFO, 0, &info, size) == size,
+              info.pbsd.pbi_pid == UInt32(pid), info.pbsd.pbi_ppid == UInt32(getpid()),
+              info.pbsd.pbi_uid == geteuid(), info.pbsd.pbi_status != 5 else { return nil }
+        return ProcessSample(runtime: RuntimeID(pid: pid, seconds: info.pbsd.pbi_start_tvsec,
+                                                micros: info.pbsd.pbi_start_tvusec),
+                             rss: info.ptinfo.pti_resident_size)
+    }
+
+    private static func readSysctl<Value>(_ name: String, into value: inout Value) -> Bool {
+        let size = MemoryLayout<Value>.size
+        var length = size
+        return withUnsafeMutableBytes(of: &value) {
+            sysctlbyname(name, $0.baseAddress, &length, nil, 0) == 0 && length == size
+        }
+    }
+
+    static func readMac() -> MacSample {
+        var swap = xsw_usage()
+        var pressure: Int32 = 0
+        return MacSample(swap: readSysctl("vm.swapusage", into: &swap) ? swap.xsu_used : nil,
+                         pressure: readSysctl("kern.memorystatus_vm_pressure_level", into: &pressure) ? pressure : nil)
+    }
+
+    private static let units = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
+
+    static func bytes(_ bytes: UInt64) -> String {
+        guard bytes >= 1024 else { return "\(bytes) B" }
+        let unit = (63 - bytes.leadingZeroBitCount) / 10
+        let divisor: UInt64 = 1 << (unit * 10)
+        let amount = bytes.isMultiple(of: divisor) ? String(bytes / divisor) :
+            String(format: "%.1f", Double(bytes) / Double(divisor))
+        return "\(amount) \(units[unit - 1])"
+    }
+}
+
 @MainActor
 class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDelegate {
     var statusItem: NSStatusItem!
@@ -25,6 +102,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     private static let metricsTitle = "📊 Metrics"
     private final class Managed {
         var child: OwnedChild?
+        var memoryIdentity: RuntimeID?
+        var rss: UInt64?
         var log: (title: String, history: ServerLogHistory)?
         var plan: LaunchPlan?
         var model = ""
@@ -41,6 +120,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
 
     private let primary = Managed()
     private let embeddings = Managed()
+    private var macMemory = MemoryTelemetry.MacSample(swap: nil, pressure: nil)
+    #if MENU_TEST
+    var readProcessMemory = MemoryTelemetry.readProcess
+    var readMacMemory = MemoryTelemetry.readMac
+    #else
+    private let readProcessMemory = MemoryTelemetry.readProcess
+    private let readMacMemory = MemoryTelemetry.readMac
+    #endif
     private var child: OwnedChild? { primary.child }
     private var changing = false
     private var blockedEndpoint: Bind?
@@ -485,6 +572,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 addStatus(error.localizedDescription)
             }
             if !isRunning, !combined, externalStatus != nil, let error = primary.error { addStatus(error) }
+            if let row = macMemory.row { addStatus(row) }
         } else {
             addStatus(statusTitle)
             if ownedCredential != nil && modelLoaded { addStatus("Auth: authenticated backend") }
@@ -1205,12 +1293,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     private func spawn(_ prepared: PreparedLaunch, in server: Managed) throws {
         let history = ServerLogHistory()
         let owned = try OwnedChild(prepared.plan, log: history)
+        // Bind this launch once, while the exact child is still ours to wait
+        // on. Even an already-exited child cannot have its PID recycled yet.
+        let memory = readProcessMemory(owned.pid)
         // A successful spawn alone replaces this slot's history. Pipe
         // callbacks own their original history and never look up a slot.
         let profile = prepared.paired ? "Chat + Embeddings" : "Single Server"
         server.log = ("Server Log · \(profile) (\(prepared.plan.role.title))", history)
         cancelPolling(server)
         server.child = owned
+        server.memoryIdentity = memory?.runtime
+        server.rss = memory?.rss
         server.plan = prepared.plan
         server.model = prepared.model
         server.error = nil
@@ -1234,6 +1327,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         server.polling = nil
         server.retryRole = false
         server.health = nil
+        server.memoryIdentity = nil
+        server.rss = nil
         server.rows = []
         server.observation = MenuObservation()
         server.traceDisplayedPoll = nil
@@ -1457,7 +1552,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         }
         if let error = server.error { add(error) }
         else if case .failed(let error) = server.health { add(error.message) }
-        if !child.stopping { addCompactMeasurements(metrics, role: role, add: add, decode: decode) }
+        if !child.stopping {
+            addCompactMeasurements(metrics, role: role, add: add, decode: decode)
+            if let rss = server.rss { add("RSS: \(MemoryTelemetry.bytes(rss))") }
+        }
     }
 
     private static let decodeLabel = "Backend Decode Calls: "
@@ -1638,7 +1736,23 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     }
 
     private func checkHealth(retryTransientRole: Bool, origin: RefreshTrace.Origin) {
+        // Sample even when the HTTP poll is still in flight. These bounded,
+        // synchronous reads never publish an asynchronous result to a new child.
+        let mac = readMacMemory()
+        var memoryChanged = macMemory != mac
+        macMemory = mac
         for server in [primary, embeddings] {
+            if let owned = server.child, !owned.stopping {
+                let sample = server.memoryIdentity.flatMap { identity -> UInt64? in
+                    guard owned.pid == identity.pid, let current = readProcessMemory(owned.pid),
+                          current.runtime == identity else { return nil }
+                    return current.rss
+                }
+                if server.rss != sample {
+                    server.rss = sample
+                    memoryChanged = true
+                }
+            }
             guard server === primary || server.child != nil else {
                 traceSkip(server, origin: origin, state: .inactive)
                 continue
@@ -1664,6 +1778,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 continue
             }
             schedulePoll(server, attempts: 1, origin: origin)
+        }
+        if memoryChanged, let dropdown, statusPopover.isShown {
+            updateDropdown(dropdown, chatStatus: chatStatus)
         }
     }
 

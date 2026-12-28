@@ -79,6 +79,12 @@ if URL(fileURLWithPath: CommandLine.arguments[0]).lastPathComponent == "controll
     try JSONEncoder().encode(args).write(to: log, options: .atomic)
     dispatchMain() // Record real spawn arguments, without opening any socket.
 }
+if let directory = env["SERVER_MEMORY_FIXTURE"], embeddingModel {
+    DispatchQueue.global().async {
+        while !FileManager.default.fileExists(atPath: directory + "/exit-embed") { usleep(10_000) }
+        exit(0)
+    }
+}
 if args.first == "-m" {
     let host = args.firstIndex(of: "--host").map { args[$0 + 1] } ?? "127.0.0.1"
     let port = args.firstIndex(of: "--port").map { UInt16(args[$0 + 1])! } ?? 0

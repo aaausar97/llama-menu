@@ -2,6 +2,11 @@
 
 Keep the newest five dated entries here. See [README.md](README.md) for setup and checks.
 
+## 2026-12-28 — Memory in the status dropdown (t_dbaacd90)
+
+- The dropdown shows RSS for live app-owned children, including while starting, and one Mac-wide swap and pressure row. Missing fields are omitted independently; measured zeros are shown. Refresh is independent of HTTP and does not confer readiness or control.
+- Recorded `bash tests/discovery.sh --server-memory`: RED on two missing nonzero owned-child RSS rows; GREEN on lifecycle, identity, zero/absent values, outside-listener exclusion, and in-place dropdown updates and visibility.
+
 ## 2026-12-28 — Read-only logs for app-owned servers
 
 - **Settings & Inspection → More Settings** opens a read-only snapshot without refreshing the server. Each owned slot keeps its newest 128 fixed lines in memory. Only successful spawn replaces that slot’s history, even if the new child fails readiness. Stop, exit, preflight/spawn failure and profile edits retain the ended history and its launch label; the sibling is independent.
@@ -36,17 +41,9 @@ Keep the newest five dated entries here. See [README.md](README.md) for setup an
 - GREEN: `bash tests/discovery.sh --profile-ui`, `--wrong-role`, `--profile`, and `bash tests/check.sh --offline` (same physical `TMPDIR`) all exited 0.
 - Paired viewport re-review (`--profile-ui`): RED (1) clipped `Prompt total`; GREEN (0) kept all seven Chat rows and the three Embeddings highlights visible without scrolling across the initial b8500 sample and both periodic updates, and verified profile resizing on reuse.
 
-## 2026-12-27 — Independent Chat and Embeddings launches and pair controls
+## Ongoing launch and verification guidance
 
-- Individual Start and Restart check only the requested role’s model and listener. Configured ports must still differ, and a running sibling’s actual host and port are protected. **Start / Apply Pair** still checks both before replacing either.
-- Sandbox RED: `bash tests/discovery.sh --profile` exited 1 with `Chat restart was blocked by the stopped Embeddings role's occupied saved port`. The fixture also covers missing sibling model files, retained PIDs and readiness, and live sibling endpoint conflicts.
-- GREEN (independent Hermes rerun, exit 0): `bash tests/discovery.sh --profile` covered an occupied sibling port, missing sibling settings, and live sibling endpoint conflicts. `--profile-ui`, `--wrong-role`, `--owned-direct` on the assigned IPv4, and the full discovery suite also passed. No live validation ran.
-
-### Combined port controls and empty chat probe replies
-
-- **Chat + Embeddings** exposes **Chat Port** (`11434`) and **Embeddings Port** (`8081`) with independent edits and resets. Existing explicit port preferences are reused; Single Server keeps **Server Port**.
-- RED: `bash tests/discovery.sh --profile-ui` failed on the missing **Chat Port** label. The focused offline `ProbeTests` failed on a typed assistant response with an empty string. The one-token chat check now accepts that reply without accepting untyped content, wrong roles or payloads, or error envelopes.
-- GREEN: `bash tests/discovery.sh --profile-ui`, `--profile`, `--wrong-role`, `bash tests/tailnet.sh --probe`, `--menu-endpoint`, `bash tests/auth-launch.sh`, and focused `LaunchCoreTests` passed.
-- The default pair fixture checks actual spawned arguments and copy actions with no sockets on the default ports; listener and probe results are injected. The override fixture uses real dynamic loopback sockets with authenticated readiness, exact copies and metrics. No live model, unrelated `8081` listener, or logged-in visual check was used.
-
-- Generated GUI and CLI launches support explicit roles and Auto Nomic detection. Owned readiness proves the actual role once per verified listener; auth and live metrics remain separate. Independent children and ports, save-only intent, and native request-aware idle sleep remain in effect. Earlier focused `LaunchCoreTests`, `bash tests/auth-launch.sh`, `bash tests/shell-launch.sh`, full discovery and assigned-IPv4 `--owned-direct` passed. The earlier `bash tests/tailnet.sh --bundle-rebuild` passed in scratch; it did not verify live models, native idle timing, real Keychain, desktop interaction, ZIP transfer, Gatekeeper, remote smoke or Agent Harness integration.
+- Individual Start and Restart check only the requested role’s model and listener. Configured ports must differ, and a running sibling’s actual endpoint is protected. **Start / Apply Pair** checks both before replacing either. Saved settings do not change live listeners until applied.
+- **Chat + Embeddings** has independently editable and resettable **Chat Port** (`11434`) and **Embeddings Port** (`8081`). Existing explicit port preferences are reused; Single Server keeps **Server Port**.
+- Generated GUI and CLI launches support explicit roles and Auto Nomic detection. Owned readiness proves the actual role once per verified listener; authentication and live metrics remain separate. The one-token Chat probe accepts a typed assistant reply with an empty string, but not untyped content, wrong roles or payloads, or error envelopes. Generated launches use native request-aware idle sleep.
+- The default pair fixture checks actual spawn arguments and copy actions with injected listener and probe results and no sockets on the default ports. The override fixture uses dynamic loopback sockets to check authenticated readiness, exact copies, and metrics. Scratch fixture and bundle checks do not substitute for live or packaged acceptance.

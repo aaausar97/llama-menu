@@ -334,11 +334,15 @@ def profile_fixture(mode):
                 sys.stdout.buffer.write(stdout)
                 print('PASS: GUI stdout/stderr did not echo child lines in either auth mode')
                 return 0
-            if mode == 'profile-ui':
+            if mode in ('profile-ui', 'server-memory'):
                 controlled = home / 'controlled-llama-server'
                 shutil.copy2(root / 'llama-server', controlled)
                 fixture['CONTROLLED_SERVER'] = str(controlled)
                 fixture['AUTH_VIOLATION'] = str(home / 'auth-violation')
+            if mode == 'server-memory':
+                fixture['SERVER_MEMORY_FIXTURE'] = str(home)
+                fixture.pop('LLAMA_MENU_REFRESH_TRACE', None)
+                fixture.pop('CAPTURE_BASELINE', None)
             if mode != 'profile-ui':
                 return subprocess.run([root / 'menu-observability', mode], env=fixture, timeout=35).returncode
             trace_enabled = fixture.get('LLAMA_MENU_REFRESH_TRACE') == '1'
@@ -358,7 +362,7 @@ def profile_fixture(mode):
             return result.returncode
 
 
-if sys.argv[2:] in (['--profile'], ['--wrong-role'], ['--profile-ui'], ['--server-logs']):
+if sys.argv[2:] in (['--profile'], ['--wrong-role'], ['--profile-ui'], ['--server-logs'], ['--server-memory']):
     sys.exit(profile_fixture(sys.argv[2][2:]))
 
 
@@ -522,6 +526,6 @@ with bound() as responder:
         print('PASS: exact alternate child, actual startup URL, ownership independent of readiness and fallback')
 
 menu_result = menu_observability()
-profile_results = [profile_fixture(mode) for mode in ('wrong-role', 'profile', 'profile-ui')]
+profile_results = [profile_fixture(mode) for mode in ('wrong-role', 'profile', 'profile-ui', 'server-memory')]
 host_port_result = host_port_fixture()
 sys.exit(not (menu_result and mapped_result.wasSuccessful() and not any(profile_results) and not host_port_result))

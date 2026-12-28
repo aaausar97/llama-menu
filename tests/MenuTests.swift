@@ -724,7 +724,9 @@ struct MenuTests {
             let compact = menu.makeDropdownMenu()
             let lines = compact.items.prefix { !$0.isSeparatorItem }.map(\.title)
             let enabled: (String) -> Bool = { compact.item(withTitle: $0)?.isEnabled == true }
-            if !check(lines, enabled) {
+            // Host memory is independent of listener state and optional.
+            if !check(lines.filter { !$0.hasPrefix("Mac · ") }, enabled) ||
+                lines.contains(where: { $0.hasPrefix("RSS: ") }) {
                 print("FAIL: compact dropdown \(state): \(lines)")
                 failures += 1
             }

@@ -10,6 +10,7 @@ private final class FixtureMenu: AppDelegate {
     var webOpens = 0
     var completedDetails = 0
     var holdDetails = false
+    var holdDetailsAt: Bind?
     var heldDetails: CheckedContinuation<Void, Never>?
     var afterAvailability: ((Bind, Health) -> Void)?
     var controlledProfile: URL?
@@ -61,7 +62,9 @@ private final class FixtureMenu: AppDelegate {
         if controlledProfile != nil, let endpoint = selection.ownedEndpoint {
             return .init(metrics: .success(Metrics()), modelID: Self.defaultPair[endpoint.port]?.id)
         }
-        if holdDetails { await withCheckedContinuation { heldDetails = $0 } }
+        if holdDetails && (holdDetailsAt == nil || holdDetailsAt == selection.ownedEndpoint) {
+            await withCheckedContinuation { heldDetails = $0 }
+        }
         defer { completedDetails += 1 }
         return await super.fetchDetails(for: selection, key: key)
     }
@@ -207,8 +210,8 @@ struct MenuObservability {
         print("PASS: exact trace opt-in, fake-clock first-show window across reopen, cooldown/dedup, poll retention and hard cap")
     }
 
-    @MainActor private static func runProfileUI(_ env: [String: String]) throws {
-        if env["CAPTURE_BASELINE"] != "1" { try checkTracePolicy() }
+    @MainActor private static func runProfileUI(_ env: [String: String], memory: Bool = false) throws {
+        if !memory && env["CAPTURE_BASELINE"] != "1" { try checkTracePolicy() }
         let suite = "llama-menu-profile-ui.\(UUID())"
         let defaults = UserDefaults(suiteName: suite)!
         let home = URL(fileURLWithPath: env["PROFILE_FIXTURE"]!, isDirectory: true)
@@ -224,8 +227,8 @@ struct MenuObservability {
             return await selection.isCurrent()
         }
         let app = NSApplication.shared
-        func wait(_ condition: () throws -> Bool) rethrows -> Bool {
-            let deadline = ContinuousClock.now + .seconds(5)
+        func wait(_ condition: () throws -> Bool, seconds: Int = 5) rethrows -> Bool {
+            let deadline = ContinuousClock.now + .seconds(seconds)
             while ContinuousClock.now < deadline {
                 if try condition() { return true }
                 RunLoop.current.run(until: Date().addingTimeInterval(0.02))
@@ -341,7 +344,7 @@ struct MenuObservability {
         }
         let captureBaseline = env["CAPTURE_BASELINE"] == "1"
         func compactGeometry(_ textView: NSTextView, _ popover: NSPopover, label: String,
-                             required: [String], forbidden: [String] = [], capture: Bool = true) throws {
+                             required: @autoclosure () -> [String], forbidden: [String] = [], capture: Bool = true) throws {
             RunLoop.current.run(until: Date().addingTimeInterval(0.2))
             guard let clip = textView.enclosingScrollView?.contentView, clip.bounds.origin == .zero,
                   popover.isShown, popover.contentSize.width == 490 else {
@@ -392,7 +395,7 @@ struct MenuObservability {
                 if unwrapped && !rect.isEmpty && viewport.contains(rect) { visible.append(line) }
             }
             if captureBaseline { return }
-            for line in required where !visible.contains(where: { $0 == line }) {
+            for line in required() where !visible.contains(where: { $0 == line }) {
                 throw Failure(message: "\(label): required line not fully visible and unwrapped: '\(line)'\n\(textView.string)")
             }
             for text in forbidden where textView.string.contains(text) {
@@ -518,8 +521,16 @@ struct MenuObservability {
               !readout.string.contains(":\(chatPort) — ready"), !chatStatus.stringValue.hasSuffix("server ready"),
               panel.isVisible else { throw Failure(message: "slow chat blocked embeddings or reported false readiness: \(readout.string)") }
         if let (popover, _, text) = startingDropdown {
+            func startingRSS() -> [String] {
+                guard memory else { return [] }
+                return text.string.components(separatedBy: "Embeddings ·")[0].components(separatedBy: "\n")
+                    .filter { $0.hasPrefix("RSS: ") }
+            }
+            if memory, startingRSS().count != 1 || startingRSS() == ["RSS: 0 B"] {
+                throw Failure(message: "starting Chat did not show real nonzero RSS")
+            }
             try compactGeometry(text, popover, label: "starting and auth not verified",
-                                required: [compactStarting, "backend authentication not verified"],
+                                required: [compactStarting, "backend authentication not verified"] + startingRSS(),
                                 forbidden: ["Chat · Ready · 127.0.0.1:\(chatPort)"], capture: false)
             popover.close()
         }
@@ -582,6 +593,181 @@ struct MenuObservability {
         }
         try paired("initial paired b8500", chatDecode: 31, embedDecode: 0)
         try awaitViewport(.secondary, .embeddings, .visible, decode: 0)
+        if memory {
+            func require(_ condition: Bool, _ message: String) throws {
+                guard condition else { throw Failure(message: "\(message)\n\(dropdownReadout.string)") }
+            }
+            func rssRows() -> [[String]] {
+                dropdownReadout.string.components(separatedBy: "Embeddings · ").prefix(2).map {
+                    $0.components(separatedBy: "\n").filter { $0.hasPrefix("RSS: ") }
+                }
+            }
+            func macRows() -> [String] {
+                dropdownReadout.string.components(separatedBy: "\n").filter { $0.hasPrefix("Mac · ") }
+            }
+            func runtime(_ port: String) throws -> RuntimeID {
+                let requests = try String(contentsOf: home.appending(path: "requests"), encoding: .utf8)
+                let target = Substring(port)
+                guard let line = requests.split(separator: "\n").last(where: { $0.split(separator: " ").dropFirst().first == target }),
+                      let pid = line.split(separator: " ").first.flatMap({ pid_t($0) }),
+                      let id = RuntimeID.readLive(pid) else { throw Failure(message: "no live fixture PID for \(port)") }
+                return id
+            }
+            let native = rssRows()
+            guard native.count == 2, native.allSatisfy({ $0.count == 1 && $0[0] != "RSS: 0 B" }) else {
+                throw Failure(message: "default paired dropdown missing two nonzero owned fixture RSS rows")
+            }
+            try compactGeometry(dropdownReadout, popover, label: "native paired RSS",
+                                required: rssRows().flatMap { $0 }, capture: false)
+            let chatID = try runtime(chatPort), embedID = try runtime(embedPort)
+            try writeEmbeddingsMetrics(b13735Modern)
+            menu.checkHealth()
+            try require(wait({ dropdownReadout.string.contains("Input tokens: 34 tokens") }), "missing modern counters")
+
+            var chatSample: MemoryTelemetry.ProcessSample? = .init(runtime: chatID, rss: 1536)
+            var embedSample: MemoryTelemetry.ProcessSample? = .init(runtime: embedID, rss: 0)
+            var swap: UInt64? = 2 * 1024 * 1024
+            var pressure: Int32? = 1
+            var processReads: [pid_t] = []
+            var macReads = 0
+            menu.readProcessMemory = { pid in
+                processReads.append(pid)
+                if pid == chatID.pid { return chatSample }
+                if pid == embedID.pid { return embedSample }
+                return nil
+            }
+            menu.readMacMemory = {
+                macReads += 1
+                return .init(swap: swap, pressure: pressure)
+            }
+            func memoryRows(_ chat: String?, _ embed: String?, _ mac: String? = nil) -> Bool {
+                shows == openCount && shownPopover === popover &&
+                    rssRows() == [chat.map { ["RSS: \($0)"] } ?? [], embed.map { ["RSS: \($0)"] } ?? []] &&
+                    macRows() == (mac.map { [$0] } ?? [])
+            }
+            menu.holdDetailsAt = .init(host: "127.0.0.1", port: UInt16(chatPort)!)
+            menu.holdDetails = true
+            func releaseDetails() {
+                menu.holdDetails = false
+                menu.heldDetails?.resume()
+                menu.heldDetails = nil
+            }
+            defer { releaseDetails() }
+            menu.checkHealth()
+            try require(wait({ menu.heldDetails != nil }), "Chat details did not suspend")
+            let fullMac = "Mac · Swap used: 2 MiB · Pressure: Normal"
+            try require(memoryRows("1.5 KiB", "0 B", fullMac), "wrong roles or missing nonzero/zero memory")
+            try compactGeometry(dropdownReadout, popover, label: "all paired telemetry",
+                                required: chatBase + embedLines + [
+                                    "Backend Decode Calls: 31", "Backend Decode Calls: 3", "Input: 1354 tok/s",
+                                    "Input tokens: 34 tokens", "Processing: 0 · Queued: 0",
+                                    "RSS: 1.5 KiB", "RSS: 0 B", fullMac
+                                ], capture: false)
+            processReads.removeAll()
+            macReads = 0
+            _ = menu.makeDropdownMenu()
+            menu.updateMenu()
+            try require(processReads.isEmpty && macReads == 0, "materializing dropdown read the kernel")
+
+            chatSample = .init(runtime: RuntimeID(pid: chatID.pid, seconds: chatID.seconds,
+                                                  micros: chatID.micros + 1), rss: 999)
+            embedSample = .init(runtime: embedID, rss: 4096)
+            swap = 0
+            pressure = 0
+            try require(wait({ memoryRows(nil, "4 KiB", "Mac · Swap used: 0 B") }, seconds: 7),
+                        "stock tick did not clear mismatched RSS and update independent zero swap in the open dropdown")
+            try require(menu.heldDetails != nil, "memory update depended on HTTP details completion")
+            try checkCopies(chatPort, embedPort)
+            releaseDetails()
+
+            chatSample = .init(runtime: chatID, rss: 8192)
+            embedSample = nil
+            swap = nil
+            pressure = 2
+            menu.checkHealth()
+            try require(memoryRows("8 KiB", nil, "Mac · Pressure: Warning"), "failed RSS/swap read hid independent samples")
+            pressure = 4
+            menu.checkHealth()
+            try require(memoryRows("8 KiB", nil, "Mac · Pressure: Critical"), "critical pressure mapping")
+            pressure = nil
+            menu.checkHealth()
+            try require(memoryRows("8 KiB", nil), "missing Mac readings left a row")
+            pressure = 3
+            menu.checkHealth()
+            try require(memoryRows("8 KiB", nil), "unrecognized pressure left a row")
+
+            // Restore native reads, then let the real owned fixture exit itself.
+            menu.readProcessMemory = MemoryTelemetry.readProcess
+            menu.checkHealth()
+            try require(rssRows().allSatisfy({ $0.count == 1 && $0[0] != "RSS: 0 B" }), "native RSS did not recover")
+            let exit = home.appending(path: "exit-embed")
+            try Data().write(to: exit)
+            try require(wait({ RuntimeID.readLive(embedID.pid) != embedID }), "Embeddings fixture did not exit")
+            menu.checkHealth()
+            try require(wait({ dropdownReadout.string.contains("Embeddings · Stopped") && rssRows().last == [] }),
+                        "exited child left RSS in the open dropdown")
+            try FileManager.default.removeItem(at: exit)
+            guard let startEmbed = button("Start Embeddings"), startEmbed.isEnabled else {
+                throw Failure(message: "could not start replacement Embeddings")
+            }
+            // A miss at launch must not bind on a later successful PID read.
+            menu.readProcessMemory = { pid in
+                pid == chatID.pid ? MemoryTelemetry.readProcess(pid) : nil
+            }
+            startEmbed.performClick(nil)
+            try checkCopies(chatPort, embedPort)
+            let unbound = try runtime(embedPort)
+            try require(unbound != embedID && rssRows().last == [], "new child inherited exited child's RSS")
+            menu.readProcessMemory = MemoryTelemetry.readProcess
+            menu.checkHealth()
+            try require(rssRows().last == [], "missing launch identity rebound on a later read")
+
+            var replacement: RuntimeID?
+            menu.readProcessMemory = { pid in
+                guard let sample = MemoryTelemetry.readProcess(pid) else { return nil }
+                if sample.runtime == chatID { return sample }
+                replacement = sample.runtime
+                return .init(runtime: sample.runtime, rss: 16 * 1024)
+            }
+            guard let restart = button("Restart Embeddings"), restart.isEnabled else {
+                throw Failure(message: "could not restart Embeddings")
+            }
+            restart.performClick(nil)
+            try require(wait({ rssRows().last == ["RSS: 16 KiB"] }),
+                        "restart did not display the replacement's own RSS")
+            try require(replacement != nil && replacement != unbound && replacement != embedID, "restart did not replace identity")
+            try checkCopies(chatPort, embedPort)
+            guard let stop = button("Stop Embeddings"), stop.isEnabled else {
+                throw Failure(message: "could not stop Embeddings")
+            }
+            stop.performClick(nil)
+            try require(rssRows().last == [] && wait({ dropdownReadout.string.contains("Embeddings · Stopped") }),
+                        "stop retained replacement RSS")
+            var stopped = false
+            try require(menu.prepareToQuit(reply: { stopped = $0 }) == .terminateLater && wait({ stopped }),
+                        "could not stop remaining owned child")
+            try require(rssRows() == [[], []], "stopped roles retained RSS")
+
+            let bind = Bind(host: "127.0.0.1", port: UInt16(env["COLLISION_PORT"]!)!)
+            guard let external = RuntimeID.readLive(pid_t(env["COLLISION_PID"]!)!) else {
+                throw Failure(message: "outside fixture listener exited")
+            }
+            menu.externalFixture = (.init(runtime: external, destination: bind,
+                                          sockets: [.init(bind: bind, generation: 1)]), .success(Metrics(decodes: 9)))
+            processReads.removeAll()
+            menu.readProcessMemory = { pid in
+                processReads.append(pid)
+                return .init(runtime: external, rss: 32 * 1024)
+            }
+            swap = 4096
+            pressure = nil
+            menu.checkHealth()
+            try require(wait({ dropdownReadout.string.contains("Endpoint: \(bind) · Ready") }), "outside listener not shown")
+            try require(processReads.isEmpty && memoryRows(nil, nil, "Mac · Swap used: 4 KiB"),
+                        "outside listener got an RSS read/row or affected Mac telemetry")
+            print("PASS: native starting/live RSS, self-exit, zero and absent memory, identity mismatch and launch miss, stop/restart, outside exclusion, automatic updates and unscrolled glyphs in one dropdown")
+            return
+        }
 
         func automatic(_ text: String, in readout: NSTextView) throws {
             let deadline = ContinuousClock.now + .seconds(8)
@@ -1602,6 +1788,7 @@ struct MenuObservability {
         if CommandLine.arguments[1] == "host-port" { try runHostPort(env); return }
         if CommandLine.arguments[1] == "server-logs" { try runServerLogs(env); return }
         if CommandLine.arguments[1] == "profile-ui" { try runProfileUI(env); return }
+        if CommandLine.arguments[1] == "server-memory" { try runProfileUI(env, memory: true); return }
         if ["wrong-role", "profile"].contains(CommandLine.arguments[1]) {
             try runProfile(env, mode: CommandLine.arguments[1])
             return
@@ -1697,7 +1884,7 @@ struct MenuObservability {
             let compact = menu.makeDropdownMenu().items.prefix { !$0.isSeparatorItem }.map(\.title)
             guard compact.first == "Started outside llama-menu · read-only",
                   compact.contains("Generation: 19 tok/s · Input: 64 tok/s"),
-                  !compact.contains(where: { $0.hasPrefix("External (read-only)") }) else {
+                  !compact.contains(where: { $0.hasPrefix("External (read-only)") || $0.hasPrefix("RSS: ") }) else {
                 throw Failure(message: "real discovery did not render the compact read-only status and sample: \(compact)")
             }
         }
@@ -1799,7 +1986,8 @@ struct MenuObservability {
             try assertNoAuthViolation()
         } else {
             let compact = menu.makeDropdownMenu().items.prefix { !$0.isSeparatorItem }.map(\.title)
-            guard compact == ["Started outside llama-menu · read-only", "No verified loopback listener"],
+            guard compact.filter({ !$0.hasPrefix("Mac · ") }) ==
+                    ["Started outside llama-menu · read-only", "No verified loopback listener"],
                   RuntimeID.readLive(pid_t(env["FIXTURE_PIDS"]!)!) != nil,
                   !menu.titles.contains(where: { $0.contains("127.0.0.1:\(env["LLAMA_SERVER_PORT"]!) — ready") }),
                   !item("Stop Server").isEnabled, !item("Restart Server").isEnabled, !item("Unload Model").isEnabled else {

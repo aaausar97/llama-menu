@@ -5,13 +5,15 @@ See the [README](../README.md) for the no-install build and private app ZIP inst
 ## Status Dropdown
 
 ```
-Web chat: http://127.0.0.1:11434 — server ready
 [Refresh Server] [Refresh Chat] [Open Web Chat]
 
 Chat · Ready · 127.0.0.1:11434
 Model: Qwen3.5-9B-Q4_K_M.gguf
 Backend Decode Calls: 42
-Generation: 33 tok/s
+Generation: 33 tok/s · Input: 64 tok/s
+Generated: 1 token · Input: 36 tokens
+Server RAM: 6.4 GiB
+Mac · Swap used: 0 B · Pressure: ● Normal
 
 Models
 Qwen3.5-9B-Q4_K_M.gguf (5.3 GB) ✓
@@ -22,9 +24,9 @@ gemma-4-12B-it-Q4_K_M.gguf (7.1 GB)
 [Settings & Inspection…]
 ```
 
-The compact dropdown groups measurements under **Chat** and **Embeddings** when those roles are managed. It omits unreported measurements but shows measured zeros and warnings. **Backend Decode Calls** counts backend decode operations, not API requests. **Settings & Inspection…** retains the detailed readout.
+The dropdown and **Settings & Inspection…** show one model, active endpoint and readiness summary per managed role. The readout uses the advertised model when available, otherwise the launch filename. A verified Chat address is not repeated above the controls. While Chat is pending or has failed, the Web chat notice can appear without repeating that address. When stopped, the notice labels the configured Web chat address, not a live listener. The copy actions still require a verified live listener.
 
-**RSS** is the resident memory of each live server process started by the app, even while it is starting if measured. It does not include descendants or outside servers. The single **Mac** row shows system-wide swap used and memory pressure (Normal, Warning, or Critical), independently of the servers. Unavailable readings are omitted; measured zero bytes are shown as `0 B`.
+**Server RAM** in the dropdown is the resident memory (RSS) of each live server process started by the app, including while starting if measured. It is not a model-weight estimate and does not include descendants or outside servers. The **Mac** row labels system-wide swap used separately from macOS memory pressure. Pressure is **Normal**, **Warning**, or **Critical** regardless of the swap amount; only Warning and Critical suggest trying a smaller model. These are readings, not automatic stop conditions. Unavailable fields are omitted independently; measured zero bytes are shown as `0 B`.
 
 In **Settings & Inspection… → More Settings**, choose **Server Log…** for an app-owned server. The read-only snapshot labels the launch profile and role and shows up to 128 recent lifecycle and recognized diagnostic lines, not raw server output. Reopen it to update. Stop or a failed spawn retains the last log; a successful spawn replaces only that slot’s history, even if the new server later fails readiness. Logs are in memory only; outside servers have no log action.
 
@@ -182,20 +184,12 @@ When you switch models in the menu bar, the next agent request uses the new mode
 
 llama-menu displays the latest performance data from the selected listener:
 
-**Status line** (at the top of the dropdown readout):
-- `● ModelName ~33 tok/s` — actively generating tokens
-- `● ModelName reading...` — processing prompt
-- `● ModelName idle 3m` — loaded but idle
-- `● ModelName loading...` — server starting
-- `○ Stopped` — no server detected
-- `Started outside llama-menu · read-only` — a `llama-server` process was detected that the app did not start
+The readout groups measurements by listener. An independently started `llama-server` is labeled **read-only**.
 
-**Metrics readout** (live in the dropdown and **Settings & Inspection**, with listener identity beside the measurements):
-- Chat listeners show `Gen`, `Prompt`, `Generated`, and `Prompt total` in the usual llama.cpp meaning.
-- Owned embeddings listeners show `Generation: n/a`, `Input throughput`, `Input tokens`, and `Backend decode calls` (`llamacpp:n_decode_total`).
-- Embeddings `Completed requests` is intentionally `not reported` (no proxy request counting).
-- Chat keeps `Processing` and `Queued`; owned embeddings use `Processing now` and `Queued now` for those instantaneous gauges, including real reported zeros.
-- Before any positive embeddings input accounting is observed, upstream `prompt_tokens_* = 0` is treated as `not reported` rather than inferred inactivity; once positive input totals are present, a reported `Input throughput: 0 tok/s` is shown as genuine zero.
+- Chat shows generation and input rates in `tok/s`, and generated and input totals in tokens. For example, `Generated: 1 token · Input: 36 tokens` is a count, not a rate.
+- **Backend Decode Calls** (`llamacpp:n_decode_total`) counts backend decode calls, not API requests.
+- Owned embeddings show reported input, decode and slot measurements. Unreported fields are omitted, including generation and completed-request rows. A reported input total appears even without a throughput reading. A legacy zero input total does not establish input accounting; zero throughput is shown when the same fresh sample reports positive input tokens.
+- Processing and queue gauges describe activity now, including reported zeros. Inspection labels the embeddings gauges `Processing now` and `Queued now`.
 
 The app polls health and telemetry every five seconds (more often while starting). For owned servers, **ready** also requires a role probe on the current listener. External detection remains read-only: its health label reports `/health`, not proof of chat or embedding inference. An occupied or unknown endpoint alone is not evidence of another `llama-server`. For PID, listener, and diagnostic details, open **Settings & Inspection**.
 
@@ -203,16 +197,9 @@ If the app has no managed server, it samples one verified numeric loopback liste
 
 External telemetry uses anonymous, read-only GETs without redirects. The menu can show a single printable ID from the current public `/v1/models` response and any public measurements even if readiness or another route is unavailable. Long IDs are shortened with an ellipsis in the menu, not when copied. A gateway's authenticated startup snapshot is used only for its copy action, not for the live readout. Copy still requires a ready listener and rechecks its identity. If `/metrics` is disabled or missing, add `--metrics` the next time you launch the server manually. If it requires authentication, `--metrics` is not a substitute for credentials, and the menu does not reuse a key.
 
-Checks don't overlap. Missing measurements are not zero, but a reported zero is shown as zero. An unrelated Prometheus response doesn't supply llama.cpp measurements. Stale numbers are hidden, including the rate in the menu status line. After a counter reset, new totals appear immediately and rates resume with the next valid sample. Process-only observations show identity, not CPU, memory, uptime, or estimated token counts.
+Checks don't overlap. Missing measurements are not zero. An unrelated Prometheus response doesn't supply llama.cpp measurements. Stale numbers are hidden. After a counter reset, new supported totals appear immediately and rates resume with the next valid sample. Process-only outside observations show identity, not CPU, memory, uptime, or estimated token counts.
 
 ## Menu Bar App Usage
-
-### Status Line
-- **Generating**: `● ModelName ~33 tok/s` — shows live generation speed
-- **Reading**: `● ModelName reading...` — processing prompt input
-- **Ready**: `● ModelName idle 3m` — loaded, waiting for requests
-- **Loading**: `● ModelName loading...` — server starting up
-- **Stopped**: `○ Stopped` — no server detected; click a model to start when the endpoint is free
 
 ### Settings & Inspection
 
@@ -494,7 +481,7 @@ Set `TMPDIR` to a physical, existing scratch parent before running checks. The n
 
 `bash tests/discovery.sh` also runs focused local fixtures. For example, run it with `--wrong-role`, `--profile`, or `--profile-ui` for single-server role verification, two-child ownership and collisions (including explicit refresh after role HTTP 503s), or settings and copy behavior. The settings fixture checks exact default launch arguments and copies with socket-free children and injected listener/probe results. It then uses real loopback sockets on dynamically assigned override ports to check authenticated readiness, copies and metrics. It does not bind or connect to the default ports. `bash tests/auth-launch.sh` checks that a loading local child survives the CLI startup wait and that explicit status verifies and caches its role on the same listener, alongside authenticated launch refusals.
 
-`bash tests/discovery.sh --server-memory` exercises the dropdown with owned loopback fixtures and controlled memory readings, without assuming the host’s swap usage or inducing memory pressure. The full discovery suite also runs it.
+`bash tests/discovery.sh --server-memory` exercises the dropdown with owned loopback fixtures and controlled memory readings. It checks that Warning advice is visible without scrolling and clears at Normal with swap unchanged, in the same open dropdown for both one and two servers. It does not induce memory pressure or assume the host's swap usage. The full discovery suite also runs it.
 
 **Logged-in debugger smoke test (disposable macOS VM only):** In a disconnected VM, log in to a fresh local test account with an empty home, no models, no Tailscale or Caddy, and no backend key. In a source copy in that VM (not a shared host directory), build and verify the local bundle, then run its executable from that account's GUI Terminal or attach a debugger to it:
 

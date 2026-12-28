@@ -9,6 +9,11 @@ enum MemoryTelemetry {
         let rss: UInt64
     }
 
+    struct PressureDot {
+        let offset: Int
+        let color: NSColor
+    }
+
     struct MacSample: Equatable {
         let swap: UInt64?
         private let pressure: Pressure?
@@ -23,6 +28,14 @@ enum MemoryTelemetry {
                 case .critical: return "Critical"
                 }
             }
+
+            var color: NSColor {
+                switch self {
+                case .normal: return .systemGreen
+                case .warning: return .systemOrange
+                case .critical: return .systemRed
+                }
+            }
         }
 
         init(swap: UInt64?, pressure: Int32?) {
@@ -30,13 +43,17 @@ enum MemoryTelemetry {
             self.pressure = pressure.flatMap(Pressure.init(rawValue:))
         }
 
-        var row: String? {
-            switch (swap, pressure) {
-            case let (swap?, pressure?): return "Mac · Swap used: \(MemoryTelemetry.bytes(swap)) · Pressure: \(pressure.label)"
-            case let (swap?, nil): return "Mac · Swap used: \(MemoryTelemetry.bytes(swap))"
-            case let (nil, pressure?): return "Mac · Pressure: \(pressure.label)"
-            case (nil, nil): return nil
-            }
+        var row: (text: String, dot: PressureDot?)? {
+            guard swap != nil || pressure != nil else { return nil }
+            var text = "Mac · "
+            if let swap { text += "Swap used: \(MemoryTelemetry.bytes(swap))" }
+            guard let pressure else { return (text, nil) }
+            if swap != nil { text += " · " }
+            text += "Pressure: "
+            let dot = PressureDot(offset: text.utf16.count, color: pressure.color)
+            text += "● \(pressure.label)"
+            if pressure != .normal { text += " · Try a smaller model" }
+            return (text, dot)
         }
     }
 
@@ -270,20 +287,23 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         visibleInspection?.update(from: makeMenu(), chatStatus: status)
     }
 
-    private var chatStatus: String {
+    private var chatStatus: String? {
         guard let serverURL else { return "Web chat: no valid address configured" }
-        let state: String
-        if primary.plan?.role == .embeddings { state = "Embeddings only — no chat server" }
-        else if child?.stopping == true { state = "server stopping" }
-        else if child == nil { state = "configured address; no managed server" }
-        else if modelLoaded {
-            state = observation.choice.selection?.ownedEndpoint == ownedEndpoint
-                ? "server ready" : "server ready; listener not uniquely verified"
-        } else { state = primary.error ?? lastHealth?.message ?? "checking server readiness" }
-        return "Web chat: \(serverURL) — \(state)"
+        if primary.plan?.role == .embeddings { return "Web chat: Embeddings only — no chat server" }
+        guard let child else { return "Web chat: \(serverURL) — configured address; no managed server" }
+        // The managed Chat readout already shows the address used by Open Web Chat.
+        if child.stopping { return nil }
+        switch lastHealth {
+        case .ready:
+            return observation.choice.selection?.ownedEndpoint == ownedEndpoint
+                ? nil : "Web chat: listener not uniquely verified"
+        case nil, .loading, .failed(.backendAuthenticationNotVerified):
+            return "Web chat: waiting for Chat readiness"
+        case .failed: return "Web chat: Chat is not ready"
+        }
     }
 
-    private func updateDropdown(_ surface: StatusSurface, chatStatus: String) {
+    private func updateDropdown(_ surface: StatusSurface, chatStatus: String?) {
         var size = StatusSurface.compactSize
         // Keep both roles' compact measurement highlights visible without scrolling.
         if combined { size.height = 494 }
@@ -497,31 +517,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         }
         let endpointStatus = compact ? externalStatus ?? fallbackStatus : externalRows.first ?? fallbackStatus
         let primaryRole = primary.plan?.role
+        let legacyExternalReadout = !isRunning && !changing && (externalStatus != nil || fallbackStatus != nil)
+        let advancedMetrics = !compact && !legacyExternalReadout ? measurementDisplay(metrics, role: primaryRole) : nil
 
-        // Status — concise, fits in menu bar
+        // Status for the unmanaged primary (managed status is rendered with its role).
         let statusTitle: String
-        if child?.stopping == true {
-            statusTitle = "Stopping..."
-        } else if changing {
+        if changing {
             statusTitle = "Checking endpoint..."
         } else if !isRunning, case .failure(let error) = configured {
             statusTitle = error.localizedDescription
         } else if !isRunning, let endpointStatus {
             statusTitle = endpointStatus
-        } else if !compact && modelLoaded {
-            if primaryRole != .embeddings, let rate = metrics.live?.generationRate, rate > 0 {
-                statusTitle = String(format: "● %@ ~%.0f tok/s", currentModel, rate)
-            } else if let rate = metrics.live?.promptRate, rate > 0 {
-                statusTitle = "● \(currentModel) reading..."
-            } else {
-                let idleMin = Int(Date().timeIntervalSince(lastActivity) / 60)
-                let idleStr = idleMin > 0 ? " idle \(idleMin)m" : ""
-                statusTitle = "● \(currentModel)\(idleStr)"
-            }
-        } else if !compact && isRunning {
-            let status = primary.error ?? lastHealth?.message ??
-                (ownedCredential == nil ? "checking readiness" : ProbeError.backendAuthenticationNotVerified.message)
-            statusTitle = "● \(currentModel) \(status)..."
         } else if !compact && polling != nil && idleFallback?.target != next?.endpoint {
             statusTitle = "Checking endpoint..."
         } else {
@@ -532,7 +538,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         }
         let inspectingExternal = !isRunning && !changing && externalStatus != nil
         let selection = inspectingExternal ? observation.choice.selection : nil
-        let legacyExternalReadout = !isRunning && !changing && (externalStatus != nil || fallbackStatus != nil)
         let showEmbeddings = combined || embeddings.child != nil || embeddings.error != nil
         if compact {
             func addDecode(_ value: Int, lane: RefreshTrace.Lane) {
@@ -572,10 +577,25 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 addStatus(error.localizedDescription)
             }
             if !isRunning, !combined, externalStatus != nil, let error = primary.error { addStatus(error) }
-            if let row = macMemory.row { addStatus(row) }
+            if let row = macMemory.row {
+                let item = menu.addItem(withTitle: row.text, action: nil, keyEquivalent: "")
+                item.isEnabled = false
+                if let dot = row.dot { item.representedObject = dot }
+            }
         } else {
-            addStatus(statusTitle)
-            if ownedCredential != nil && modelLoaded { addStatus("Auth: authenticated backend") }
+            if let child, let plan = primary.plan {
+                let activity = idleText(primary, metrics: metrics)
+                let state = inspectionState(primary, child: child, plan: plan)
+                addStatus("This app  \(plan.role.title) · PID: \(child.pid)  \(plan.endpoint)\(activity) — \(state)")
+                if let model = displayedModel(primary) { addStatus("\(plan.role.title) · Model: \(model)") }
+                if ownedCredential != nil && modelLoaded { addStatus("Auth: authenticated backend") }
+                if changing && !child.stopping { addStatus("Checking endpoint...") }
+            } else {
+                addStatus(statusTitle)
+                if combined { addStatus("Chat · stopped") }
+            }
+            if let error = primary.error { addStatus(error) }
+            for line in advancedMetrics ?? [] { addStatus(line) }
             let selectedRow = selection.map {
                 Inventory.Row(observation: $0.observation, health: observation.health).externalTitle
             }
@@ -585,24 +605,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             }
             for title in ownedRows { addStatus(title) }
             if let fallbackStatus, fallbackStatus != statusTitle { addStatus(fallbackStatus) }
-            if let child, ownedRows.isEmpty, let ownedEndpoint {
-                let status = child.stopping ? "stopping" : "checking readiness"
-                addStatus("This app  PID: \(child.pid)  \(ownedEndpoint) — \(status)")
-            }
             if legacyExternalReadout && selectedRow == nil {
                 let reason = observation.choice == .ambiguous
                     ? "ambiguous listeners (multiple or overlapping sockets)" : "no verified loopback listener"
                 addStatus("Telemetry: \(reason)")
             }
             if showEmbeddings {
-                if let error = embeddings.error { addStatus("Embeddings · \(error)") }
-                if let endpoint = embeddings.plan?.endpoint, let child = embeddings.child {
-                    let state = child.stopping ? "stopping" : embeddings.health?.message ?? "checking readiness"
-                    addStatus("Embeddings · \(embeddings.model) · This app PID: \(child.pid) · \(endpoint) — \(state)")
-                    if embeddings.plan?.credential != nil && embeddings.health == .ready {
+                if let error = embeddings.error { addStatus(error) }
+                if let plan = embeddings.plan, let child = embeddings.child {
+                    let state = inspectionState(embeddings, child: child, plan: plan)
+                    addStatus("Embeddings · This app PID: \(child.pid) · \(plan.endpoint) — \(state)")
+                    if let model = displayedModel(embeddings) { addStatus("Embeddings · Model: \(model)") }
+                    if plan.credential != nil && embeddings.health == .ready {
                         addStatus("Embeddings · Authenticated backend")
                     }
-                    if let id = embeddings.observation.modelID.flatMap(modelPreview) { addStatus("Embeddings · Model: \(id)") }
                     for line in measurementDisplay(embeddings.observation.metrics(), role: .embeddings) {
                         addStatus("Embeddings · \(line)")
                     }
@@ -610,14 +626,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                     addStatus("Embeddings · stopped")
                 }
             }
-            if let plan = primary.plan, combined || plan.role == .embeddings {
-                let state = child?.stopping == true ? "stopping" : lastHealth?.message ?? "checking readiness"
-                addStatus("\(plan.role.title) · \(plan.endpoint) — \(state)")
-                if let id = observation.modelID.flatMap(modelPreview) { addStatus("\(plan.role.title) · Model: \(id)") }
-            } else if combined && child == nil {
-                addStatus("Chat · stopped")
-            }
-            if let error = primary.error, !isRunning || statusTitle.contains(error) == false { addStatus(error) }
         }
         if combined, let pairIssue { addStatus(pairIssue) }
         menu.addItem(NSMenuItem.separator())
@@ -638,8 +646,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         if !compact {
             for item in logItems() { menu.addItem(item) }
             let ai = NSMenuItem(title: Self.advancedTitle, action: nil, keyEquivalent: "")
-            ai.submenu = makeAdvancedMenu(configured: configured, metrics: legacyExternalReadout ? nil : metrics,
-                                          role: isRunning ? primaryRole : nil, drafts: files.drafts)
+            ai.submenu = makeAdvancedMenu(configured: configured, metrics: advancedMetrics, drafts: files.drafts)
             menu.addItem(ai)
             menu.addItem(NSMenuItem.separator())
         }
@@ -682,7 +689,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     }
 
     private func makeAdvancedMenu(configured: Result<(endpoint: Bind, hostSource: String, portSource: String), Error>,
-                                  metrics: MenuObservation.Readout?, role: ServerRole? = nil, drafts: [ModelFile]) -> NSMenu {
+                                  metrics: [String]?, drafts: [ModelFile]) -> NSMenu {
         let next = try? configured.get()
         let displayedTuning = displayedModelTuning()
         let adv = NSMenu(title: Self.advancedTitle)
@@ -837,11 +844,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
 
         if let metrics {
             let metricsMenu = NSMenu(title: "Metrics")
-            if let selected = observation.choice.selection {
-                let source = selected.observation
-                metricsMenu.addItem(withTitle: "PID: \(source.runtime.pid)  \(source.address)", action: nil, keyEquivalent: "")
+            for line in metrics {
+                metricsMenu.addItem(withTitle: line, action: nil, keyEquivalent: "").isEnabled = false
             }
-            addMeasurements(metrics, role: role, to: metricsMenu)
             let metricsItem = NSMenuItem(title: Self.metricsTitle, action: nil, keyEquivalent: "")
             metricsItem.submenu = metricsMenu; adv.addItem(metricsItem)
         }
@@ -1535,6 +1540,26 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         }
     }
 
+    private func displayedModel(_ server: Managed) -> String? {
+        guard let model = server.observation.modelID.flatMap(modelPreview) ?? modelPreview(server.model),
+              !model.isEmpty else { return nil }
+        return model
+    }
+
+    private func inspectionState(_ server: Managed, child: OwnedChild, plan: LaunchPlan) -> String {
+        if child.stopping { return "stopping" }
+        if server.error != nil, case .failed = server.health { return "not ready" }
+        return server.health?.message ??
+            (plan.credential == nil ? "checking readiness" : ProbeError.backendAuthenticationNotVerified.message)
+    }
+
+    private func idleText(_ server: Managed, metrics: MenuObservation.Readout) -> String {
+        guard server === primary, server.health == .ready, server.child?.stopping == false else { return "" }
+        let minutes = Int(Date().timeIntervalSince(lastActivity) / 60)
+        let busy = metrics.live.map { ($0.generationRate ?? 0) > 0 || ($0.promptRate ?? 0) > 0 } == true
+        return minutes > 0 && !busy ? " · idle \(minutes)m" : ""
+    }
+
     private func addCompactRole(_ role: ServerRole, server: Managed, metrics: MenuObservation.Readout,
                                 add: (String) -> Void, decode: (Int) -> Void) {
         guard let child = server.child, let plan = server.plan else {
@@ -1542,19 +1567,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             if let error = server.error { add(error) }
             return
         }
-        let idleMinutes = server === primary && server.health == .ready && !child.stopping
-            ? Int(Date().timeIntervalSince(lastActivity) / 60) : 0
-        let busy = metrics.live.map { ($0.generationRate ?? 0) > 0 || ($0.promptRate ?? 0) > 0 } == true
-        let idle = idleMinutes > 0 && !busy ? " · idle \(idleMinutes)m" : ""
+        let idle = idleText(server, metrics: metrics)
         add("\(role.title) · \(Self.compactState(server.health, stopping: child.stopping)) · \(plan.endpoint)\(idle)")
-        if let model = server.observation.modelID.flatMap(modelPreview) ?? modelPreview(server.model), !model.isEmpty {
-            add("Model: \(model)")
-        }
+        if let model = displayedModel(server) { add("Model: \(model)") }
         if let error = server.error { add(error) }
         else if case .failed(let error) = server.health { add(error.message) }
         if !child.stopping {
             addCompactMeasurements(metrics, role: role, add: add, decode: decode)
-            if let rss = server.rss { add("RSS: \(MemoryTelemetry.bytes(rss))") }
+            if let rss = server.rss { add("Server RAM: \(MemoryTelemetry.bytes(rss))") }
         }
     }
 
@@ -1579,9 +1599,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             if let value = sample.decodes { decode(value) }
             let embedding = role == .embeddings
             let input = embedding ? Self.embeddingsInput(sample) :
-                (sample.promptTokens.map { "\($0) tokens" }, sample.promptRate.map(Self.rateText))
+                (sample.promptTokens.map(Self.tokenText), sample.promptRate.map(Self.rateText))
             group("Generation", embedding ? nil : sample.generationRate.map(Self.rateText), "Input", input.1)
-            group("Generated", embedding ? nil : sample.generated.map { "\($0) tokens" }, "Input tokens", input.0)
+            group("Generated", embedding ? nil : sample.generated.map(Self.tokenText),
+                  embedding || sample.generated == nil ? "Input tokens" : "Input", input.0)
             group("Processing", sample.processing.map(String.init), "Queued", sample.deferred.map(String.init))
             if reset { add("Metrics: rates checking after reset") }
         default: break
@@ -1613,7 +1634,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         let status: String
         switch metrics {
         case .live:
-            addMeasurements(metrics, to: menu)
+            for line in standardMeasurementDisplay(metrics) {
+                menu.addItem(withTitle: line, action: nil, keyEquivalent: "").isEnabled = false
+            }
             return
         case .unsupported: status = "/metrics disabled or missing (use --metrics on your next manual launch)"
         case .authentication: status = "authentication required (no key reused)"
@@ -1624,17 +1647,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         menu.addItem(withTitle: "Metrics: \(status)", action: nil, keyEquivalent: "").isEnabled = false
     }
 
-    private func addMeasurements(_ metrics: MenuObservation.Readout, role: ServerRole? = nil, to menu: NSMenu) {
-        for title in measurementDisplay(metrics, role: role) {
-            menu.addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
-        }
-    }
-
-    private func measurementDisplay(_ metrics: MenuObservation.Readout, role: ServerRole? = nil) -> [String] {
+    private func measurementDisplay(_ metrics: MenuObservation.Readout, role: ServerRole?) -> [String] {
         role == .embeddings ? embeddingsMeasurementDisplay(metrics) : standardMeasurementDisplay(metrics)
     }
 
     private static func rateText(_ value: Double) -> String { String(format: "%.0f tok/s", value) }
+    private static func tokenText(_ value: Int) -> String { "\(value) \(value == 1 ? "token" : "tokens")" }
 
     private func standardMeasurementDisplay(_ metrics: MenuObservation.Readout) -> [String] {
         func measurement(_ label: String, _ value: String?, empty: String? = nil) -> String {
@@ -1643,19 +1661,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         let rateStatus: String?
         if case .live(_, reset: true) = metrics { rateStatus = "checking after reset" } else { rateStatus = nil }
         return [
-            measurement("Gen", metrics.live?.generationRate.map { String(format: "%.0f tok/s", $0) }, empty: rateStatus),
-            measurement("Prompt", metrics.live?.promptRate.map { String(format: "%.0f tok/s", $0) }, empty: rateStatus),
-            measurement("Generated", metrics.live?.generated.map { "\($0) tokens" }),
-            measurement("Prompt total", metrics.live?.promptTokens.map { "\($0) tokens" }),
+            measurement("Gen", metrics.live?.generationRate.map(Self.rateText), empty: rateStatus),
+            measurement("Prompt", metrics.live?.promptRate.map(Self.rateText), empty: rateStatus),
+            measurement("Generated", metrics.live?.generated.map(Self.tokenText)),
+            measurement("Prompt total", metrics.live?.promptTokens.map(Self.tokenText)),
             measurement("Processing", metrics.live?.processing.map(String.init)),
             measurement("Queued", metrics.live?.deferred.map(String.init)),
-            measurement("Decodes", metrics.live?.decodes.map(String.init)),
+            "\(Self.decodeLabel)\(metrics.live?.decodes.map(String.init) ?? metrics.emptyLabel)",
         ]
     }
 
-    private static func embeddingsInput(_ sample: Metrics?) -> (String?, String?) {
-        let tokens = sample?.promptTokens.flatMap { $0 > 0 ? "\($0) tokens" : nil }
-        let rate = sample?.promptRate.flatMap { rate in
+    private static func embeddingsInput(_ sample: Metrics) -> (String?, String?) {
+        let tokens = sample.promptTokens.flatMap { $0 > 0 ? tokenText($0) : nil }
+        let rate = sample.promptRate.flatMap { rate in
             if rate > 0 { return rateText(rate) }
             if rate == 0, tokens != nil { return "0 tok/s" }
             return nil
@@ -1664,22 +1682,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     }
 
     private func embeddingsMeasurementDisplay(_ metrics: MenuObservation.Readout) -> [String] {
-        func measurement(_ label: String, _ value: String?, empty: String? = nil) -> String {
-            "\(label): \(value ?? empty ?? metrics.emptyLabel)"
+        guard case .live(let sample, let reset) = metrics else {
+            if case .notReported = metrics { return [] }
+            return ["Metrics: \(metrics.emptyLabel)"]
         }
-        let rateStatus: String?
-        if case .live(_, reset: true) = metrics { rateStatus = "checking after reset" } else { rateStatus = nil }
-        let sample = metrics.live
         let (inputTokens, inputThroughput) = Self.embeddingsInput(sample)
-        return [
-            measurement("Backend decode calls", sample?.decodes.map(String.init)),
-            measurement("Input tokens", inputTokens),
-            measurement("Input throughput", inputThroughput, empty: rateStatus),
-            measurement("Generation", "n/a"),
-            measurement("Completed requests", nil, empty: "not reported"),
-            measurement("Processing now", sample?.processing.map(String.init)),
-            measurement("Queued now", sample?.deferred.map(String.init)),
-        ]
+        var lines: [String] = []
+        if let value = sample.decodes { lines.append("\(Self.decodeLabel)\(value)") }
+        if let inputTokens { lines.append("Input tokens: \(inputTokens)") }
+        if let inputThroughput { lines.append("Input throughput: \(inputThroughput)") }
+        if let processing = sample.processing { lines.append("Processing now: \(processing)") }
+        if let deferred = sample.deferred { lines.append("Queued now: \(deferred)") }
+        if reset { lines.append("Metrics: rates checking after reset") }
+        return lines
     }
 
     private func addCopyItem(_ kind: CopyKind, gateway: GatewayAssociation?, to menu: NSMenu, forEmbeddings: Bool = false) {
@@ -1868,7 +1883,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                         externalRows = titles
                         server.rows = rows.compactMap {
                             guard $0.observation.runtime == owner else { return nil }
-                            return "This app  \(Inventory.Row(observation: $0.observation, health: $0.observation == row?.observation ? result : nil).title)"
+                            if $0.observation.destination == nil { return "This app · No observed listener" }
+                            let address = $0.observation.address
+                            guard address != launched?.description else { return nil }
+                            return "This app · Other observed listener: \(address)"
                         }
                     }
                     server.health = result
@@ -1928,7 +1946,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                             server.error = nil
                         case .failure(let error):
                             if let trace, let poll { trace.record(.roleProof(poll: poll, state: .failed)) }
-                            server.error = "\(plan.role.title) · /\(plan.role.path) on \(plan.endpoint): \(error.message) (\(server.model))"
+                            let filename = displayedModel(server) == nil ? " (\(server.model))" : ""
+                            server.error = "\(plan.role.title) · /\(plan.role.path): \(error.message)\(filename)"
                             publish(.failed(error))
                             return
                         case nil: break
@@ -2135,11 +2154,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         private var pickers: [NSSegmentedControl] = []
         private let readout = NSTextView.scrollableTextView()
         private let chat = NSTextField(wrappingLabelWithString: "")
+        private var refreshBelowBanner: NSLayoutConstraint!
+        private var refreshAtTop: NSLayoutConstraint!
         private let modelList = ModelTable()
         private var modelItems: [NSMenuItem] = []
         private var actionButtons: [NSButton] = []
         private var snapshot: NSMenu?
         private var decodeRows: [RefreshTrace.Lane: (range: NSRange, value: Int)] = [:]
+        private var styledPressure = false
         private var advanced: NSMenu? { snapshot?.item(withTitle: AppDelegate.advancedTitle)?.submenu }
 
         private func settingsControls(target: AppDelegate) -> (NSStackView, [NSView]) {
@@ -2301,11 +2323,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 view.translatesAutoresizingMaskIntoConstraints = false
                 content.addSubview(view)
             }
+            refreshBelowBanner = refresh.topAnchor.constraint(equalTo: chat.bottomAnchor, constant: 8)
+            refreshAtTop = refresh.topAnchor.constraint(equalTo: content.topAnchor, constant: 12)
             NSLayoutConstraint.activate([
                 chat.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
                 chat.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
                 chat.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
-                refresh.topAnchor.constraint(equalTo: chat.bottomAnchor, constant: 8),
+                refreshBelowBanner,
                 refresh.leadingAnchor.constraint(equalTo: chat.leadingAnchor),
                 readout.topAnchor.constraint(equalTo: refresh.bottomAnchor, constant: 8),
                 readout.leadingAnchor.constraint(equalTo: chat.leadingAnchor),
@@ -2452,9 +2476,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             embeddingsPort.stringValue = "Embeddings Port: \(target.embeddingsPortText)"
         }
 
-        func update(from snapshot: NSMenu, chatStatus: String, traceRows: Bool = false) {
+        func update(from snapshot: NSMenu, chatStatus: String?, traceRows: Bool = false) {
             self.snapshot = snapshot
-            if chat.stringValue != chatStatus { chat.stringValue = chatStatus }
+            let banner = chatStatus ?? ""
+            if chat.stringValue != banner { chat.stringValue = banner }
+            let hideBanner = chatStatus == nil
+            if chat.isHidden != hideBanner {
+                (hideBanner ? refreshBelowBanner : refreshAtTop).isActive = false
+                (hideBanner ? refreshAtTop : refreshBelowBanner).isActive = true
+                chat.isHidden = hideBanner
+            }
             updateModels(from: snapshot)
             updateProfile()
             let label = target?.primaryPortTitle ?? "Server Port"
@@ -2486,31 +2517,25 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
 
             if let text = readout.documentView as? NSTextView {
                 let status = snapshot.items.prefix { !$0.isSeparatorItem }
-                var lines: [String]
-                if traceRows {
-                    decodeRows.removeAll(keepingCapacity: true)
-                    lines = []
-                    lines.reserveCapacity(status.count)
-                    var start = 0
-                    // Only generated telemetry items carry a tag. Untrusted
-                    // status text contributes length, never a lane or value.
-                    for item in status {
-                        let line = item.title
-                        let length = line.utf16.count
-                        lines.append(line)
-                        if let decode = item.representedObject as? TraceDecode {
-                            decodeRows[decode.lane] = (NSRange(location: start, length: length), decode.value)
-                        }
-                        start += length + 1 // The separator used by joined(separator:) below.
+                var lines: [String] = []
+                var pressure: (range: NSRange, color: NSColor)?
+                var start = 0
+                if !decodeRows.isEmpty { decodeRows.removeAll(keepingCapacity: traceRows) }
+                lines.reserveCapacity(status.count)
+                // Only generated telemetry items carry tags. Untrusted status
+                // text contributes length, never a decode or pressure marker.
+                for item in status {
+                    let line = item.title
+                    let length = line.utf16.count
+                    lines.append(line)
+                    if traceRows, let decode = item.representedObject as? TraceDecode {
+                        decodeRows[decode.lane] = (NSRange(location: start, length: length), decode.value)
+                    } else if let dot = item.representedObject as? MemoryTelemetry.PressureDot {
+                        pressure = (NSRange(location: start + dot.offset, length: 1), dot.color)
                     }
-                } else {
-                    if !decodeRows.isEmpty { decodeRows.removeAll() }
-                    lines = status.map(\.title)
+                    start += length + 1 // The separator used by joined(separator:) below.
                 }
                 if let advanced {
-                    if let metrics = advanced.item(withTitle: AppDelegate.metricsTitle)?.submenu {
-                        lines += metrics.items.map(\.title)
-                    }
                     lines.append("")
                     for item in [hostItem, portItem] {
                         if let items = item?.submenu?.items { lines += items.filter { $0.action == nil }.map(\.title) }
@@ -2520,7 +2545,25 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                     }.map(\.title)
                 }
                 let value = lines.joined(separator: "\n")
-                if text.string != value { text.string = value }
+                if text.string != value {
+                    if pressure != nil || styledPressure {
+                        let replacement = NSMutableAttributedString(string: value, attributes: [
+                            .font: text.font ?? .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular),
+                            .foregroundColor: NSColor.labelColor,
+                        ])
+                        if let pressure {
+                            replacement.addAttribute(.foregroundColor, value: pressure.color, range: pressure.range)
+                        }
+                        if let storage = text.textLayoutManager?.textContentManager as? NSTextContentStorage {
+                            storage.performEditingTransaction { storage.textStorage?.setAttributedString(replacement) }
+                        } else {
+                            text.textStorage?.setAttributedString(replacement)
+                        }
+                    } else {
+                        text.string = value
+                    }
+                    styledPressure = pressure != nil
+                }
             }
             for button in actionButtons {
                 guard let item = actionItem(named: button.title) else { continue }

@@ -274,7 +274,7 @@ struct MenuTests {
         func sample(_ rate: Double) {
             require(menu.metricsRequests.count == 1, "no metrics at launched port")
             menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: rate))
-            require(menu.title.contains("\(Int(rate)) tok/s"), "missing port fixture metrics")
+            require(menu.metricTitles.contains("Gen: \(Int(rate)) tok/s"), "missing port fixture metrics")
         }
         func copy(_ expected: String) {
             let before = copied.count
@@ -726,7 +726,7 @@ struct MenuTests {
             let enabled: (String) -> Bool = { compact.item(withTitle: $0)?.isEnabled == true }
             // Host memory is independent of listener state and optional.
             if !check(lines.filter { !$0.hasPrefix("Mac · ") }, enabled) ||
-                lines.contains(where: { $0.hasPrefix("RSS: ") }) {
+                lines.contains(where: { $0.hasPrefix("Server RAM: ") }) {
                 print("FAIL: compact dropdown \(state): \(lines)")
                 failures += 1
             }
@@ -933,26 +933,26 @@ struct MenuTests {
         respond(.ready)
         require(menu.metricsRequests.count == 1, "unavailable sample prevented polling")
         menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 33, generated: 77))
-        require(menu.title.contains("33 tok/s") && menu.metricTitles.contains("Generated: 77 tokens"), "missing live metrics")
+        require(Set(["Gen: 33 tok/s", "Generated: 77 tokens"]).isSubset(of: menu.metricTitles), "missing live metrics")
         let endpointTitle = menu.rendered!.items.first { $0.title.hasPrefix("This app  ") }!.title
         menu.generation += 1
         menu.checkHealth()
         respond(.ready)
         require(menu.metricsRequests.count == 1, "missing gated metrics for rebound listener")
         precondition(menu.rendered?.item(withTitle: endpointTitle) != nil && menu.modelLoaded)
-        precondition(!menu.title.contains("tok/s") && menu.metricTitles.contains("Generated: checking"),
+        precondition(!menu.primaryTitles.contains("Gen: 33 tok/s") && menu.metricTitles.contains("Generated: checking"),
                      "same-address rebind inherited metrics while new sample was pending")
         precondition(menu.rendered?.item(withTitle: "Copy API Endpoint (/v1)")?.isEnabled == false &&
                      menu.rendered?.item(withTitle: "Copy Advertised Model ID")?.isEnabled == false,
                      "same-address rebind inherited copy values")
         print("PASS: unchanged endpoint text, new socket generation clears rate and counts before metrics return")
         menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 41))
-        require(menu.title.contains("41 tok/s"), "new listener missing metrics")
+        require(menu.metricTitles.contains("Gen: 41 tok/s"), "new listener missing metrics")
         menu.checkHealth()
         respond(.ready)
         require(menu.metricsRequests.count == 1, "no metrics refresh")
         menu.metricsRequests.removeFirst().resume(throwing: ListenerChanged())
-        require(!menu.modelLoaded && !menu.title.contains("tok/s") &&
+        require(!menu.modelLoaded && !menu.primaryTitles.contains { $0.contains("tok/s") } &&
                 menu.rendered?.item(withTitle: "Restart Server")?.isEnabled == false,
                 "listener replaced during details retained owned readiness")
         precondition(menu.rendered?.item(withTitle: "Copy API Endpoint (/v1)")?.isEnabled == false &&
@@ -963,7 +963,7 @@ struct MenuTests {
         menu.metricsRequests.removeFirst().resume(throwing: ProbeError.unsupported)
         require(menu.metricTitles.contains("Gen: not supported") && menu.metricTitles.contains("Generated: not supported"),
                 "unsupported metrics did not update the menu")
-        precondition(!menu.title.contains("tok/s"), "stale rate after unavailable metrics")
+        precondition(!menu.primaryTitles.contains { $0.contains("tok/s") }, "stale rate after unavailable metrics")
         menu.checkHealth()
         respond(.ready)
         require(menu.metricsRequests.count == 1, "no stalled metrics")
@@ -1002,7 +1002,8 @@ struct MenuTests {
         tick()
         menu.checkHealth()
         tick()
-        precondition(!menu.title.contains("tok/s") && menu.healthRequests.isEmpty, "stale metrics or cleared new poll")
+        precondition(!menu.primaryTitles.contains { $0.contains("tok/s") } && menu.healthRequests.isEmpty,
+                     "stale metrics or cleared new poll")
 
         guard let owner = menu.observedOwner else { print("FAIL: missing fake child identity"); exit(1) }
         let beforePreset = history()
@@ -1035,7 +1036,7 @@ struct MenuTests {
         require(quit && !menu.isRunning && history().hasSuffix("start\nstop\n"), "GUI quit failed")
         menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 42))
         tick()
-        precondition(!menu.title.contains("tok/s"))
+        precondition(!menu.primaryTitles.contains { $0.contains("tok/s") })
         menu.startServer()
         require(menu.healthRequests.count == 1, "preflight did not start")
         precondition(menu.prepareToQuit { _ in exit(1) } == .terminateNow)
@@ -1076,7 +1077,7 @@ struct MenuTests {
         let safeURL = "http://\(menu.observed)/v1"
         menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 51, promptRate: 70,
                                                                     generated: 24, promptTokens: 90))
-        require(menu.title.contains("51 tok/s"), "verified GUI metrics missing")
+        require(menu.metricTitles.contains("Gen: 51 tok/s"), "verified GUI metrics missing")
 
         var copyChecks: [(source: Observation, reply: CheckedContinuation<Bool, Never>)] = []
         menu.copyListenerIsCurrent = { selection in
@@ -1127,7 +1128,7 @@ struct MenuTests {
                                                                     generated: 0, promptTokens: 3, processing: 0))
         require(Set(["Gen: checking after reset", "Prompt: checking after reset", "Generated: 0 tokens",
                      "Prompt total: 3 tokens", "Processing: 0"]).isSubset(of: menu.metricTitles) &&
-                !menu.title.contains("tok/s"), "reset did not render new counts while suppressing both rates")
+                !menu.primaryTitles.contains { $0.contains("tok/s") }, "reset did not render new counts while suppressing both rates")
         refreshVerified()
         menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 0, promptRate: 0, deferred: 0))
         require(Set(["Gen: 0 tok/s", "Prompt: 0 tok/s", "Queued: 0"]).isSubset(of: menu.metricTitles),
@@ -1137,11 +1138,11 @@ struct MenuTests {
         require(menu.metricTitles.contains("Gen: not supported"), "unsupported result did not replace the sample")
         refreshVerified()
         menu.metricsRequests.removeFirst().resume(throwing: ProbeError.offline)
-        require(menu.metricTitles.contains("Gen: stale") && !menu.title.contains("tok/s"),
+        require(menu.metricTitles.contains("Gen: stale") && !menu.primaryTitles.contains { $0.contains("tok/s") },
                 "a failed refresh left a live metric")
         refreshVerified()
         menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 51))
-        require(menu.title.contains("51 tok/s"), "live metrics did not return after stale data")
+        require(menu.metricTitles.contains("Gen: 51 tok/s"), "live metrics did not return after stale data")
         let priorAPI = menu.rendered!.item(withTitle: apiTitle)!
         let priorModel = menu.rendered!.item(withTitle: modelTitle)!
         let inFlight = copyCheck(priorAPI)
@@ -1149,7 +1150,7 @@ struct MenuTests {
         menu.checkHealth()
         respond(.ready)
         require(menu.authRequests.count == 1, "the same listener was not rechecked")
-        precondition(menu.modelLoaded && menu.title.contains("51 tok/s") && menu.metricsRequests.isEmpty,
+        precondition(menu.modelLoaded && menu.metricTitles.contains("Gen: 51 tok/s") && menu.metricsRequests.isEmpty,
                      "pending same-socket proof cleared readiness or metrics")
         menu.authRequests.removeFirst().resume(returning: .unverified)
         require(!menu.modelLoaded && menu.title.contains("backend authentication not verified")
@@ -1166,7 +1167,7 @@ struct MenuTests {
         menu.authRequests.removeFirst().resume(returning: .verified)
         require(menu.modelLoaded && menu.metricsRequests.count == 1, "successful retry did not restore readiness")
         menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 52))
-        require(menu.title.contains("52 tok/s"), "successful retry did not restore metrics")
+        require(menu.metricTitles.contains("Gen: 52 tok/s"), "successful retry did not restore metrics")
         let oldAPI = menu.rendered!.item(withTitle: apiTitle)!
         let oldModel = menu.rendered!.item(withTitle: modelTitle)!
         let oldListener = menu.detailsListener
@@ -1176,7 +1177,7 @@ struct MenuTests {
         // Identical displayed URL and model ID on a different socket must not
         // make an item rendered for the old socket current again.
         menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 53))
-        require(menu.title.contains("53 tok/s"), "replacement listener did not supply fresh details")
+        require(menu.metricTitles.contains("Gen: 53 tok/s"), "replacement listener did not supply fresh details")
         rejectCopies(oldAPI, oldModel)
         expectCopy(menu.rendered!.item(withTitle: apiTitle)!, safeURL)
         expectCopy(menu.rendered!.item(withTitle: modelTitle)!, "fake-advertised-model")
@@ -1262,7 +1263,7 @@ struct MenuTests {
                                                                       promptTokens: 81, decodes: 12, processing: 0))
         let expectedReadout: Set<String> = ["Model: fake-advertised-model", "Gen: 1 tok/s", "Prompt: 27 tok/s",
                                             "Generated: 35 tokens", "Prompt total: 81 tokens", "Processing: 0",
-                                            "Queued: not reported", "Decodes: 12"]
+                                            "Queued: not reported", "Backend Decode Calls: 12"]
         require(expectedReadout.isSubset(of: menu.rendered!.items.map(\.title)),
                 "verified ready external listener did not show model and measurements in the primary menu")
         precondition(menu.title.contains("External (read-only)") && menu.title.hasSuffix(" — ready")
@@ -1512,7 +1513,7 @@ struct MenuTests {
             """)
         pollWire(live, (403, ""), health: .failed(.authentication))
         let liveTitles: Set<String> = ["Gen: 31 tok/s", "Prompt: 47 tok/s", "Generated: 59 tokens", "Prompt total: 71 tokens",
-                                      "Decodes: 83", "Processing: 0", "Queued: 2", modelAuth]
+                                      "Backend Decode Calls: 83", "Processing: 0", "Queued: 2", modelAuth]
         require(liveTitles.isSubset(of: configured.primaryTitles), "protected health or models hid public metrics")
         precondition(!configured.primaryTitles.contains { $0.hasSuffix(" — ready") || $0 == modelRow })
         precondition(configured.rendered?.item(withTitle: apiTitle)?.isEnabled == false && !configured.modelLoaded)

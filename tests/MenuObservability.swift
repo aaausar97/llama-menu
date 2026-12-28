@@ -218,6 +218,11 @@ struct MenuObservability {
         let chatPort = env["LLAMA_SERVER_PORT"]!, embedPort = env["EMBEDDINGS_PORT"]!
         var copied: [String] = []
         let menu = FixtureMenu(preferences: defaults, clipboard: { copied.append($0) })
+        if !memory && env["CAPTURE_BASELINE"] != "1" {
+            // Keep geometry deterministic from the first sample; no extra
+            // HTTP polls are needed to install this reading on later opens.
+            menu.readMacMemory = { .init(swap: 2 * 1024 * 1024, pressure: 1) }
+        }
         menu.launchEnvironment.env.removeValue(forKey: "LLAMA_SERVER_HOST")
         menu.launchEnvironment.env.removeValue(forKey: "LLAMA_SERVER_PORT")
         menu.launchEnvironment.env["LLAMA_SERVER_BIN"] = env["CONTROLLED_SERVER"]!
@@ -343,6 +348,21 @@ struct MenuObservability {
             try String(contentsOfFile: "tests/fixtures/\(name)", encoding: .utf8)
         }
         let captureBaseline = env["CAPTURE_BASELINE"] == "1"
+        let pressureAdvice = "Try a smaller model"
+        func pressureRow(_ state: String, swap: String? = nil) -> String {
+            let swapText = swap.map { "Swap used: \($0) · " } ?? ""
+            return "Mac · \(swapText)Pressure: ● \(state)" + (state == "Normal" ? "" : " · \(pressureAdvice)")
+        }
+        func checkPressureDot(_ text: NSTextView, _ state: String, color: NSColor) throws {
+            let storage = (text.textLayoutManager?.textContentManager as? NSTextContentStorage)?.textStorage
+                ?? text.textStorage
+            let marker = (text.string as NSString).range(of: "● \(state)")
+            let foreground = marker.location == NSNotFound ? nil :
+                storage?.attribute(.foregroundColor, at: marker.location, effectiveRange: nil) as? NSColor
+            guard foreground == color else {
+                throw Failure(message: "missing semantic \(state) pressure dot color: \(text.string)")
+            }
+        }
         func compactGeometry(_ textView: NSTextView, _ popover: NSPopover, label: String,
                              required: @autoclosure () -> [String], forbidden: [String] = [], capture: Bool = true) throws {
             RunLoop.current.run(until: Date().addingTimeInterval(0.2))
@@ -459,10 +479,10 @@ struct MenuObservability {
         let b8500After = try fixtureText("embeddings-b8500-after.prom")
         let b13735Modern = try fixtureText("embeddings-b13735-metrics-3.prom")
         let compactStarting = "Chat · Starting · 127.0.0.1:\(chatPort)"
-        func writeChatMetrics(decode: Int) throws {
+        func writeChatMetrics(decode: Int, generated: Int = 1, input: Int = 36) throws {
             try Data("""
-                llamacpp:prompt_tokens_total 23
-                llamacpp:tokens_predicted_total 17
+                llamacpp:prompt_tokens_total \(input)
+                llamacpp:tokens_predicted_total \(generated)
                 llamacpp:predicted_tokens_seconds 19
                 llamacpp:prompt_tokens_seconds 64
                 llamacpp:n_decode_total \(decode)
@@ -510,6 +530,20 @@ struct MenuObservability {
             return (popover, content, text)
         }
 
+        func webBanner(_ view: NSView) -> String? {
+            views(view, NSTextField.self).first {
+                !$0.isHiddenOrHasHiddenAncestor && $0.stringValue.hasPrefix("Web chat:")
+            }?.stringValue
+        }
+        func occurrences(_ text: String, in rendered: String) -> Int {
+            rendered.components(separatedBy: text).count - 1
+        }
+        func checkWeb(_ view: NSView, _ expected: String?) throws {
+            guard webBanner(view) == expected else {
+                throw Failure(message: "Web chat banner: expected \(expected ?? "none"), got \(webBanner(view) ?? "none")")
+            }
+        }
+
         try Data().write(to: hold)
         try Data().write(to: home.appending(path: "embed-ready"))
         // The initial launch poll can take the verbatim b8500 pre-request sample.
@@ -520,13 +554,19 @@ struct MenuObservability {
         guard wait({ readout.string.contains(":\(embedPort) — ready") }),
               !readout.string.contains(":\(chatPort) — ready"), !chatStatus.stringValue.hasSuffix("server ready"),
               panel.isVisible else { throw Failure(message: "slow chat blocked embeddings or reported false readiness: \(readout.string)") }
-        if let (popover, _, text) = startingDropdown {
+        if let (popover, dropdown, text) = startingDropdown {
+            try checkWeb(content, "Web chat: waiting for Chat readiness")
+            try checkWeb(dropdown, "Web chat: waiting for Chat readiness")
+            guard occurrences("127.0.0.1:\(chatPort)", in: text.string) == 1,
+                  occurrences("127.0.0.1:\(chatPort)", in: readout.string) == 1 else {
+                throw Failure(message: "pending Chat repeats the live address")
+            }
             func startingRSS() -> [String] {
                 guard memory else { return [] }
                 return text.string.components(separatedBy: "Embeddings ·")[0].components(separatedBy: "\n")
-                    .filter { $0.hasPrefix("RSS: ") }
+                    .filter { $0.hasPrefix("Server RAM: ") }
             }
-            if memory, startingRSS().count != 1 || startingRSS() == ["RSS: 0 B"] {
+            if memory, startingRSS().count != 1 || startingRSS() == ["Server RAM: 0 B"] {
                 throw Failure(message: "starting Chat did not show real nonzero RSS")
             }
             try compactGeometry(text, popover, label: "starting and auth not verified",
@@ -537,17 +577,8 @@ struct MenuObservability {
         try FileManager.default.removeItem(at: hold)
         guard wait({
             readout.string.contains(":\(chatPort) — ready") &&
-                readout.string.contains("Embeddings · Backend decode calls: 0") &&
-                readout.string.contains("Embeddings · Input tokens: not reported") &&
-                readout.string.contains("Embeddings · Input throughput: not reported") &&
-                readout.string.contains("Embeddings · Completed requests: not reported") &&
-                readout.string.contains("Embeddings · Processing now: 0") &&
                 readout.string.contains("Embeddings · Queued now: 0") &&
-                readout.string.contains("Embeddings · Generation: n/a") &&
-                !readout.string.contains("Embeddings · Prompt total: 0 tokens") &&
-                !readout.string.contains("Embeddings · Gen:") &&
-                !readout.string.contains("Embeddings · Generated:") &&
-                readout.string.contains("Prompt total: 23 tokens")
+                readout.string.contains("Prompt total: 36 tokens")
         }),
               button("Stop Embeddings")?.isEnabled == true, button("Restart Embeddings")?.isEnabled == true
         else { throw Failure(message: "settings did not expose both live roles and verified actions: \(readout.string)") }
@@ -561,7 +592,7 @@ struct MenuObservability {
         let (popover, dropdownContent, dropdownReadout) = try showCompact()
         let openCount = shows
         let chatBase = ["Chat · Ready · 127.0.0.1:\(chatPort)", "Model: fixture/chat:current",
-                        "Generation: 19 tok/s · Input: 64 tok/s", "Generated: 17 tokens · Input tokens: 23 tokens",
+                        "Generation: 19 tok/s · Input: 64 tok/s", "Generated: 1 token · Input: 36 tokens",
                         "Processing: 0 · Queued: 2"]
         let embedLines = ["Embeddings · Ready · 127.0.0.1:\(embedPort)", "Model: fixture/embeddings:v1.5"]
         let placeholders = ["not reported", "Generation: n/a", "Completed requests", "PID:"]
@@ -591,6 +622,39 @@ struct MenuObservability {
                 }
             }
         }
+        if !captureBaseline {
+            var regressions: [String] = []
+            for (surface, view, text) in [("dropdown", dropdownContent, dropdownReadout.string),
+                                          ("inspection", content, readout.string)] {
+                if let banner = webBanner(view) { regressions.append("\(surface) repeats verified Chat: \(banner)") }
+                for value in ["127.0.0.1:\(chatPort)", "127.0.0.1:\(embedPort)",
+                              "fixture/chat:current", "fixture/embeddings:v1.5"]
+                    where occurrences(value, in: text) != 1 {
+                    regressions.append("\(surface) should show \(value) exactly once")
+                }
+                let states = text.split(separator: "\n").filter { $0.contains(" · Ready · ") || $0.hasSuffix(" — ready") }
+                if states.count != 2 { regressions.append("\(surface) should show two readiness summaries: \(states)") }
+                if text.contains("Decodes:") || text.contains("Completed requests") ||
+                    text.split(separator: "\n").contains(where: { $0.hasPrefix("Embeddings · ") && ($0.contains("n/a") || $0.contains("not reported")) }) {
+                    regressions.append("\(surface) shows inaccurate decode or unsupported embedding rows")
+                }
+                if text.contains("chat.gguf") || text.contains("nomic-embed-text-v1.5.Q4_K_M.gguf") {
+                    regressions.append("\(surface) repeats an advertised model under its launch filename")
+                }
+            }
+            if !dropdownReadout.string.contains(chatBase[3]) || !readout.string.contains("Generated: 1 token\n") {
+                regressions.append("missing singular count or compact Generated/Input copy")
+            }
+            if !readout.string.contains("Embeddings · Backend Decode Calls: 0") ||
+                !readout.string.contains("Embeddings · Processing now: 0") {
+                regressions.append("missing measured b8500 decode/processing zero")
+            }
+            if readout.string.contains("Embeddings · Input tokens:") ||
+                readout.string.contains("Embeddings · Input throughput:") {
+                regressions.append("legacy b8500 embedding input zeros were not suppressed in inspection")
+            }
+            guard regressions.isEmpty else { throw Failure(message: regressions.joined(separator: "\n")) }
+        }
         try paired("initial paired b8500", chatDecode: 31, embedDecode: 0)
         try awaitViewport(.secondary, .embeddings, .visible, decode: 0)
         if memory {
@@ -599,7 +663,7 @@ struct MenuObservability {
             }
             func rssRows() -> [[String]] {
                 dropdownReadout.string.components(separatedBy: "Embeddings · ").prefix(2).map {
-                    $0.components(separatedBy: "\n").filter { $0.hasPrefix("RSS: ") }
+                    $0.components(separatedBy: "\n").filter { $0.hasPrefix("Server RAM: ") }
                 }
             }
             func macRows() -> [String] {
@@ -614,7 +678,7 @@ struct MenuObservability {
                 return id
             }
             let native = rssRows()
-            guard native.count == 2, native.allSatisfy({ $0.count == 1 && $0[0] != "RSS: 0 B" }) else {
+            guard native.count == 2, native.allSatisfy({ $0.count == 1 && $0[0] != "Server RAM: 0 B" }) else {
                 throw Failure(message: "default paired dropdown missing two nonzero owned fixture RSS rows")
             }
             try compactGeometry(dropdownReadout, popover, label: "native paired RSS",
@@ -627,7 +691,7 @@ struct MenuObservability {
             var chatSample: MemoryTelemetry.ProcessSample? = .init(runtime: chatID, rss: 1536)
             var embedSample: MemoryTelemetry.ProcessSample? = .init(runtime: embedID, rss: 0)
             var swap: UInt64? = 2 * 1024 * 1024
-            var pressure: Int32? = 1
+            var pressure: Int32? = 2
             var processReads: [pid_t] = []
             var macReads = 0
             menu.readProcessMemory = { pid in
@@ -642,7 +706,7 @@ struct MenuObservability {
             }
             func memoryRows(_ chat: String?, _ embed: String?, _ mac: String? = nil) -> Bool {
                 shows == openCount && shownPopover === popover &&
-                    rssRows() == [chat.map { ["RSS: \($0)"] } ?? [], embed.map { ["RSS: \($0)"] } ?? []] &&
+                    rssRows() == [chat.map { ["Server RAM: \($0)"] } ?? [], embed.map { ["Server RAM: \($0)"] } ?? []] &&
                     macRows() == (mac.map { [$0] } ?? [])
             }
             menu.holdDetailsAt = .init(host: "127.0.0.1", port: UInt16(chatPort)!)
@@ -655,14 +719,24 @@ struct MenuObservability {
             defer { releaseDetails() }
             menu.checkHealth()
             try require(wait({ menu.heldDetails != nil }), "Chat details did not suspend")
-            let fullMac = "Mac · Swap used: 2 MiB · Pressure: Normal"
-            try require(memoryRows("1.5 KiB", "0 B", fullMac), "wrong roles or missing nonzero/zero memory")
-            try compactGeometry(dropdownReadout, popover, label: "all paired telemetry",
-                                required: chatBase + embedLines + [
-                                    "Backend Decode Calls: 31", "Backend Decode Calls: 3", "Input: 1354 tok/s",
-                                    "Input tokens: 34 tokens", "Processing: 0 · Queued: 0",
-                                    "RSS: 1.5 KiB", "RSS: 0 B", fullMac
-                                ], capture: false)
+            let warning = pressureRow("Warning", swap: "2 MiB")
+            let normal = pressureRow("Normal", swap: "2 MiB")
+            let pairedTelemetry = chatBase + embedLines + [
+                "Backend Decode Calls: 31", "Backend Decode Calls: 3", "Input: 1354 tok/s",
+                "Input tokens: 34 tokens", "Processing: 0 · Queued: 0", "Server RAM: 1.5 KiB", "Server RAM: 0 B"
+            ]
+            try require(memoryRows("1.5 KiB", "0 B", warning), "missing Warning advice or independent nonzero/zero memory")
+            try compactGeometry(dropdownReadout, popover, label: "all paired telemetry at Warning",
+                                required: pairedTelemetry + [warning], capture: false)
+            try checkPressureDot(dropdownReadout, "Warning", color: .systemOrange)
+            pressure = 1
+            try require(wait({ memoryRows("1.5 KiB", "0 B", normal) }, seconds: 7),
+                        "same-open stock tick did not clear Warning while swap stayed nonzero")
+            try compactGeometry(dropdownReadout, popover, label: "all paired telemetry back at Normal",
+                                required: pairedTelemetry + [normal], forbidden: [pressureAdvice, "Warning"], capture: false)
+            try checkPressureDot(dropdownReadout, "Normal", color: .systemGreen)
+            try require(RuntimeID.readLive(chatID.pid) == chatID && RuntimeID.readLive(embedID.pid) == embedID,
+                        "pressure transition automatically stopped/replaced a paired child")
             processReads.removeAll()
             macReads = 0
             _ = menu.makeDropdownMenu()
@@ -685,10 +759,14 @@ struct MenuObservability {
             swap = nil
             pressure = 2
             menu.checkHealth()
-            try require(memoryRows("8 KiB", nil, "Mac · Pressure: Warning"), "failed RSS/swap read hid independent samples")
+            try require(memoryRows("8 KiB", nil, pressureRow("Warning")), "failed RSS/swap read hid independent samples")
             pressure = 4
             menu.checkHealth()
-            try require(memoryRows("8 KiB", nil, "Mac · Pressure: Critical"), "critical pressure mapping")
+            let critical = pressureRow("Critical")
+            try require(memoryRows("8 KiB", nil, critical), "critical pressure mapping and advice")
+            try compactGeometry(dropdownReadout, popover, label: "paired Critical without swap",
+                                required: [critical], capture: false)
+            try checkPressureDot(dropdownReadout, "Critical", color: .systemRed)
             pressure = nil
             menu.checkHealth()
             try require(memoryRows("8 KiB", nil), "missing Mac readings left a row")
@@ -699,7 +777,7 @@ struct MenuObservability {
             // Restore native reads, then let the real owned fixture exit itself.
             menu.readProcessMemory = MemoryTelemetry.readProcess
             menu.checkHealth()
-            try require(rssRows().allSatisfy({ $0.count == 1 && $0[0] != "RSS: 0 B" }), "native RSS did not recover")
+            try require(rssRows().allSatisfy({ $0.count == 1 && $0[0] != "Server RAM: 0 B" }), "native RSS did not recover")
             let exit = home.appending(path: "exit-embed")
             try Data().write(to: exit)
             try require(wait({ RuntimeID.readLive(embedID.pid) != embedID }), "Embeddings fixture did not exit")
@@ -733,7 +811,7 @@ struct MenuObservability {
                 throw Failure(message: "could not restart Embeddings")
             }
             restart.performClick(nil)
-            try require(wait({ rssRows().last == ["RSS: 16 KiB"] }),
+            try require(wait({ rssRows().last == ["Server RAM: 16 KiB"] }),
                         "restart did not display the replacement's own RSS")
             try require(replacement != nil && replacement != unbound && replacement != embedID, "restart did not replace identity")
             try checkCopies(chatPort, embedPort)
@@ -765,7 +843,45 @@ struct MenuObservability {
             try require(wait({ dropdownReadout.string.contains("Endpoint: \(bind) · Ready") }), "outside listener not shown")
             try require(processReads.isEmpty && memoryRows(nil, nil, "Mac · Swap used: 4 KiB"),
                         "outside listener got an RSS read/row or affected Mac telemetry")
-            print("PASS: native starting/live RSS, self-exit, zero and absent memory, identity mismatch and launch miss, stop/restart, outside exclusion, automatic updates and unscrolled glyphs in one dropdown")
+            popover.close()
+            menu.externalFixture = nil
+            menu.readProcessMemory = MemoryTelemetry.readProcess
+            try require(choose("Single Server", in: profile), "could not choose Single Server for memory transition")
+            guard let singleRole = popup("Server Role"), choose("Chat", in: singleRole),
+                  let model = menu.makeMenu().items.first(where: { $0.title.hasPrefix("chat.gguf (") }),
+                  model.isEnabled, let launch = model.action,
+                  app.sendAction(launch, to: model.target, from: model),
+                  wait({ button("Copy API Endpoint (/v1)")?.isEnabled == true &&
+                         readout.string.contains("Chat · Model: fixture/chat:current") }) else {
+                throw Failure(message: "could not launch a verified single Chat fixture")
+            }
+            let singleID = try runtime(chatPort)
+            swap = 2 * 1024 * 1024
+            pressure = 2
+            menu.checkHealth()
+            let (single, singleContent, singleText) = try showCompact()
+            let singleOpenCount = shows
+            let singleRSS = singleText.string.components(separatedBy: "\n").filter { $0.hasPrefix("Server RAM: ") }
+            try require(singleRSS.count == 1 && singleRSS[0] != "Server RAM: 0 B", "missing single native RSS")
+            let singleTelemetry = chatBase + ["Backend Decode Calls: 31"] + singleRSS
+            try compactGeometry(singleText, single, label: "all single telemetry at Warning",
+                                required: singleTelemetry + [warning], capture: false)
+            try checkPressureDot(singleText, "Warning", color: .systemOrange)
+            pressure = 1
+            try require(wait({ singleText.string.contains(normal) }, seconds: 7), "single stock tick did not publish Normal")
+            try require(shows == singleOpenCount && shownPopover === single &&
+                        single.contentViewController?.view === singleContent &&
+                        views(singleContent, NSTextView.self).first === singleText &&
+                        RuntimeID.readLive(singleID.pid) == singleID &&
+                        button("Copy API Endpoint (/v1)")?.isEnabled == true,
+                        "single pressure transition reopened the view or stopped/replaced the child")
+            let currentRAM = singleText.string.components(separatedBy: "\n").filter { $0.hasPrefix("Server RAM: ") }
+            try require(currentRAM.count == 1 && currentRAM[0] != "Server RAM: 0 B", "Normal lost real single Server RAM")
+            try compactGeometry(singleText, single, label: "all single telemetry back at Normal",
+                                required: chatBase + ["Backend Decode Calls: 31", normal] + currentRAM,
+                                forbidden: [pressureAdvice, "Warning"], capture: false)
+            try checkPressureDot(singleText, "Normal", color: .systemGreen)
+            print("PASS: starting/live Server RAM, zero/absent readings, identity, outside exclusion, and single/paired Warning→Normal in the same dropdown with unchanged swap, visible advice and no automatic stops")
             return
         }
 
@@ -805,6 +921,12 @@ struct MenuObservability {
         try automatic(captureBaseline ? "Embeddings · Backend decode calls: 4" : "Backend Decode Calls: 4\n", in: dropdownReadout)
         try paired("second automatic paired modern", chatDecode: 42, embedDecode: 4,
                    input: ["Input: 1354 tok/s", "Input tokens: 34 tokens"])
+        if !captureBaseline {
+            guard wait({ readout.string.contains("Embeddings · Input tokens: 34 tokens") &&
+                         readout.string.contains("Embeddings · Input throughput: 1354 tok/s") }) else {
+                throw Failure(message: "modern embedding totals or rates missing from inspection")
+            }
+        }
         let chatLines = chatBase + ["Backend Decode Calls: 42"]
         try awaitViewport(.secondary, .embeddings, .visible, decode: 4)
         if !captureBaseline {
@@ -863,6 +985,7 @@ struct MenuObservability {
                 try compactGeometry(dropdownReadout, popover, label: label,
                                     required: embedLines + need, forbidden: placeholders + omit, capture: false)
             }
+            try writeChatMetrics(decode: 43, generated: 0, input: 0)
             try sample("""
                 llamacpp:n_decode_total 5
                 llamacpp:prompt_tokens_total 34
@@ -870,29 +993,54 @@ struct MenuObservability {
                 llamacpp:requests_processing 0
                 """, label: "genuine zero", need: ["Backend Decode Calls: 5", "Input: 0 tok/s", "Input tokens: 34 tokens", "Processing: 0"],
                        detailed: ["Embeddings · Input throughput: 0 tok/s"])
+            try automatic("Generated: 0 tokens · Input: 0 tokens", in: dropdownReadout)
+            try compactGeometry(dropdownReadout, popover, label: "zero Chat counts",
+                                required: ["Generated: 0 tokens · Input: 0 tokens", "Backend Decode Calls: 43"],
+                                forbidden: ["Generation: 19 tok/s"], capture: false)
+            guard readout.string.contains("Generated: 0 tokens\n"),
+                  readout.string.contains("Prompt total: 0 tokens\n") else {
+                throw Failure(message: "inspection lost measured zero Chat counts after reset")
+            }
+            try writeChatMetrics(decode: 44, generated: 17)
             try sample("""
                 llamacpp:n_decode_total 6
                 llamacpp:prompt_tokens_seconds 42
                 llamacpp:requests_deferred 0
                 """, label: "no total but independent rate and queue", need: ["Backend Decode Calls: 6", "Input: 42 tok/s", "Queued: 0"],
-                       omit: ["Input tokens: 34 tokens"], detailed: ["Embeddings · Input tokens: not reported"])
+                       omit: ["Input tokens: 34 tokens"], detailed: ["Embeddings · Input throughput: 42 tok/s"])
+            guard !readout.string.contains("Embeddings · Input tokens:") else {
+                throw Failure(message: "missing input total left an inspection row")
+            }
+            try automatic("Generated: 17 tokens · Input: 36 tokens", in: dropdownReadout)
+            try compactGeometry(dropdownReadout, popover, label: "plural Chat counts",
+                                required: ["Generated: 17 tokens · Input: 36 tokens", "Backend Decode Calls: 44",
+                                           "Generation: 19 tok/s · Input: 64 tok/s"], capture: false)
+            guard readout.string.contains("Generated: 17 tokens\n") else {
+                throw Failure(message: "inspection lost plural Chat generation")
+            }
+            try writeChatMetrics(decode: 42)
             try sample("""
                 llamacpp:n_decode_total 7
                 llamacpp:prompt_tokens_total 35
                 """, label: "no rate but independent total", need: ["Backend Decode Calls: 7", "Input tokens: 35 tokens"],
-                       omit: ["Input: 42 tok/s", "Input: 0 tok/s"])
+                       omit: ["Input: 42 tok/s", "Input: 0 tok/s"],
+                       detailed: ["Embeddings · Input tokens: 35 tokens"])
+            guard !readout.string.contains("Embeddings · Input throughput:") else {
+                throw Failure(message: "missing input rate left an inspection row")
+            }
             try sample("""
                 llamacpp:n_decode_total 1
                 llamacpp:prompt_tokens_total 3
                 llamacpp:prompt_tokens_seconds 999
                 """, label: "reset", need: ["Backend Decode Calls: 1", "Input tokens: 3 tokens", "Metrics: rates checking after reset"],
-                       omit: ["999 tok/s", "35 tokens"], detailed: ["Embeddings · Input throughput: checking after reset"])
+                       omit: ["999 tok/s", "35 tokens"],
+                       detailed: ["Embeddings · Input tokens: 3 tokens", "Embeddings · Metrics: rates checking after reset"])
             try sample("stale", label: "stale", need: ["Metrics: stale"],
                        omit: ["Backend Decode Calls: 1", "Input tokens: 3 tokens", "999 tok/s"],
-                       detailed: ["Embeddings · Backend decode calls: stale", "Prompt total: 23 tokens"])
+                       detailed: ["Embeddings · Metrics: stale", "Prompt total: 36 tokens"])
             try writeEmbeddingsMetrics("disabled")
             menu.checkHealth()
-            guard wait({ readout.string.contains("Embeddings · Backend decode calls: not supported") })
+            guard wait({ readout.string.contains("Embeddings · Metrics: not supported") })
             else { throw Failure(message: "disabled sample did not reach inspection") }
             try compactGeometry(dropdownReadout, popover, label: "disabled", required: chatLines + embedLines,
                                 forbidden: placeholders + ["stale", "not supported", "not available"], capture: false)
@@ -931,7 +1079,23 @@ struct MenuObservability {
                     // Align the stop/reopen segment just after a real poll so
                     // the next stock tick cannot claim the stopped viewport.
                     try writeEmbeddingsMetrics(modernWithDistinctDecode)
-                    try automatic("Backend decode calls: 4", in: readout)
+                    try automatic("Backend Decode Calls: 4\n", in: readout)
+                }
+                if !captureBaseline {
+                    let advanced = menu.makeMenu().item(withTitle: "Advanced Settings")?.submenu?
+                        .item(withTitle: "📊 Metrics")?.submenu?.items.map(\.title) ?? []
+                    let decode = isChat ? 42 : 4
+                    guard advanced.contains("Backend Decode Calls: \(decode)"),
+                          !advanced.contains(where: { $0.hasPrefix("Decodes:") }) else {
+                        throw Failure(message: "Advanced Metrics does not label backend decode calls: \(advanced)")
+                    }
+                    if !isChat {
+                        guard advanced.contains("Input tokens: 34 tokens"),
+                              advanced.contains("Input throughput: 1354 tok/s"),
+                              !advanced.contains(where: { line in placeholders.contains(where: line.contains) }) else {
+                            throw Failure(message: "Advanced Metrics lost supported inputs or showed embedding placeholders: \(advanced)")
+                        }
+                    }
                 }
                 shownPopover = nil
                 guard app.sendAction(action, to: primary.target, from: primary), wait({ shownPopover === popover }),
@@ -940,16 +1104,14 @@ struct MenuObservability {
                 }
                 var required = ["\(roleName) · Ready · 127.0.0.1:\(chatPort)", "Model: \(advertised)"] + requiredMetrics
                 if !captureBaseline {
-                    menu.readMacMemory = { .init(swap: 2097152, pressure: 1) }
-                    menu.checkHealth()
                     let text = dropdownReadout.string
                     let lines = text.components(separatedBy: "\n")
-                    let mac = "Mac · Swap used: 2 MiB · Pressure: Normal"
+                    let mac = pressureRow("Normal", swap: "2 MiB")
                     guard lines.contains(mac) else {
                         throw Failure(message: "single \(roleName): missing Mac memory backing line '\(mac)'\n\(text)")
                     }
-                    let rss = lines.filter { $0.hasPrefix("RSS: ") }
-                    guard rss.count == 1, rss[0] != "RSS: 0 B" else {
+                    let rss = lines.filter { $0.hasPrefix("Server RAM: ") }
+                    guard rss.count == 1, rss[0] != "Server RAM: 0 B" else {
                         throw Failure(message: "single \(roleName): expected exactly one nonzero owned fixture RSS backing line\n\(text)")
                     }
                     required += [rss[0], mac]
@@ -981,7 +1143,10 @@ struct MenuObservability {
         defaults.set(embedPort, forKey: "embeddingsPort")
         try singleCaptures()
 
-        let (singlePopover, _, singleReadout) = try showCompact()
+        let (singlePopover, singleContent, singleReadout) = try showCompact()
+        let configuredChat = "Web chat: http://127.0.0.1:\(chatPort) — configured address; no managed server"
+        try checkWeb(content, configuredChat)
+        try checkWeb(singleContent, configuredChat)
         try compactGeometry(singleReadout, singlePopover, label: "stopped", required: ["Stopped"], forbidden: ["Backend Decode Calls"], capture: false)
         try awaitViewport(.primary, .unknown, .absent)
         // Rendering-only external input. Inventory/socket and auth policy have
@@ -1025,9 +1190,11 @@ struct MenuObservability {
         start.performClick(nil)
         guard wait({
             readout.string.contains("/v1/chat/completions") && readout.string.contains(canary) &&
-                readout.string.contains("Embeddings · Backend decode calls: 4")
+                readout.string.contains("Embeddings · Backend Decode Calls: 4")
         }) else { throw Failure(message: "multiline filename did not reach the real role error alongside live embeddings") }
-        let (canaryPopover, _, canaryReadout) = try showCompact()
+        let (canaryPopover, canaryContent, canaryReadout) = try showCompact()
+        try checkWeb(content, "Web chat: Chat is not ready")
+        try checkWeb(canaryContent, "Web chat: Chat is not ready")
         try compactGeometry(canaryReadout, canaryPopover, label: "multiline model error",
                             required: [fakeHeading, fakeDecode, embedLines[0], "Backend Decode Calls: 4"], capture: false)
         try awaitViewport(.secondary, .embeddings, .visible, decode: 4)
@@ -1115,17 +1282,8 @@ struct MenuObservability {
             try require(wait { ready(chatPort) && item(model)?.isEnabled == true } && item("Open Web Chat")?.isEnabled == false,
                         "single Auto embeddings was not ready, or offered web chat")
             let embeddingMeasurements = menu.measurements
-            try require(embeddingMeasurements.contains("Generation: n/a") &&
-                        embeddingMeasurements.contains("Input throughput: not reported") &&
-                        embeddingMeasurements.contains("Input tokens: not reported") &&
-                        embeddingMeasurements.contains("Backend decode calls: 1") &&
-                        embeddingMeasurements.contains("Completed requests: not reported") &&
-                        embeddingMeasurements.contains("Processing now: 0") &&
-                        embeddingMeasurements.contains("Queued now: 0") &&
-                        !embeddingMeasurements.contains(where: {
-                            $0.hasPrefix("Gen: ") || $0.hasPrefix("Prompt: ") ||
-                                $0.hasPrefix("Generated: ") || $0.hasPrefix("Prompt total: ")
-                        }) && !(menu.titles.first?.contains("tok/s") ?? false),
+            try require(Set(embeddingMeasurements) == ["Backend Decode Calls: 1", "Processing now: 0", "Queued now: 0"] &&
+                        !(menu.titles.first?.contains("tok/s") ?? false),
                         "single Auto embeddings still showed generation metrics or hid decode/input semantics")
             try copy(model, "fixture/embeddings:v1.5")
             try require(logs().filter { $0.contains(" \(embedding) /v1/") && $0.hasSuffix("/v1/embeddings 200") }.count == 1,
@@ -1255,8 +1413,8 @@ struct MenuObservability {
             try require(wait {
                 failedCopies.allSatisfy { item($0)?.isEnabled == false } &&
                     menu.titles.contains(embeddings
-                        ? "Embeddings · \(embedding) · This app PID: \(failedPID) · 127.0.0.1:\(failedPort) — checking readiness"
-                        : "Chat · 127.0.0.1:\(failedPort) — checking readiness") &&
+                        ? "Embeddings · This app PID: \(failedPID) · 127.0.0.1:\(failedPort) — checking readiness"
+                        : "This app  Chat · PID: \(failedPID)  127.0.0.1:\(failedPort) — checking readiness") &&
                     (embeddings ? menu.measurements.contains("Prompt total: 53 tokens") :
                         menu.titles.contains("Embeddings · Input tokens: 97 tokens"))
             } && !ready(failedPort) && ready(healthyPort) && !stopped(failedPID) &&

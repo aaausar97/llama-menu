@@ -23,7 +23,7 @@ esac
 xcrun swiftc -target "$target" -D PROBE_TEST -D MENU_TEST -o "$tmp/menu-observability" \
     Sources/Shared/LaunchCore.swift Sources/Shared/OwnedChild.swift Sources/Shared/ProbeClient.swift \
     Sources/Shared/ServerInventory.swift Sources/Shared/Tailnet.swift Sources/Shared/GatewayPublication.swift \
-    Sources/Menu/MenuObservation.swift Sources/Menu/llama-menu.swift tests/MenuObservability.swift -framework Cocoa
+    Sources/Menu/MemoryProtection.swift Sources/Menu/MenuObservation.swift Sources/Menu/llama-menu.swift tests/MenuObservability.swift -framework Cocoa
 if [[ ${1:-} == --build-only ]]; then exit 0; fi
 profile='(version 1)(allow default)(deny network*)(deny signal)
     (deny mach-lookup (global-name "com.apple.cfprefsd.agent")

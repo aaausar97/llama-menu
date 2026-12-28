@@ -305,6 +305,22 @@ final class ProbeClient: Sendable {
         }
     }
 
+    // A generic 503 (e.g. all slots busy) is not proof of model loading.
+    // Return the bounded public health response without credentials or redirects.
+    func startupResponse() async throws -> (Int, Data) {
+        let (bytes, response) = try await session.bytes(from: baseURL.appending(path: "health"))
+        defer { bytes.task.cancel() }
+        guard let http = response as? HTTPURLResponse else { throw ProbeError.invalidPayload }
+        var data = Data()
+        if http.statusCode == 503 {
+            for try await byte in bytes {
+                guard data.count < 4096 else { throw ProbeError.invalidPayload }
+                data.append(byte)
+            }
+        }
+        return (http.statusCode, data)
+    }
+
     func health() async -> Health {
         struct Reply: Decodable { let status: String }
         do {

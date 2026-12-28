@@ -1327,8 +1327,14 @@ struct MenuObservability {
                 Set(try FileManager.default.contentsOfDirectory(atPath: home.path).filter { $0.hasPrefix("spawn-") })
             }
             menu.readMacMemory = { .init(swap: nil, pressure: 1) }
+            let advanced = menu.rendered?.item(withTitle: "Advanced Settings")?.submenu
+            try require(advanced?.item(withTitle: "Memory Protection: OFF") != nil, "expected default-off control")
             for protection in [false, true] {
-                defaults.set(protection, forKey: "memoryProtection")
+                if protection {
+                    let toggle = menu.rendered!.item(withTitle: "Advanced Settings")!.submenu!.item(withTitle: "Memory Protection: OFF")!
+                    app.sendAction(toggle.action!, to: toggle.target, from: toggle)
+                    try require(defaults.bool(forKey: "memoryProtection"), "preference not saved")
+                }
                 for scenario in ["timeout", "lost", "success"] {
                     if scenario != "success" { try Data().write(to: delay) }
                     defaults.set(false, forKey: "combinedProfile")
@@ -1364,6 +1370,73 @@ struct MenuObservability {
                     print("PASS Single Embeddings → Pair: \(scenario), protection=\(protection)")
                 }
             }
+            // Exercise the full menu path against a disposable loopback fixture,
+            // never the system pressure source, default preferences or real models.
+            let hold = home.appending(path: "hold-chat")
+            try Data().write(to: hold)
+            let beforeCancel = try spawns()
+            try send("Start Pair")
+            try require(wait { menu.titles.contains { $0.contains(":\(chatPort) — loading") } &&
+                logs().last?.hasSuffix("/health 503") == true }, "missing loading fixture")
+            menu.readMacMemory = { .init(swap: nil, pressure: 4) }
+            for second in 0...3 { menu.testPressureTick(at: Double(second)) }
+            try require(wait { !menu.isRunning && menu.titles.contains { $0.contains("load canceled") } }, "no verified cancellation")
+            try FileManager.default.removeItem(at: hold)
+            menu.readMacMemory = { .init(swap: nil, pressure: 1) }
+            for second in 4...9 { menu.testPressureTick(at: Double(second)) }
+            try require(try spawns().subtracting(beforeCancel).count == 1, "queued role survived cancellation")
+            print("PASS: strict owned Loading verified, cancellation reaped, queued role dropped")
+            try Data().write(to: delay)
+            try FileManager.default.removeItem(at: home.appending(path: "embed-ready"))
+            try send("Start Pair")
+            try require(wait { ready(chatPort) && menu.titles.contains { $0.contains(":\(embedPort) — loading") } },
+                        "partial pair not loading")
+            let peer = pid(chatPort, "chat.gguf")!, loading = pid(embedPort, embedding)!
+            menu.readMacMemory = { .init(swap: nil, pressure: 4) }
+            for second in 10...13 { menu.testPressureTick(at: Double(second)) }
+            try require(wait { menu.titles.contains { $0.contains("stop timed out · Critical") } } &&
+                        !stopped(peer) && !stopped(loading) && !menu.titles.contains { $0.contains("load canceled") },
+                        "guard timeout claimed success, escalated or disturbed peer")
+            try FileManager.default.removeItem(at: delay)
+            try require(wait { menu.checkHealth(); return stopped(loading) && ready(chatPort) &&
+                menu.titles.contains { $0.contains("exit confirmed after timeout") } }, "late guarded exit")
+            try send("Stop Chat")
+            try require(wait { stopped(peer) && item("Start Pair")?.isEnabled == true }, "survivor stop failed")
+            try Data().write(to: home.appending(path: "embed-ready"))
+            menu.readMacMemory = { .init(swap: nil, pressure: 1) }
+            for second in 14...19 { menu.testPressureTick(at: Double(second)) }
+            print("PASS: timeout did not escalate, claim cancellation or stop the ready peer")
+            let beforePair = try spawns()
+            menu.readMacMemory = { [weak menu] in .init(swap: UInt64.max, pressure: menu?.modelLoaded == true ? 4 : 2) }
+            try send("Start Pair")
+            try require(wait { ready(chatPort) && menu.titles.contains { $0.contains("Embeddings skipped: Critical") } },
+                        "second preflight missing")
+            try require(try spawns().subtracting(beforePair).count == 1 && !ready(embedPort), "unexpected second spawn")
+            let survivor = pid(chatPort, "chat.gguf")!
+            try send("Restart Chat")
+            try require(wait { menu.titles.contains { $0.contains("Chat skipped: Critical") } } && !stopped(survivor),
+                        "critical restart stopped ready child")
+            defaults.set(false, forKey: "combinedProfile")
+            menu.allowReplacement = true
+            menu.updateMenu()
+            try send(embedding)
+            try require(wait { menu.titles.contains { $0.contains("Embeddings skipped: Critical") } } &&
+                        !stopped(survivor) && ready(chatPort), "Single switch bypassed pressure preflight")
+            defaults.set(true, forKey: "combinedProfile")
+            menu.updateMenu()
+            try send("Stop Chat")
+            try require(wait { stopped(survivor) && item("Start Pair")?.isEnabled == true }, "manual stop failed")
+            let initial = try spawns()
+            menu.readMacMemory = { .init(swap: nil, pressure: nil) }
+            try send("Start Pair")
+            try require(wait { menu.titles.contains { $0.contains("Cannot verify memory pressure") } }, "missing telemetry accepted")
+            menu.readMacMemory = { .init(swap: nil, pressure: 4) }
+            try send("Start Pair")
+            try require(wait { menu.titles.contains { $0.contains("Critical memory pressure") } }, "critical accepted")
+            try require(try spawns() == initial, "pressure refusal spawned a child")
+            menu.resetAll()
+            try require(!defaults.bool(forKey: "memoryProtection"), "reset did not disable protection")
+            print("PASS: second preflight preserved Chat; critical switch and unavailable startup refused")
             return
         }
         let chatGate = home.appending(path: "hold-chat-route")

@@ -101,13 +101,23 @@ final class ServerLogHistory: @unchecked Sendable {
     }
 
     let id = UUID()
-    private let lock = NSLock()
+    // requestStop logs synchronously; allow that one reentrant append.
+    private let lock = NSRecursiveLock()
+    private var startupEnded = false
+
+    func whileStarting(_ body: () throws -> Void) rethrows {
+        try lock.withLock { if !startupEnded { try body() } }
+    }
     private var ring = [Event](repeating: .started, count: 128)
     private var next = 0
     private var count = 0
 
     func append(_ event: Event) {
         lock.withLock {
+            switch event {
+            case .started, .loading: break
+            default: startupEnded = true
+            }
             ring[next] = event
             next = (next + 1) % ring.count
             count = min(count + 1, ring.count)

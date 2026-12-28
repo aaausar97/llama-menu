@@ -6,7 +6,7 @@ run_menu_fixture() {
         Sources/Shared/LaunchCore.swift Sources/Shared/OwnedChild.swift Sources/Shared/ProbeClient.swift \
         Sources/Shared/ServerInventory.swift Sources/Shared/Tailnet.swift Sources/Shared/GatewayPublication.swift \
         Sources/CLI/TailnetGateway.swift Sources/CLI/TailnetRelay.swift \
-        Sources/Menu/MenuObservation.swift Sources/Menu/llama-menu.swift tests/MenuTests.swift -framework Cocoa
+        Sources/Menu/MemoryProtection.swift Sources/Menu/MenuObservation.swift Sources/Menu/llama-menu.swift tests/MenuTests.swift -framework Cocoa
     if [[ -n "$fixture" ]]; then
         LLAMA_SERVER_BIN=/bin/bash LLAMA_MODELS_DIR="$tmp" "$tmp/menu-tests" "$tmp" "$fixture"
     else
@@ -86,6 +86,10 @@ echo 'PASS: shell syntax (including setup.sh and scripts/setup-wired-memory.sh)'
 
 xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -o "$tmp/core-tests" Sources/Shared/LaunchCore.swift tests/LaunchCoreTests.swift
 "$tmp/core-tests" "$tmp"
+xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -o "$tmp/memory-tests" \
+    Sources/Shared/{LaunchCore,ProbeClient,ServerInventory,OwnedChild}.swift \
+    Sources/Menu/MemoryProtection.swift tests/MemoryProtectionTests.swift
+"$tmp/memory-tests"
 xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -o "$tmp/child-tests" \
     Sources/Shared/LaunchCore.swift Sources/Shared/OwnedChild.swift tests/OwnedChildTests.swift
 profile='(version 1)(allow default)(deny network*)(deny signal)(allow signal (target self) (target children))'

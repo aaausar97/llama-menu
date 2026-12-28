@@ -17,6 +17,7 @@ enum MemoryTelemetry {
     struct MacSample: Equatable {
         let swap: UInt64?
         private let pressure: Pressure?
+        var level: Int32? { pressure?.rawValue }
 
         private enum Pressure: Int32 {
             case normal = 1, warning = 2, critical = 4
@@ -118,6 +119,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     private static let advancedTitle = "Advanced Settings"
     private static let metricsTitle = "📊 Metrics"
     private final class Managed {
+        var generation: UInt64 = 0
+        var loadSocket: Observation?
+        var pastStartup = false
+        var pressureTimeout = false
         var child: OwnedChild?
         var memoryIdentity: RuntimeID?
         var rss: UInt64?
@@ -154,6 +159,27 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     private var idleFallback: (target: Bind, health: Health)?
     private var preflight: Task<Void, Never>?
     private var pairIssue: String?
+    private var protection = MemoryProtection()
+    private var memoryNotice: String?
+    private var generation: UInt64 = 0
+    private var pendingPair: Task<Void, Never>?
+    private var checkingLoad = false
+    private var protectionEnabled: Bool { preferences.bool(forKey: "memoryProtection") }
+    private let clockOrigin = ContinuousClock.now
+    #if MENU_TEST
+    private var testTime: Double?
+    func testPressureTick(at time: Double) {
+        testTime = time
+        sampleProtection()
+    }
+    #endif
+    private var uptime: Double {
+        #if MENU_TEST
+        if let testTime { return testTime }
+        #endif
+        let elapsed = clockOrigin.duration(to: .now).components
+        return Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+    }
     var currentModel: String = ""
     var isRunning: Bool { child != nil }
     private var lastHealth: Health? { primary.health }
@@ -278,6 +304,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             MainActor.assumeIsolated { self?.checkHealth(retryTransientRole: false, origin: .timer) }
         }
         RunLoop.main.add(timer, forMode: .common)
+        let memoryTimer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.sampleProtection() }
+        }
+        RunLoop.main.add(memoryTimer, forMode: .common)
     }
 
     // ─── MENU ────────────────────────────────────────────────────────────────────
@@ -635,6 +665,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             }
         }
         if let pairIssue { addStatus(pairIssue) }
+        if let memoryNotice, protectionEnabled { addStatus(memoryNotice) }
         menu.addItem(NSMenuItem.separator())
 
         // Model list with sizes
@@ -714,6 +745,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         let displayedTuning = displayedModelTuning()
         let adv = NSMenu(title: Self.advancedTitle)
         adv.autoenablesItems = false
+        adv.addItem(toggleItem("Memory Protection", on: protectionEnabled, action: #selector(toggleProtection)))
         adv.addItem(toggleItem("Memory Lock", on: settings.useMlock, action: #selector(tMlock)))
         adv.addItem(toggleItem("High Priority", on: settings.useHighPrio, action: #selector(tPrio)))
         adv.addItem(toggleItem("Flash Attention", on: settings.useFlashAttn, action: #selector(tFA)))
@@ -891,6 +923,32 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
 
     // ─── TOGGLES ─────────────────────────────────────────────────────────────────
 
+    @objc private func toggleProtection() {
+        setProtection(!protectionEnabled)
+        updateMenu()
+    }
+
+    private func setProtection(_ enabled: Bool) {
+        preferences.set(enabled, forKey: "memoryProtection")
+        protection.enabled = enabled
+        pendingPair?.cancel()
+        pendingPair = nil
+        memoryNotice = nil
+    }
+
+    private func permits(_ launch: PreparedLaunch) -> Bool {
+        guard protectionEnabled else { return true }
+        protection.enabled = true
+        let level = readMacMemory().level
+        if let reason = protection.refusal(level, at: uptime) {
+            memoryNotice = "\(launch.plan.role.title) skipped: \(reason) · \(launch.model)"
+            updateMenu()
+            return false
+        }
+        memoryNotice = nil
+        return true
+    }
+
     @objc func tMlock() { settings.useMlock.toggle(); applyLaunchTuning() }
     @objc func tPrio() { settings.useHighPrio.toggle(); applyLaunchTuning() }
     @objc func tFA() { settings.useFlashAttn.toggle(); applyLaunchTuning() }
@@ -951,6 +1009,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     }
 
     @objc private func selectProfile(_ control: NSPopUpButton) {
+        pendingPair?.cancel()
+        pendingPair = nil
         preferences.set(control.indexOfSelectedItem == 1, forKey: "combinedProfile")
         pairIssue = nil
         updateMenu()
@@ -1022,6 +1082,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
 
     @objc func resetAll() {
         settings.reset(defaults: preferences)
+        setProtection(false)
         for key in ["combinedProfile", "chatModel", "embeddingsModel", "embeddingsPort", "serverRole"] {
             preferences.removeObject(forKey: key)
         }
@@ -1123,6 +1184,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
 
     private func applyPair(_ only: ServerRole?) {
         guard combined, !changing, only == nil || primary.plan?.role != .embeddings else { return }
+        pendingPair?.cancel()
+        pendingPair = nil
         guard customFlags.isEmpty else {
             pairIssue = "Chat + Embeddings requires generated arguments. Clear Custom Flags or switch to Single Server."
             updateMenu()
@@ -1181,11 +1244,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                     try await checkBind(embedPlan, in: embeddings)
                     guard !Task.isCancelled else { return }
                     preflight = nil
+                    guard permits(chatPlan) else { changing = false; updateMenu(); return }
                     if let singleEmbeddings { try await vacateSingleEmbeddings(singleEmbeddings) }
-                    // Each slot reaps, checks availability and polls readiness independently.
-                    async let chatStarted: Void = applyPrepared(chatPlan, in: primary, replaceUnchanged: false)
-                    async let embedStarted: Void = applyPrepared(embedPlan, in: embeddings, replaceUnchanged: false)
-                    _ = await (chatStarted, embedStarted)
+                    if protectionEnabled {
+                        if await applyPrepared(chatPlan, in: primary, replaceUnchanged: false) {
+                            queueEmbeddings(embedPlan)
+                        }
+                    } else {
+                        async let chatStarted = applyPrepared(chatPlan, in: primary, replaceUnchanged: false)
+                        async let embedStarted = applyPrepared(embedPlan, in: embeddings, replaceUnchanged: false)
+                        _ = await (chatStarted, embedStarted)
+                    }
                 } else if let prepared = chatPlan ?? embedPlan {
                     let server = prepared.plan.role == .chat ? primary : embeddings
                     let sibling = server === primary ? embeddings : primary
@@ -1227,19 +1296,57 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         }
     }
 
-    private func applyPrepared(_ prepared: PreparedLaunch, in server: Managed, replaceUnchanged: Bool) async {
+    // Do not hold the menu's changing flag across model loading: manual
+    // stops and new explicit requests must be able to discard the queue.
+    private func queueEmbeddings(_ prepared: PreparedLaunch) {
+        guard let chat = primary.child else { return }
+        pendingPair = Task { [weak self] in
+            while let self, !Task.isCancelled, self.protectionEnabled, self.combined,
+                  self.primary.child === chat, !chat.stopping, chat.running, self.primary.error == nil {
+                if self.modelLoaded {
+                    self.pendingPair = nil
+                    self.changing = true
+                    defer { self.changing = false; self.updateMenu() }
+                    if let reason = await self.bindProblem(prepared.plan.endpoint, allowing: self.embeddings) {
+                        self.pairIssue = "Embeddings skipped: endpoint \(reason)"
+                        return
+                    }
+                    guard self.primary.child === chat, chat.running, self.modelLoaded, self.combined,
+                          self.protectionEnabled, self.permits(prepared) else { return }
+                    await self.applyPrepared(prepared, in: self.embeddings, replaceUnchanged: false)
+                    return
+                }
+                guard self.primary.polling != nil else { break }
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            }
+            if !Task.isCancelled {
+                self?.pendingPair = nil
+                self?.pairIssue = "Embeddings skipped: Chat not ready"
+                self?.updateMenu()
+            }
+        }
+    }
+
+    @discardableResult
+    private func applyPrepared(_ prepared: PreparedLaunch, in server: Managed, replaceUnchanged: Bool) async -> Bool {
         let plan = prepared.plan
         if !replaceUnchanged, server.child?.running == true, server.child?.stopping == false, server.error == nil,
            server.plan?.arguments == plan.arguments, server.plan?.executable == plan.executable,
            server.plan?.credential?.value == plan.credential?.value {
             if server === primary { pairedPrimary = true }
-            return
+            return true
         }
+        let sibling = server === primary ? embeddings : primary
+        if protectionEnabled, sibling.child != nil, sibling.health != .ready {
+            pairIssue = "\(plan.role.title) skipped: other role not ready"
+            return false
+        }
+        guard permits(prepared) else { return false }
         if server.child != nil {
             let stopped = await withCheckedContinuation { continuation in
                 stopOwned(server) { continuation.resume(returning: $0) }
             }
-            guard stopped else { return }
+            guard stopped else { return false }
         }
         if let problem = await bindProblem(plan.endpoint, allowing: nil) {
             server.error = "\(plan.role.title) · endpoint \(plan.endpoint) \(problem)"
@@ -1248,10 +1355,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             catch { server.error = "\(plan.role.title) · \(error.localizedDescription)" }
         }
         updateMenu()
+        return server.child != nil && server.error == nil
     }
 
     private func launch(model: String, flags: [String], applyPending: Bool) {
         guard !combined, canReplace else { return }
+        pendingPair?.cancel()
+        pendingPair = nil
         var launchSettings = settingsForLaunch(applyPending: applyPending)
         if flags.isEmpty && !model.isEmpty {
             launchSettings.applyModelTuning(loadedModelTuning(for: model))
@@ -1340,6 +1450,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 changing = false
                 guard confirmed, !combined else { updateMenu(); return }
             }
+            guard permits(prepared) else { return }
             if child != nil || livePair {
                 stop([primary, embeddings]) { [weak self] stopped in
                     if stopped { self?.checkAndStart(prepared) }
@@ -1361,6 +1472,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     }
 
     private func spawn(_ prepared: PreparedLaunch, in server: Managed) throws {
+        guard permits(prepared) else { return }
         let history = ServerLogHistory()
         let owned = try OwnedChild(prepared.plan, log: history)
         // Bind this launch once, while the exact child is still ours to wait
@@ -1371,6 +1483,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         let profile = prepared.paired ? "Chat + Embeddings" : "Single Server"
         server.log = ("Server Log · \(profile) (\(prepared.plan.role.title))", history)
         cancelPolling(server)
+        generation += 1
+        server.generation = generation
+        server.pastStartup = false
+        server.loadSocket = nil
         server.child = owned
         server.exitUnverified = false
         server.memoryIdentity = memory?.runtime
@@ -1394,6 +1510,91 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         schedulePoll(server, attempts: 60)
     }
 
+    private func loadingIdentity(_ server: Managed) -> MemoryProtection.Load? {
+        guard !changing, let plan = server.plan, let owned = server.child,
+              let runtime = server.memoryIdentity, let socket = server.loadSocket,
+              socket.runtime == runtime, socket.isBound(to: plan.endpoint),
+              owned.pid == runtime.pid, server.error == nil, server.proof == nil,
+              server.observation.metrics().live == nil else { return nil }
+        let load = MemoryProtection.Load(generation: server.generation, role: plan.role, runtime: runtime)
+        return load.verified(latest: generation, live: readProcessMemory(owned.pid)?.runtime,
+                             owned: !owned.stopping && owned.running,
+                             uniqueSocket: !socket.contested && socket.sockets.count == 1,
+                             health: server.health, pastStartup: server.pastStartup)
+    }
+
+    private func sampleProtection() {
+        guard protectionEnabled else {
+            if protection.enabled { protection.enabled = false }
+            return
+        }
+        protection.enabled = true
+        // Never fall back to an older launch, even after the newest exits.
+        let newest = [primary, embeddings].filter { $0.generation == generation }
+        let server = newest.count == 1 ? newest.first : nil
+        let level = readMacMemory().level
+        let current = level == 4 ? server.flatMap(loadingIdentity) : nil
+        guard let ticket = protection.tick(level, at: uptime, loading: current), !checkingLoad,
+              let server, let owned = server.child, let socket = server.loadSocket,
+              let endpoint = server.plan?.endpoint, let history = server.log?.history else { return }
+        checkingLoad = true
+        Task {
+            defer { checkingLoad = false }
+            let response = await Self.verifyStartup(socket, at: endpoint)
+            guard server.child === owned else { return }
+            if response == .ready { server.pastStartup = true }
+            // The final read and signal below are synchronous on the menu actor.
+            // Reject replies delayed by a busy main queue or a slow inventory.
+            guard response == .loading, uptime - ticket.issued <= 1, server.loadSocket == socket, protectionEnabled,
+                  let current = loadingIdentity(server), current == ticket.load else { return }
+            let label = "\(current.role.title) · \(server.model)"
+            let reason = "Critical memory pressure"
+            do {
+                try history.whileStarting {
+                    let final = readMacMemory().level
+                    guard protection.authorize(ticket, level: final, at: uptime, loading: current) else { return }
+                    pendingPair?.cancel()
+                    pendingPair = nil
+                    server.pastStartup = true // consume guard authority even if SIGTERM fails
+                    try owned.requestStop()
+                }
+            } catch {
+                memoryNotice = "\(label): stop not confirmed · \(reason)"
+                updateMenu()
+                return
+            }
+            guard owned.stopping else { return }
+            // Reuse the bounded waiter. requestStop set stopping, so the
+            // manual stop path cannot send a second signal or escalate.
+            changing = true
+            memoryNotice = "\(label): stopping load · \(reason)"
+            stopOwned(server) { [self] verified in
+                changing = false
+                server.pressureTimeout = !verified && owned.pid > 0
+                let result = verified ? "load canceled" : (owned.pid > 0 ? "stop timed out" : "exit not verified")
+                memoryNotice = "\(label): \(result) · \(reason)"
+                updateMenu()
+            }
+        }
+    }
+
+    // Never use a stale display row, a generic 503 or an unsuccessful
+    // connection as authorization. Require the same exclusive socket on
+    // both sides of a new, public, credential-free health request.
+    nonisolated private static func verifyStartup(_ socket: Observation, at endpoint: Bind) async -> Health? {
+        let owner = socket.runtime
+        func exclusive() -> Bool {
+            let rows = Inventory.Snapshot.capture(owner: owner).observations
+            return Inventory.ownsBind(endpoint, owner: owner, in: rows) &&
+                ObservationChoice(rows, owner: owner, ownedEndpoint: endpoint).selection?.observation == socket
+        }
+        guard let url = socket.probeURL(owner: owner, ownedEndpoint: endpoint), exclusive(),
+              let (status, body) = try? await ProbeClient(baseURL: url, timeout: 0.75).startupResponse() else { return nil }
+        if status == 200 { return .ready }
+        guard MemoryProtection.isLoading(status, body), exclusive() else { return nil }
+        return .loading
+    }
+
     private func cancelPolling(_ server: Managed) {
         server.polling?.cancel()
         server.polling = nil
@@ -1414,6 +1615,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         cancelPolling(server)
         server.exitUnverified = server.child?.reaped == false
         let role = server.plan?.role.title ?? "Server"
+        if server.pressureTimeout {
+            server.pressureTimeout = false
+            if protectionEnabled && !server.exitUnverified {
+                memoryNotice = "\(role) · \(server.model): exit confirmed after timeout · Critical memory pressure"
+            }
+        }
         server.child = nil
         server.plan = nil
         server.proof = nil
@@ -1424,6 +1631,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
 
     private func stop(_ servers: [Managed], completion: @escaping (Bool) -> Void) {
         guard !changing else { completion(false); return }
+        pendingPair?.cancel()
+        pendingPair = nil
         changing = true
         pairIssue = nil
         var pending = servers.count
@@ -1964,6 +2173,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                     updateMenu()
                 }
 
+                // Public Ready is terminal for cancellation, before auth, role
+                // proof (which publishes a synthetic Loading), or metrics I/O.
+                if owned != nil {
+                    if row?.health == .ready { server.pastStartup = true }
+                    server.loadSocket = row?.health == .loading && row?.observation == selection?.observation
+                        ? selection?.observation : nil
+                }
                 var result = row?.health
                 var verifiedID: String?
                 if let trace, let poll, key == nil {

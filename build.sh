@@ -49,7 +49,7 @@ xcrun swiftc -target "$target" -o "$stage/llama-launch" "${shared[@]}" \
 ditto "$template" "$staged_app"
 mkdir -p "$staged_app/Contents/MacOS"
 xcrun swiftc -target "$target" -o "$staged_app/Contents/MacOS/llama-menu" \
-    "${shared[@]}" "$src/Menu/MenuObservation.swift" "$src/Menu/llama-menu.swift" -framework Cocoa
+    "${shared[@]}" "$src/Menu/MemoryProtection.swift" "$src/Menu/MenuObservation.swift" "$src/Menu/llama-menu.swift" -framework Cocoa
 /usr/bin/codesign --force --sign - --timestamp=none "$staged_app"
 /usr/bin/codesign --verify --deep --strict "$staged_app"
 

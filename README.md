@@ -16,6 +16,16 @@ The build produces `.build/llama-menu.app` and `.build/llama-launch`. It doesn't
 
 Click the **llama-menu icon in the macOS menu bar** to open its dropdown. The server doesn't start automatically. Click a model to start it, or use **Start Server**. Wait for **Ready**, then use **Copy API Endpoint (/v1)** and **Copy Advertised Model ID** for the verified live values. Use **Unload Model** to stop the app-owned server and free its model memory.
 
+## Memory Protection (off by default)
+
+In **Settings & Inspection → More Settings**, toggle **Memory Protection**. This saved menu-app preference is separate from Memory Lock. Reset to Defaults turns it off. With protection off, pressure warnings are advisory and pair launches can run in parallel. In either mode, switching from Single Embeddings to a pair requires confirmed exit of that server before either new process starts.
+
+When enabled, the app checks macOS memory pressure before replacing a server and again before launch. Critical or unreadable pressure blocks the operation. Start Pair waits for Chat to be Ready before checking again for Embeddings. A later refusal cannot restore a server already stopped. After a Critical block or cancellation, wait for five uninterrupted seconds of Normal readings, then start manually. Nothing retries automatically.
+
+During startup, the app samples once per second. Three continuous seconds of Critical pressure plus a final check can trigger one graceful stop of the newest verified app-owned load. A gap over 1.5 seconds or a non-Critical reading resets the countdown. The app requires a matching process birth identity, an exclusive listener and an explicit loading response. Missing evidence, generic HTTP errors, Warning, resident RAM (RSS) and system swap alone never trigger a stop. Ready, serving and external servers are not targets. A timeout does not force termination. Manual controls remain available after the stop attempt.
+
+This is best effort: the Mac can stall before a check runs, and builds without explicit loading evidence may only show a warning.
+
 ## Checkout CLI
 
 After building, `./llama tailnet` with no subcommand prints usage and exits nonzero without querying Tailscale or starting exposure. The example below uses a fresh home and model directory to isolate files from your real models and CLI state. `./models list` still dispatches `list-status` and can check a local listener's status.

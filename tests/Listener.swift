@@ -211,6 +211,8 @@ for fd in descriptors {
                 reply = keyed && !proofBlocked && ready
                     ? "200 OK\r\n\r\n{\"total_slots\":1,\"model_path\":\"fixture.gguf\"}"
                     : "401 Unauthorized\r\n\r\n"
+            case "/health" where !ready && profile?.hasSuffix("/wrong-role") == true:
+                reply = "503 Service Unavailable\r\n\r\n" + #"{"error":{"code":503,"message":"Loading model","type":"unavailable_error"}}"#
             case "/health":
                 reply = ready ? "200 OK\r\n\r\n{\"status\":\"ok\"}" : "503 Service Unavailable\r\n\r\n"
             case "/metrics" where env["MENU_FIXTURE"] != nil:

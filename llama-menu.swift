@@ -8,6 +8,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     var statusItem: NSStatusItem!
     private var inspection: StatusSurface?
     private var dropdown: StatusSurface?
+    private let refreshTrace = RefreshTrace.launch
+    private var traceSurface: RefreshTrace.Surface?
+    private var traceReadbackPending = false
     private lazy var statusPopover: NSPopover = {
         let popover = NSPopover()
         popover.behavior = .transient
@@ -30,6 +33,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         var retryRole = false
         var rows: [String] = []
         var error: String?
+        var traceInFlight: Int?
+        var traceDisplayedPoll: Int?
     }
 
     private let primary = Managed()
@@ -158,7 +163,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         statusItem.button?.action = #selector(toggleDropdown)
         checkHealth()
         let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.checkHealth() }
+            MainActor.assumeIsolated { self?.checkHealth(retryTransientRole: false, origin: .timer) }
         }
         RunLoop.main.add(timer, forMode: .common)
     }
@@ -194,7 +199,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         // Keep both roles' compact measurement highlights visible without scrolling.
         if combined { size.height += 56 }
         if statusPopover.contentSize != size { statusPopover.contentSize = size }
-        surface.update(from: makeDropdownMenu(), chatStatus: chatStatus)
+        let capture = refreshTrace?.canCapturePresentation == true
+        surface.update(from: makeMenu(compact: true, traceRows: capture), chatStatus: chatStatus, traceRows: capture)
+        if capture { queueTraceReadback() }
     }
 
     @objc private func toggleDropdown() {
@@ -218,6 +225,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         updateDropdown(surface, chatStatus: chatStatus)
         statusPopover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         if statusPopover.isShown {
+            if let refreshTrace {
+                let ids = traceSurface ?? .init(popover: refreshTrace.nextID(), view: refreshTrace.nextID())
+                traceSurface = ids
+                refreshTrace.record(.shown(surface: ids, state: .open))
+                queueTraceReadback()
+            }
             NotificationCenter.default.addObserver(self, selector: #selector(dropdownAnchorWillClose(_:)),
                                                    name: NSWindow.willCloseNotification, object: anchor)
             surface.focusModels()
@@ -230,6 +243,38 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
 
     func popoverDidClose(_ notification: Notification) {
         NotificationCenter.default.removeObserver(self, name: NSWindow.willCloseNotification, object: nil)
+        if let refreshTrace, let traceSurface {
+            refreshTrace.record(.shown(surface: traceSurface, state: .closed))
+            traceReadback(.publication)
+        }
+    }
+
+    private func queueTraceReadback() {
+        guard refreshTrace?.active == true, !traceReadbackPending else { return }
+        traceReadbackPending = true
+        // Observe a later run-loop turn; neither this nor the close readback
+        // requests a layout/display pass or feeds into polling.
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150)) { [weak self] in
+            guard let self else { return }
+            self.traceReadbackPending = false
+            self.traceReadback(.cooldown)
+        }
+    }
+
+    private func traceReadback(_ phase: RefreshTrace.Observation) {
+        guard let refreshTrace, refreshTrace.active, let traceSurface, let dropdown else { return }
+        let visible = statusPopover.isShown
+        let primaryRole = primary.plan.map { traceRole($0.role) } ?? (combined ? .chat : .unknown)
+        func read(_ server: Managed, _ role: RefreshTrace.Role, _ lane: RefreshTrace.Lane) {
+            let (state, decode) = dropdown.decodeViewport(lane: lane, shown: visible)
+            refreshTrace.record(.viewport(poll: server.traceDisplayedPoll, surface: traceSurface, lane: lane,
+                                          role: role, state: state, decode: decode, observation: phase))
+        }
+        if combined || primary.plan != nil || externalRows.isEmpty { read(primary, primaryRole, .primary) }
+        if combined || embeddings.child != nil || embeddings.error != nil {
+            read(embeddings, .embeddings, .secondary)
+        }
+        if !externalRows.isEmpty { read(primary, .external, .external) }
     }
 
     func popoverShouldClose(_ popover: NSPopover) -> Bool {
@@ -292,7 +337,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
 
     func makeMenu() -> NSMenu { makeMenu(compact: false) }
 
-    private func makeMenu(compact: Bool) -> NSMenu {
+    private func makeMenu(compact: Bool, traceRows: Bool = false) -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
         let files = modelFiles ?? scanModelFiles()
@@ -318,8 +363,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         }
         let endpointStatus = compact ? externalStatus ?? fallbackStatus : externalRows.first ?? fallbackStatus
         let primaryRole = primary.plan?.role
-        let compactPrimaryMeasurements = measurementDisplay(metrics, role: primaryRole)
-        let compactEmbeddingsFirst = compact && combined && embeddings.child != nil && embeddings.plan?.endpoint != nil
 
         // Status — concise, fits in menu bar
         let statusTitle: String
@@ -331,7 +374,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             statusTitle = error.localizedDescription
         } else if !isRunning, let endpointStatus {
             statusTitle = endpointStatus
-        } else if modelLoaded {
+        } else if !compact && modelLoaded {
             if primaryRole != .embeddings, let rate = metrics.live?.generationRate, rate > 0 {
                 statusTitle = String(format: "● %@ ~%.0f tok/s", currentModel, rate)
             } else if let rate = metrics.live?.promptRate, rate > 0 {
@@ -341,7 +384,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 let idleStr = idleMin > 0 ? " idle \(idleMin)m" : ""
                 statusTitle = "● \(currentModel)\(idleStr)"
             }
-        } else if isRunning {
+        } else if !compact && isRunning {
             let status = primary.error ?? lastHealth?.message ??
                 (ownedCredential == nil ? "checking readiness" : ProbeError.backendAuthenticationNotVerified.message)
             statusTitle = "● \(currentModel) \(status)..."
@@ -353,29 +396,50 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         func addStatus(_ title: String) {
             menu.addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
         }
-        addStatus(statusTitle)
         let inspectingExternal = !isRunning && !changing && externalStatus != nil
         let selection = inspectingExternal ? observation.choice.selection : nil
         let legacyExternalReadout = !isRunning && !changing && (externalStatus != nil || fallbackStatus != nil)
+        let showEmbeddings = combined || embeddings.child != nil || embeddings.error != nil
         if compact {
-            if let ownedEndpoint {
-                addStatus("This app · \(ownedEndpoint)")
-                if !compactEmbeddingsFirst {
-                    for line in compactPrimaryMeasurements.all { addStatus(line) }
+            func addDecode(_ value: Int, lane: RefreshTrace.Lane) {
+                let row = menu.addItem(withTitle: "\(Self.decodeLabel)\(value)", action: nil, keyEquivalent: "")
+                row.isEnabled = false
+                if traceRows { row.representedObject = TraceDecode(lane: lane, value: value) }
+            }
+            if isRunning || combined {
+                addCompactRole(primaryRole ?? .chat, server: primary, metrics: metrics, add: addStatus) {
+                    addDecode($0, lane: .primary)
+                }
+                if changing, !isRunning { addStatus("Checking endpoint...") }
+            } else if externalStatus == nil {
+                addStatus(statusTitle == "○ Stopped" ? "Stopped" : statusTitle)
+                if let error = primary.error { addStatus(error) }
+            }
+            if showEmbeddings {
+                addCompactRole(.embeddings, server: embeddings, metrics: embeddings.observation.metrics(), add: addStatus) {
+                    addDecode($0, lane: .secondary)
                 }
             }
             if let externalStatus {
-                if externalStatus != statusTitle { addStatus(externalStatus) }
+                addStatus(externalStatus)
                 if let selection {
-                    addStatus("\(selection.observation.address) — \(observation.health?.message ?? "unknown")")
-                    addExternalTelemetry(metrics, to: menu)
+                    let state = observation.health.map { Self.compactState($0, stopping: false) } ?? "Status unknown"
+                    addStatus("Endpoint: \(selection.observation.address) · \(state)")
+                    addExternalTelemetry(metrics, to: menu) { addDecode($0, lane: .external) }
                 } else if inspectingExternal {
                     addStatus(observation.choice == .ambiguous
                               ? "Multiple or overlapping listeners" : "No verified loopback listener")
                 }
             }
-            if let fallbackStatus, fallbackStatus != statusTitle { addStatus(fallbackStatus) }
+            if let fallbackStatus, isRunning || combined || externalStatus != nil || fallbackStatus != statusTitle {
+                addStatus(fallbackStatus)
+            }
+            if !isRunning, case .failure(let error) = configured, combined || externalStatus != nil {
+                addStatus(error.localizedDescription)
+            }
+            if !isRunning, !combined, externalStatus != nil, let error = primary.error { addStatus(error) }
         } else {
+            addStatus(statusTitle)
             if ownedCredential != nil && modelLoaded { addStatus("Auth: authenticated backend") }
             let selectedRow = selection.map {
                 Inventory.Row(observation: $0.observation, health: observation.health).externalTitle
@@ -395,38 +459,31 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                     ? "ambiguous listeners (multiple or overlapping sockets)" : "no verified loopback listener"
                 addStatus("Telemetry: \(reason)")
             }
-        }
-        if combined || embeddings.child != nil || embeddings.error != nil {
-            if let error = embeddings.error { addStatus("Embeddings · \(error)") }
-            if let endpoint = embeddings.plan?.endpoint, let child = embeddings.child {
-                let state = child.stopping ? "stopping" : embeddings.health?.message ?? "checking readiness"
-                addStatus("Embeddings · \(embeddings.model) · This app PID: \(child.pid) · \(endpoint) — \(state)")
-                if !compact && embeddings.plan?.credential != nil && embeddings.health == .ready {
-                    addStatus("Embeddings · Authenticated backend")
-                }
-                if let id = embeddings.observation.modelID.flatMap(modelPreview) { addStatus("Embeddings · Model: \(id)") }
-                let display = measurementDisplay(embeddings.observation.metrics(), role: .embeddings)
-                if compact, compactEmbeddingsFirst {
-                    for line in display.embeddingsHighlights { addStatus("Embeddings · \(line)") }
-                    if ownedEndpoint != nil {
-                        for line in compactPrimaryMeasurements.all { addStatus(line) }
+            if showEmbeddings {
+                if let error = embeddings.error { addStatus("Embeddings · \(error)") }
+                if let endpoint = embeddings.plan?.endpoint, let child = embeddings.child {
+                    let state = child.stopping ? "stopping" : embeddings.health?.message ?? "checking readiness"
+                    addStatus("Embeddings · \(embeddings.model) · This app PID: \(child.pid) · \(endpoint) — \(state)")
+                    if embeddings.plan?.credential != nil && embeddings.health == .ready {
+                        addStatus("Embeddings · Authenticated backend")
                     }
-                    for line in display.embeddingsDetails { addStatus("Embeddings · \(line)") }
-                } else {
-                    for line in display.all { addStatus("Embeddings · \(line)") }
+                    if let id = embeddings.observation.modelID.flatMap(modelPreview) { addStatus("Embeddings · Model: \(id)") }
+                    for line in measurementDisplay(embeddings.observation.metrics(), role: .embeddings) {
+                        addStatus("Embeddings · \(line)")
+                    }
+                } else if combined && embeddings.error == nil {
+                    addStatus("Embeddings · stopped")
                 }
-            } else if combined && embeddings.error == nil {
-                addStatus("Embeddings · stopped")
             }
+            if let plan = primary.plan, combined || plan.role == .embeddings {
+                let state = child?.stopping == true ? "stopping" : lastHealth?.message ?? "checking readiness"
+                addStatus("\(plan.role.title) · \(plan.endpoint) — \(state)")
+                if let id = observation.modelID.flatMap(modelPreview) { addStatus("\(plan.role.title) · Model: \(id)") }
+            } else if combined && child == nil {
+                addStatus("Chat · stopped")
+            }
+            if let error = primary.error, !isRunning || statusTitle.contains(error) == false { addStatus(error) }
         }
-        if let plan = primary.plan, combined || plan.role == .embeddings {
-            let state = child?.stopping == true ? "stopping" : lastHealth?.message ?? "checking readiness"
-            addStatus("\(plan.role.title) · \(plan.endpoint) — \(state)")
-            if let id = observation.modelID.flatMap(modelPreview) { addStatus("\(plan.role.title) · Model: \(id)") }
-        } else if combined && child == nil {
-            addStatus("Chat · stopped")
-        }
-        if let error = primary.error, !isRunning || statusTitle.contains(error) == false { addStatus(error) }
         if combined, let pairIssue { addStatus(pairIssue) }
         menu.addItem(NSMenuItem.separator())
 
@@ -1125,6 +1182,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         server.health = nil
         server.rows = []
         server.observation = MenuObservation()
+        server.traceDisplayedPoll = nil
         if server === primary {
             idleFallback = nil
             externalRows = []
@@ -1319,13 +1377,86 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         return text[..<end] + ellipsis
     }
 
-    private func addExternalTelemetry(_ metrics: MenuObservation.Readout, to menu: NSMenu) {
+    private static func compactState(_ health: Health?, stopping: Bool) -> String {
+        if stopping { return "Stopping" }
+        switch health {
+        case .ready: return "Ready"
+        case .loading, nil, .failed(.backendAuthenticationNotVerified): return "Starting"
+        case .failed: return "Not ready"
+        }
+    }
+
+    private func addCompactRole(_ role: ServerRole, server: Managed, metrics: MenuObservation.Readout,
+                                add: (String) -> Void, decode: (Int) -> Void) {
+        guard let child = server.child, let plan = server.plan else {
+            add("\(role.title) · Stopped")
+            if let error = server.error { add(error) }
+            return
+        }
+        let idleMinutes = server === primary && server.health == .ready && !child.stopping
+            ? Int(Date().timeIntervalSince(lastActivity) / 60) : 0
+        let busy = metrics.live.map { ($0.generationRate ?? 0) > 0 || ($0.promptRate ?? 0) > 0 } == true
+        let idle = idleMinutes > 0 && !busy ? " · idle \(idleMinutes)m" : ""
+        add("\(role.title) · \(Self.compactState(server.health, stopping: child.stopping)) · \(plan.endpoint)\(idle)")
+        if let model = server.observation.modelID.flatMap(modelPreview) ?? modelPreview(server.model), !model.isEmpty {
+            add("Model: \(model)")
+        }
+        if let error = server.error { add(error) }
+        else if case .failed(let error) = server.health { add(error.message) }
+        if !child.stopping { addCompactMeasurements(metrics, role: role, add: add, decode: decode) }
+    }
+
+    private static let decodeLabel = "Backend Decode Calls: "
+
+    private struct TraceDecode {
+        let lane: RefreshTrace.Lane
+        let value: Int
+    }
+
+    private func addCompactMeasurements(_ metrics: MenuObservation.Readout, role: ServerRole? = nil,
+                                        add: (String) -> Void, decode: (Int) -> Void) {
+        switch metrics {
+        case .stale: add("Metrics: stale")
+        case .authentication: add("Metrics: authentication required (no key reused)")
+        case .live(let sample, let reset):
+            func group(_ first: String, _ a: String?, _ second: String, _ b: String?) {
+                if let a, let b { add("\(first): \(a) · \(second): \(b)") }
+                else if let a { add("\(first): \(a)") }
+                else if let b { add("\(second): \(b)") }
+            }
+            if let value = sample.decodes { decode(value) }
+            let embedding = role == .embeddings
+            let input = embedding ? Self.embeddingsInput(sample) :
+                (sample.promptTokens.map { "\($0) tokens" }, sample.promptRate.map(Self.rateText))
+            group("Generation", embedding ? nil : sample.generationRate.map(Self.rateText), "Input", input.1)
+            group("Generated", embedding ? nil : sample.generated.map { "\($0) tokens" }, "Input tokens", input.0)
+            group("Processing", sample.processing.map(String.init), "Queued", sample.deferred.map(String.init))
+            if reset { add("Metrics: rates checking after reset") }
+        default: break
+        }
+    }
+
+    private func addExternalTelemetry(_ metrics: MenuObservation.Readout, to menu: NSMenu, decode: ((Int) -> Void)? = nil) {
         if let preview = observation.modelID.flatMap(modelPreview) {
             menu.addItem(withTitle: "Model: \(preview)",
                          action: nil, keyEquivalent: "").isEnabled = false
         } else if observation.modelRequiresAuthentication {
             menu.addItem(withTitle: "Model ID: authentication required (no key reused)",
                          action: nil, keyEquivalent: "").isEnabled = false
+        }
+        if let decode {
+            if case .failed(let error) = observation.health {
+                menu.addItem(withTitle: error.message, action: nil, keyEquivalent: "").isEnabled = false
+            }
+            if case .unsupported = metrics {
+                menu.addItem(withTitle: "Enable --metrics on the next manual launch",
+                             action: nil, keyEquivalent: "").isEnabled = false
+            } else {
+                addCompactMeasurements(metrics, add: {
+                    menu.addItem(withTitle: $0, action: nil, keyEquivalent: "").isEnabled = false
+                }, decode: decode)
+            }
+            return
         }
         let status: String
         switch metrics {
@@ -1341,45 +1472,25 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         menu.addItem(withTitle: "Metrics: \(status)", action: nil, keyEquivalent: "").isEnabled = false
     }
 
-    private enum MeasurementDisplay {
-        case standard([String])
-        case embeddings(highlights: [String], details: [String])
-
-        var all: [String] {
-            switch self {
-            case .standard(let lines): return lines
-            case .embeddings(let highlights, let details): return highlights + details
-            }
-        }
-
-        var embeddingsHighlights: [String] {
-            if case .embeddings(let highlights, _) = self { return highlights }
-            return []
-        }
-
-        var embeddingsDetails: [String] {
-            if case .embeddings(_, let details) = self { return details }
-            return []
-        }
-    }
-
     private func addMeasurements(_ metrics: MenuObservation.Readout, role: ServerRole? = nil, to menu: NSMenu) {
-        for title in measurementDisplay(metrics, role: role).all {
+        for title in measurementDisplay(metrics, role: role) {
             menu.addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
         }
     }
 
-    private func measurementDisplay(_ metrics: MenuObservation.Readout, role: ServerRole? = nil) -> MeasurementDisplay {
+    private func measurementDisplay(_ metrics: MenuObservation.Readout, role: ServerRole? = nil) -> [String] {
         role == .embeddings ? embeddingsMeasurementDisplay(metrics) : standardMeasurementDisplay(metrics)
     }
 
-    private func standardMeasurementDisplay(_ metrics: MenuObservation.Readout) -> MeasurementDisplay {
+    private static func rateText(_ value: Double) -> String { String(format: "%.0f tok/s", value) }
+
+    private func standardMeasurementDisplay(_ metrics: MenuObservation.Readout) -> [String] {
         func measurement(_ label: String, _ value: String?, empty: String? = nil) -> String {
             "\(label): \(value ?? empty ?? metrics.emptyLabel)"
         }
         let rateStatus: String?
         if case .live(_, reset: true) = metrics { rateStatus = "checking after reset" } else { rateStatus = nil }
-        return .standard([
+        return [
             measurement("Gen", metrics.live?.generationRate.map { String(format: "%.0f tok/s", $0) }, empty: rateStatus),
             measurement("Prompt", metrics.live?.promptRate.map { String(format: "%.0f tok/s", $0) }, empty: rateStatus),
             measurement("Generated", metrics.live?.generated.map { "\($0) tokens" }),
@@ -1387,34 +1498,36 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             measurement("Processing", metrics.live?.processing.map(String.init)),
             measurement("Queued", metrics.live?.deferred.map(String.init)),
             measurement("Decodes", metrics.live?.decodes.map(String.init)),
-        ])
+        ]
     }
 
-    private func embeddingsMeasurementDisplay(_ metrics: MenuObservation.Readout) -> MeasurementDisplay {
+    private static func embeddingsInput(_ sample: Metrics?) -> (String?, String?) {
+        let tokens = sample?.promptTokens.flatMap { $0 > 0 ? "\($0) tokens" : nil }
+        let rate = sample?.promptRate.flatMap { rate in
+            if rate > 0 { return rateText(rate) }
+            if rate == 0, tokens != nil { return "0 tok/s" }
+            return nil
+        }
+        return (tokens, rate)
+    }
+
+    private func embeddingsMeasurementDisplay(_ metrics: MenuObservation.Readout) -> [String] {
         func measurement(_ label: String, _ value: String?, empty: String? = nil) -> String {
             "\(label): \(value ?? empty ?? metrics.emptyLabel)"
         }
         let rateStatus: String?
         if case .live(_, reset: true) = metrics { rateStatus = "checking after reset" } else { rateStatus = nil }
         let sample = metrics.live
-        let inputTokens = sample?.promptTokens.flatMap { $0 > 0 ? "\($0) tokens" : nil }
-        let inputThroughput = sample?.promptRate.flatMap { rate in
-            if rate > 0 { return String(format: "%.0f tok/s", rate) }
-            if rate == 0, (sample?.promptTokens ?? 0) > 0 { return "0 tok/s" }
-            return nil
-        }
-        let highlights = [
+        let (inputTokens, inputThroughput) = Self.embeddingsInput(sample)
+        return [
             measurement("Backend decode calls", sample?.decodes.map(String.init)),
             measurement("Input tokens", inputTokens),
             measurement("Input throughput", inputThroughput, empty: rateStatus),
-        ]
-        let details = [
             measurement("Generation", "n/a"),
             measurement("Completed requests", nil, empty: "not reported"),
             measurement("Processing now", sample?.processing.map(String.init)),
             measurement("Queued now", sample?.deferred.map(String.init)),
         ]
-        return .embeddings(highlights: highlights, details: details)
     }
 
     private func addCopyItem(_ kind: CopyKind, gateway: GatewayAssociation?, to menu: NSMenu, forEmbeddings: Bool = false) {
@@ -1453,18 +1566,38 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         updateMenu()
     }
 
-    @objc private func refreshChat() { checkHealth(retryTransientRole: true) }
+    @objc private func refreshChat() { checkHealth(retryTransientRole: true, origin: .manual) }
 
-    @objc func checkHealth() { checkHealth(retryTransientRole: false) }
+    @objc func checkHealth() { checkHealth(retryTransientRole: false, origin: .check) }
 
-    private func checkHealth(retryTransientRole: Bool) {
+    private func traceRole(_ role: ServerRole) -> RefreshTrace.Role {
+        role == .chat ? .chat : .embeddings
+    }
+
+    private func traceSkip(_ server: Managed, origin: RefreshTrace.Origin, state: RefreshTrace.Tick) {
+        guard let refreshTrace, refreshTrace.active else { return }
+        let primarySlot = server === primary
+        refreshTrace.record(.tick(poll: server.polling == nil ? nil : server.traceInFlight, origin: origin,
+                                  lane: primarySlot ? .primary : .secondary,
+                                  role: server.plan.map { traceRole($0.role) } ?? (primarySlot ? .unknown : .embeddings),
+                                  state: state))
+    }
+
+    private func checkHealth(retryTransientRole: Bool, origin: RefreshTrace.Origin) {
         for server in [primary, embeddings] {
-            guard server === primary || server.child != nil else { continue }
+            guard server === primary || server.child != nil else {
+                traceSkip(server, origin: origin, state: .inactive)
+                continue
+            }
             if let owned = server.child, owned.stopping {
+                traceSkip(server, origin: origin, state: .stopping)
                 if !changing && !owned.running { clearChild(server) }
                 continue
             }
-            guard !changing || server.child != nil else { continue }
+            guard !changing || server.child != nil else {
+                traceSkip(server, origin: origin, state: .changing)
+                continue
+            }
             if retryTransientRole, case .failure(let error) = server.proof?.1 {
                 switch error {
                 case .timeout, .offline, .refused, .http(408), .http(429), .http(500...599):
@@ -1472,16 +1605,26 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 default: break
                 }
             }
-            guard server.polling == nil else { continue }
-            schedulePoll(server, attempts: 1)
+            guard server.polling == nil else {
+                traceSkip(server, origin: origin, state: .inFlight)
+                continue
+            }
+            schedulePoll(server, attempts: 1, origin: origin)
         }
     }
 
-    private func schedulePoll(_ server: Managed, attempts: Int) {
+    private func schedulePoll(_ server: Managed, attempts: Int, origin: RefreshTrace.Origin = .launch) {
         let owned = server.child, plan = server.plan
         let target = plan?.endpoint ?? fallbackTarget
         let sibling = server === primary ? embeddings : primary
         let primarySlot = server === primary
+        let trace = refreshTrace.flatMap { $0.active ? $0 : nil }
+        let poll = trace?.nextID()
+        if let trace, let poll {
+            server.traceInFlight = poll
+            trace.record(.tick(poll: poll, origin: origin, lane: primarySlot ? .primary : .secondary,
+                               role: plan.map { traceRole($0.role) } ?? .unknown, state: .scheduled))
+        }
         server.polling = Task {
             defer {
                 if !Task.isCancelled {
@@ -1527,11 +1670,29 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                     }
                     return row.observation == selection?.observation
                 }
+                if let trace, let poll {
+                    let state: RefreshTrace.InventoryState = owner != nil ? .owned : (owned == nil ? .unowned : .ownerMissing)
+                    let selected: RefreshTrace.Selection
+                    switch choice {
+                    case .none: selected = .none
+                    case .ambiguous: selected = .ambiguous
+                    case .selected(let candidate): selected = candidate.ownedEndpoint == nil ? .external : .owned
+                    }
+                    let readiness: RefreshTrace.Readiness
+                    switch row?.health {
+                    case nil: readiness = .unknown
+                    case .ready: readiness = .ready
+                    case .loading: readiness = .loading
+                    case .failed: readiness = .failed
+                    }
+                    trace.record(.inventory(poll: poll, state: state, selection: selected, readiness: readiness))
+                }
                 let notVerified = Health.failed(.backendAuthenticationNotVerified)
                 @MainActor func publish(_ result: Health?) {
                     let selected = key != nil && result != .ready ? .none : choice
                     let starting = owned != nil && attempts > 1 && (result == nil || row?.health == .loading)
                     server.observation.observe(selected, health: result, starting: starting)
+                    if let poll, server.observation.metrics().live == nil { server.traceDisplayedPoll = poll }
                     if primarySlot {
                         externalRows = titles
                         server.rows = rows.compactMap {
@@ -1545,11 +1706,23 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
 
                 var result = row?.health
                 var verifiedID: String?
+                if let trace, let poll, key == nil {
+                    trace.record(.auth(poll: poll, state: owned == nil ? .publicOnly : .notConfigured))
+                }
                 if let plan {
                     if result == .ready, let owner, let row, let selection, selection.observation == row.observation {
                         if let key {
                             if server.observation.choice != choice { publish(notVerified) }
                             let proof = await proveAuthentication(for: row.observation, owner: owner, endpoint: plan.endpoint, key: key)
+                            if let trace, let poll {
+                                let auth: RefreshTrace.Auth
+                                switch proof {
+                                case .verified: auth = .verified
+                                case .unverified: auth = .unverified
+                                case .changed: auth = .changed
+                                }
+                                trace.record(.auth(poll: poll, state: auth))
+                            }
                             guard stillRunning() else { return }
                             if proof != .verified {
                                 publish(notVerified)
@@ -1570,20 +1743,27 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                             catch let error as ProbeError { proof = .failure(error) }
                             catch { proof = .failure(.invalidPayload) }
                             guard stillRunning() else { return }
-                            if proof == .failure(.cancelled) { publish(nil); return }
+                            if proof == .failure(.cancelled) {
+                                if let trace, let poll { trace.record(.roleProof(poll: poll, state: .cancelled)) }
+                                publish(nil)
+                                return
+                            }
                             server.proof = (selection, proof)
                         }
                         switch server.proof?.1 {
                         case .success(let id):
+                            if let trace, let poll { trace.record(.roleProof(poll: poll, state: .verified)) }
                             verifiedID = id
                             server.error = nil
                         case .failure(let error):
+                            if let trace, let poll { trace.record(.roleProof(poll: poll, state: .failed)) }
                             server.error = "\(plan.role.title) · /\(plan.role.path) on \(plan.endpoint): \(error.message) (\(server.model))"
                             publish(.failed(error))
                             return
                         case nil: break
                         }
                     } else if key != nil {
+                        if let trace, let poll { trace.record(.auth(poll: poll, state: .notEligible)) }
                         result = notVerified
                     } else if result == .ready {
                         // Public health can't prove the role on grouped or contested sockets.
@@ -1593,8 +1773,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 }
                 publish(result)
                 if let selection, owned == nil || result == .ready {
-                    let details = await fetchDetails(for: selection, key: key)
-                    guard stillRunning() else { return }
+                    let details: ObservationSelection.Details?
+                    if let trace, let poll, trace.active {
+                        details = await ObservationSelection.$metricsTrace.withValue({ trace.scrape(poll, $0) }) {
+                            await fetchDetails(for: selection, key: key)
+                        }
+                    } else {
+                        details = await fetchDetails(for: selection, key: key)
+                    }
+                    guard stillRunning() else {
+                        if let trace, let poll { trace.record(.apply(poll: poll, state: .discarded)) }
+                        return
+                    }
                     if var details {
                         if owned != nil, details.modelID != verifiedID { details = .init(metrics: details.metrics, modelID: nil) }
                         if primarySlot, owned != nil, case .success(let metrics) = details.metrics {
@@ -1615,6 +1805,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                         }
                         server.health = key == nil ? nil : notVerified
                     }
+                    if let trace, let poll {
+                        server.traceDisplayedPoll = poll
+                        trace.record(.apply(poll: poll, state: details == nil ? .discarded : server.observation.metrics().traceState))
+                    }
                     updateMenu()
                     if details != nil || key != nil || attempt == attempts { return }
                 } else if owned == nil {
@@ -1628,6 +1822,52 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 }
             }
         }
+    }
+
+    // Read an actual tagged render row, not text that happens to look like one
+    // in a model or error message. No caret rects or layout/paint forcing.
+    static func decodeViewport(in text: NSTextView, row: (range: NSRange, value: Int)?,
+                               shown: Bool) -> (RefreshTrace.Viewport, Int?) {
+        guard shown, text.window?.isVisible == true, !text.isHiddenOrHasHiddenAncestor,
+              !text.visibleRect.isEmpty else { return (.hidden, nil) }
+        guard let row else { return (.absent, nil) }
+        guard let bounds = laidOutLine(in: text, characters: row.range) else { return (.noLayout, nil) }
+        return text.visibleRect.contains(bounds) ? (.visible, row.value) : (.clipped, nil)
+    }
+
+    private static func laidOutLine(in text: NSTextView, characters: NSRange) -> NSRect? {
+        let origin = text.textContainerOrigin
+        if let layout = text.textLayoutManager {
+            guard let content = layout.textContentManager,
+                  let location = content.location(content.documentRange.location, offsetBy: characters.location) else { return nil }
+            var rect = NSRect.null
+            var covered = 0
+            layout.enumerateTextLayoutFragments(from: location, options: []) { fragment in
+                guard fragment.state == .layoutAvailable,
+                      fragment.rangeInElement.location.compare(location) == .orderedSame else { return false }
+                for line in fragment.textLineFragments where !line.typographicBounds.isEmpty {
+                    covered += NSIntersectionRange(line.characterRange, NSRange(location: 0, length: characters.length)).length
+                    rect = rect.union(line.typographicBounds.offsetBy(dx: fragment.layoutFragmentFrame.minX + origin.x,
+                                                                     dy: fragment.layoutFragmentFrame.minY + origin.y))
+                }
+                return false
+            }
+            return covered == characters.length && !rect.isEmpty ? rect : nil
+        }
+        guard let layout = text.layoutManager,
+              NSMaxRange(characters) <= layout.firstUnlaidCharacterIndex() else { return nil }
+        // This range is already laid out, including its glyph mapping.
+        let glyphs = layout.glyphRange(forCharacterRange: characters, actualCharacterRange: nil)
+        guard glyphs.length > 0, NSMaxRange(glyphs) <= layout.firstUnlaidGlyphIndex() else { return nil }
+        var glyph = glyphs.location, rect = NSRect.null
+        while glyph < NSMaxRange(glyphs) {
+            var line = NSRange()
+            let used = layout.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: &line, withoutAdditionalLayout: true)
+            guard !used.isEmpty, NSMaxRange(line) > glyph else { return nil }
+            rect = rect.union(used)
+            glyph = NSMaxRange(line)
+        }
+        return rect.offsetBy(dx: origin.x, dy: origin.y)
     }
 
     private final class DropdownController: NSViewController {
@@ -1727,6 +1967,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         private var modelItems: [NSMenuItem] = []
         private var actionButtons: [NSButton] = []
         private var snapshot: NSMenu?
+        private var decodeRows: [RefreshTrace.Lane: (range: NSRange, value: Int)] = [:]
         private var advanced: NSMenu? { snapshot?.item(withTitle: AppDelegate.advancedTitle)?.submenu }
 
         private func settingsControls(target: AppDelegate) -> (NSStackView, [NSView]) {
@@ -1912,6 +2153,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             panel?.initialFirstResponder = modelList
         }
 
+        func decodeViewport(lane: RefreshTrace.Lane, shown: Bool) -> (RefreshTrace.Viewport, Int?) {
+            guard let text = readout.documentView as? NSTextView else { return (.noLayout, nil) }
+            return AppDelegate.decodeViewport(in: text, row: decodeRows[lane], shown: shown)
+        }
+
         func focusModels() {
             guard let window = content.window else { return }
             window.makeKey()
@@ -2034,7 +2280,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             embeddingsPort.stringValue = "Embeddings Port: \(target.embeddingsPortText)"
         }
 
-        func update(from snapshot: NSMenu, chatStatus: String) {
+        func update(from snapshot: NSMenu, chatStatus: String, traceRows: Bool = false) {
             self.snapshot = snapshot
             if chat.stringValue != chatStatus { chat.stringValue = chatStatus }
             updateModels(from: snapshot)
@@ -2067,7 +2313,28 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             }
 
             if let text = readout.documentView as? NSTextView {
-                var lines = snapshot.items.prefix { !$0.isSeparatorItem }.map(\.title)
+                let status = snapshot.items.prefix { !$0.isSeparatorItem }
+                var lines: [String]
+                if traceRows {
+                    decodeRows.removeAll(keepingCapacity: true)
+                    lines = []
+                    lines.reserveCapacity(status.count)
+                    var start = 0
+                    // Only generated telemetry items carry a tag. Untrusted
+                    // status text contributes length, never a lane or value.
+                    for item in status {
+                        let line = item.title
+                        let length = line.utf16.count
+                        lines.append(line)
+                        if let decode = item.representedObject as? TraceDecode {
+                            decodeRows[decode.lane] = (NSRange(location: start, length: length), decode.value)
+                        }
+                        start += length + 1 // The separator used by joined(separator:) below.
+                    }
+                } else {
+                    if !decodeRows.isEmpty { decodeRows.removeAll() }
+                    lines = status.map(\.title)
+                }
                 if let advanced {
                     if let metrics = advanced.item(withTitle: AppDelegate.metricsTitle)?.submenu {
                         lines += metrics.items.map(\.title)

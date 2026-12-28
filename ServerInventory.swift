@@ -392,13 +392,22 @@ struct ObservationSelection: Equatable, Sendable {
         }
     }
 
+    // Scoped by the GUI poll, when tracing. The CLI and ordinary polls leave it unset.
+    @TaskLocal static var metricsTrace: (@Sendable (Result<Metrics, ProbeError>?) -> Void)?
+
     // The caller supplies the key only after proof for this exact launch socket.
     func details(key: BackendKey?, configuration: URLSessionConfiguration? = nil,
                  observations: ((RuntimeID?) -> [Observation])? = nil) async -> Details? {
         guard key == nil || observation.isBound(to: ownedEndpoint),
               let url, matchesInventory(observations) else { return nil }
         let probe = ProbeClient(baseURL: url, bearer: key?.value, configuration: configuration ?? .ephemeral)
-        async let metrics = Self.read { try await probe.metrics() }
+        async let metrics: Result<Metrics, ProbeError> = {
+            let trace = Self.metricsTrace
+            trace?(nil)
+            let result = await Self.read { try await probe.metrics() }
+            trace?(result)
+            return result
+        }()
         async let models = Self.read { ProbeClient.singleModelID(try await probe.models()) }
         let (sample, model) = await (metrics, models)
         guard matchesInventory(observations) else { return nil }

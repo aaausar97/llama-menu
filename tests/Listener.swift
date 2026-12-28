@@ -147,7 +147,8 @@ for fd in descriptors {
                     FileManager.default.fileExists(atPath: $0 + (embedded ? "/hold-embed-route" : "/hold-chat-route"))
                 } ?? false
                 if !ready || roleUnavailable { reply = "503 Service Unavailable\r\n\r\n" }
-                else if (route == "/v1/embeddings") != embedded || model == "reject.gguf" || (embeddingModel && !embedded) {
+                else if (route == "/v1/embeddings") != embedded || model == "reject.gguf" ||
+                            model.hasPrefix("trace-filename-canary-") || (embeddingModel && !embedded) {
                     reply = "501 Not Implemented\r\n\r\n{\"error\":{\"message\":\"unsupported route\"}}"
                 } else if payload?["model"] as? String != id || !request.hasPrefix("POST ") {
                     reply = "400 Bad Request\r\n\r\n"
@@ -162,8 +163,13 @@ for fd in descriptors {
                 let port = args[args.firstIndex(of: "--port")! + 1]
                 let fd = open(profile + "/requests", O_CREAT | O_APPEND | O_WRONLY, 0o600)
                 precondition(fd >= 0)
-                let record = "\(getpid()) \(port) \(model) \(route) \(reply.prefix(3))\n"
-                record.utf8CString.withUnsafeBufferPointer { _ = write(fd, $0.baseAddress, $0.count - 1) }
+                // Keep a multiline model filename in one record. The route
+                // and response status remain the last two fields.
+                let name = model.replacingOccurrences(of: "\r", with: "\\r").replacingOccurrences(of: "\n", with: "\\n")
+                let record = "\(getpid()) \(port) \(name) \(route) \(reply.prefix(3))\n"
+                record.utf8CString.withUnsafeBufferPointer {
+                    precondition(write(fd, $0.baseAddress, $0.count - 1) == $0.count - 1)
+                }
                 close(fd)
             }
             if let log = env["MENU_DIRECT_LOG"], let route {

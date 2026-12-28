@@ -1,5 +1,6 @@
 """Private executable fixtures. Only these PIDs can be inspected by the test builds."""
 import contextlib
+import json
 import os
 from pathlib import Path
 import re
@@ -142,6 +143,134 @@ if sys.argv[2:] == ['--menu-only']:
     sys.exit(not menu_observability())
 
 
+def check_refresh_trace(stderr, enabled):
+    events = [json.loads(line) for line in stderr.splitlines() if line.startswith('{"elapsed_ms":')]
+    if not enabled:
+        assert not events, 'trace emitted without exact launch opt-in'
+        return
+    assert events, 'no trace JSONL with LLAMA_MENU_REFRESH_TRACE=1'
+    assert len(events) <= 256
+    times = [record['elapsed_ms'] for record in events]
+    assert times == sorted(times) and times[0] == 0 and times[-1] < 60_000
+    assert all(set(record) == {'elapsed_ms', 'event'} and len(record['event']) == 1 for record in events)
+    rows = [(record['elapsed_ms'], *next(iter(record['event'].items()))) for record in events]
+    roles = {'chat', 'embeddings', 'external', 'unknown'}
+    lanes = {'primary', 'secondary', 'external'}
+    schema = {
+        'tick': {'origin': {'timer', 'check', 'manual', 'launch'}, 'lane': lanes, 'role': roles,
+                 'state': {'scheduled', 'inFlight', 'stopping', 'changing', 'inactive'}},
+        'inventory': {'state': {'owned', 'ownerMissing', 'unowned'},
+                      'selection': {'none', 'ambiguous', 'owned', 'external'},
+                      'readiness': {'unknown', 'loading', 'ready', 'failed'}},
+        'auth': {'state': {'notConfigured', 'publicOnly', 'notEligible', 'verified', 'unverified', 'changed'}},
+        'roleProof': {'state': {'verified', 'failed', 'cancelled'}},
+        'scrapeStart': {},
+        'scrapeComplete': {'outcome': {'success', 'cancelled', 'timeout', 'authentication', 'unsupported', 'invalid', 'failed'}},
+        'apply': {'state': {'live', 'reset', 'stale', 'unsupported', 'unavailable', 'discarded',
+                            'authentication', 'notReported', 'checking', 'ambiguous'}},
+        'shown': {'state': {'open', 'closed'}},
+        'viewport': {'lane': lanes, 'role': roles, 'observation': {'publication', 'cooldown'},
+                     'state': {'visible', 'clipped', 'noLayout', 'hidden', 'absent'}},
+    }
+    for elapsed, kind, payload in rows:
+        assert type(elapsed) is int and elapsed >= 0
+        enums = schema[kind]
+        extra = set()
+        if kind not in ('shown', 'viewport', 'tick') or 'poll' in payload:
+            assert type(payload['poll']) is int and payload['poll'] > 0
+            extra.add('poll')
+        if kind in ('shown', 'viewport'):
+            surface = payload['surface']
+            assert set(surface) == {'popover', 'view'}
+            assert all(type(value) is int and 0 < value <= 256 for value in surface.values())
+            assert surface['popover'] != surface['view']
+            extra.add('surface')
+        if kind == 'viewport' and payload['state'] == 'visible':
+            assert type(payload['decode']) is int and payload['decode'] >= 0
+            extra.add('decode')
+        if kind == 'scrapeComplete' and payload['outcome'] == 'success':
+            sample = payload['sample']
+            assert set(sample) <= {'n_decode_total', 'prompt_tokens_total', 'prompt_tokens_seconds'}
+            for name, value in sample.items():
+                assert type(value) in (int, float) and value >= 0
+                assert name == 'prompt_tokens_seconds' or type(value) is int
+            extra.add('sample')
+        assert set(payload) == enums.keys() | extra, (kind, payload)
+        assert all(payload[name] in values for name, values in enums.items())
+    first, *reopens = [p for _, kind, p in rows if kind == 'shown' and p['state'] == 'open']
+    assert reopens and all(p['surface'] == first['surface'] for p in reopens)
+    assert rows[0][1] == 'shown'
+    paired_open = next(i for i, (_, kind, p) in enumerate(rows[1:], 1)
+                       if kind == 'shown' and p['state'] == 'open')
+    paired_close = next(i for i in range(paired_open + 1, len(rows)) if rows[i][1] == 'shown')
+    assert rows[paired_close][2]['state'] == 'closed'
+    previous = paired_open
+    for decode in (0, 3, 4):
+        matching = [(index, p) for index, (_, kind, p) in
+                    enumerate(rows[previous + 1:paired_close], previous + 1)
+                    if kind == 'viewport' and p['lane'] == 'secondary' and p['role'] == 'embeddings'
+                    and p['state'] == 'visible' and p['decode'] == decode]
+        assert matching, f'no viewport-backed embeddings decode {decode}'
+        index, viewport = matching[0]
+        assert viewport['surface'] == first['surface']
+        expected = ['tick', 'inventory', 'auth', 'roleProof', 'scrapeStart', 'scrapeComplete', 'apply']
+        stages = [(kind, p) for _, kind, p in rows[:index]
+                  if kind in expected and p.get('poll') == viewport['poll']]
+        # Launch may report inventory/auth while waiting for the listener;
+        # the stock timer polls must still have exactly one of each stage.
+        origin = stages[0][1]['origin']
+        chain = stages[:1] + stages[-6:] if decode == 0 and origin == 'launch' else stages
+        assert [kind for kind, _ in chain] == expected, stages
+        assert origin == 'timer' or (decode == 0 and origin == 'launch'), stages
+        assert stages[-2][1]['sample']['n_decode_total'] == decode
+        assert stages[-1][1]['state'] == 'live'
+        previous = index
+    assert any(kind == 'tick' and p['state'] == 'inFlight' for _, kind, p in rows)
+    assert any(kind == 'viewport' and p['observation'] == 'cooldown' and p['state'] == 'clipped'
+               for _, kind, p in rows)
+    assert any(kind == 'viewport' and p['state'] == 'hidden' for _, kind, p in rows)
+    assert any(kind == 'viewport' and p['state'] == 'absent' for _, kind, p in rows)
+    samples = [p['sample'] for _, kind, p in rows if kind == 'scrapeComplete' and 'sample' in p]
+    assert {'n_decode_total': 5, 'prompt_tokens_total': 34, 'prompt_tokens_seconds': 0} in samples
+    assert {'n_decode_total': 6, 'prompt_tokens_seconds': 42} in samples
+    assert {'n_decode_total': 7, 'prompt_tokens_total': 35} in samples
+    reset_scrape = next(p for _, kind, p in rows if kind == 'scrapeComplete'
+                        and p.get('sample') == {'n_decode_total': 1, 'prompt_tokens_total': 3,
+                                                'prompt_tokens_seconds': 999})
+    assert any(kind == 'apply' and p['poll'] == reset_scrape['poll'] and p['state'] == 'reset'
+               for _, kind, p in rows)
+    canary_open = max(i for i, (_, kind, p) in enumerate(rows) if kind == 'shown' and p['state'] == 'open')
+    canary_viewports = [p for _, kind, p in rows[canary_open:] if kind == 'viewport' and p['observation'] == 'cooldown']
+    assert not any('trace-filename-canary' in line or '918273645' in line
+                   for line in stderr.splitlines() if line.startswith('{"elapsed_ms":')), 'multiline model error forged a trace value'
+    assert any(p['lane'] == 'primary' and p['role'] == 'chat' and p['state'] == 'absent'
+               for p in canary_viewports), 'Chat without a telemetry row was not absent'
+    assert any(p['lane'] == 'secondary' and p['role'] == 'embeddings' and p['state'] == 'visible' and p['decode'] == 4
+               for p in canary_viewports), 'multiline error hid or replaced the real Embeddings decode'
+
+    single_live = next((i for i, (_, kind, p) in enumerate(rows)
+                        if kind == 'viewport' and p['lane'] == 'primary' and p['role'] == 'embeddings'
+                        and p['state'] == 'visible' and p['decode'] == 4), None)
+    assert single_live is not None, 'no visible single Embeddings decode before stop'
+    live_poll = rows[single_live][2]['poll']
+    assert any(kind == 'apply' and p['poll'] == live_poll and p['state'] == 'live'
+               for _, kind, p in rows[:single_live]), 'single Embeddings decode did not come from a live apply'
+    closed, reopened, *later = [i for i in range(single_live + 1, len(rows)) if rows[i][1] == 'shown']
+    assert rows[closed][2]['state'] == 'closed' and rows[reopened][2]['state'] == 'open'
+    next_poll = next((i for i in range(closed + 1, later[0])
+                      if rows[i][1] == 'tick' and rows[i][2]['lane'] == 'primary'
+                      and rows[i][2]['state'] == 'scheduled'), later[0])
+    stopped = [p for _, kind, p in rows[reopened + 1:next_poll]
+               if kind == 'viewport' and p['lane'] == 'primary' and p['role'] == 'unknown'
+               and p['state'] == 'absent']
+    assert stopped, 'no reopened Stopped viewport before the next primary poll'
+    assert all('poll' not in p for p in stopped), (
+        f'reopened Stopped viewport must not carry a poll (prior live Embeddings poll {live_poll}): {stopped}')
+    print('PASS: multiline model error neither forged a trace value nor hid the tagged Embeddings decode')
+    print('PASS: reopened Stopped viewport has no poll before the next primary poll')
+    print(f'PASS: trace JSONL, {len(rows)} bounded events, decode 0→3→4 in one open view, stable surface across reopen')
+
+
 def profile_fixture(mode):
     home = root / mode
     home.mkdir(mode=0o700)
@@ -166,7 +295,23 @@ def profile_fixture(mode):
                 shutil.copy2(root / 'llama-server', controlled)
                 fixture['CONTROLLED_SERVER'] = str(controlled)
                 fixture['AUTH_VIOLATION'] = str(home / 'auth-violation')
-            return subprocess.run([root / 'menu-observability', mode], env=fixture, timeout=35).returncode
+            if mode != 'profile-ui':
+                return subprocess.run([root / 'menu-observability', mode], env=fixture, timeout=35).returncode
+            trace_enabled = fixture.get('LLAMA_MENU_REFRESH_TRACE') == '1'
+            baseline = fixture.get('CAPTURE_BASELINE') == '1'
+            stderr_path = home / 'menu-stderr'
+            if trace_enabled and not baseline:
+                fixture['PROFILE_TRACE_LOG'] = str(stderr_path)
+            try:
+                with stderr_path.open('wb') as log:
+                    result = subprocess.run([root / 'menu-observability', mode], env=fixture,
+                                            timeout=35, stderr=log)
+            finally:
+                stderr = stderr_path.read_text()
+                sys.stderr.write(stderr)
+            if result.returncode == 0 and not baseline:
+                check_refresh_trace(stderr, trace_enabled)
+            return result.returncode
 
 
 if sys.argv[2:] in (['--profile'], ['--wrong-role'], ['--profile-ui']):

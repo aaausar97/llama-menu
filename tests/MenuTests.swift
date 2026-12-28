@@ -730,7 +730,7 @@ struct MenuTests {
             }
         }
         func stopped(_ lines: [String], _ enabled: (String) -> Bool) -> Bool {
-            lines == ["○ Stopped"] && enabled("Start Server") && !(manage + [api, model]).contains(where: enabled)
+            lines == ["Stopped"] && enabled("Start Server") && !(manage + [api, model]).contains(where: enabled)
         }
 
         poll(Inventory(fallback: .failed(.refused)))
@@ -740,9 +740,30 @@ struct MenuTests {
         menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 12, generated: 42))
         wait { menu.rendered?.item(withTitle: model)?.isEnabled == true }
         expect("verified external listener") { lines, enabled in
-            lines.first == external && lines.filter { $0 == external }.count == 1 &&
-                lines.contains("Gen: 12 tok/s") && lines.contains("Generated: 42 tokens") &&
+                lines.first == external && lines.filter { $0 == external }.count == 1 &&
+                lines.contains("Endpoint: \(bind) · Ready") &&
+                lines.contains("Generation: 12 tok/s") && lines.contains("Generated: 42 tokens") &&
                 enabled(api) && enabled(model) && !(manage + ["Start Server"]).contains(where: enabled)
+        }
+        for (error, warning) in [(ProbeError.authentication, "Metrics: authentication required (no key reused)"),
+                                 (.offline, "Metrics: stale"),
+                                 (.unsupported, "Enable --metrics on the next manual launch")] {
+            poll(Inventory(rows: [.init(observation: listener, health: .ready)]))
+            wait { menu.metricsRequests.count == 1 }
+            menu.metricsRequests.removeFirst().resume(throwing: error)
+            wait { menu.makeDropdownMenu().item(withTitle: warning) != nil }
+            expect("selected external \(warning)") { lines, enabled in
+                lines == [external, "Endpoint: \(bind) · Ready", warning] &&
+                    enabled(api) && !enabled(model) && !manage.contains(where: enabled)
+            }
+        }
+        poll(Inventory(rows: [.init(observation: listener, health: nil)]))
+        wait { menu.metricsRequests.count == 1 }
+        let prior = menu.rendered
+        menu.metricsRequests.removeFirst().resume(throwing: ProbeError.unsupported)
+        wait { menu.rendered !== prior }
+        expect("selected external unknown health") { lines, enabled in
+            lines.contains("Endpoint: \(bind) · Status unknown") && !enabled(api) && !enabled(model)
         }
         poll(Inventory(fallback: .failed(.refused)))
         expect("external exit clears status and stale samples", stopped)

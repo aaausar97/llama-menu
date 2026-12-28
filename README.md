@@ -58,9 +58,10 @@ Running local LLMs on macOS shouldn't be complicated. **llama-menu** gives you t
 Web chat: http://127.0.0.1:11434 — server ready
 [Refresh Server] [Refresh Chat] [Open Web Chat]
 
-● Qwen3.5-9B-Q4_K_M.gguf ~33 tok/s
-This app · 127.0.0.1:11434
-Gen: 33 tok/s
+Chat · Ready · 127.0.0.1:11434
+Model: Qwen3.5-9B-Q4_K_M.gguf
+Backend Decode Calls: 42
+Generation: 33 tok/s
 
 Models
 Qwen3.5-9B-Q4_K_M.gguf (5.3 GB) ✓
@@ -70,6 +71,8 @@ gemma-4-12B-it-Q4_K_M.gguf (7.1 GB)
 [Copy API Endpoint (/v1)] [Copy Advertised Model ID] [Quit]
 [Settings & Inspection…]
 ```
+
+The compact dropdown groups measurements under **Chat** and **Embeddings** when those roles are managed. It omits unreported measurements but shows measured zeros and warnings. **Backend Decode Calls** counts backend decode operations, not API requests. **Settings & Inspection…** retains the detailed readout.
 
 ## Requirements
 

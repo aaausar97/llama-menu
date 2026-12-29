@@ -2126,7 +2126,11 @@ struct MenuObservability {
         menu.externalFixture = nil
         try send(menu.makeMenu().items.first { $0.title.hasPrefix("chat.gguf (") }, "single model")
         try wait("single server not ready or initial fixture writes blocked") { menu.modelLoaded && marked("initial-written") }
-        // The first red assertion is on a real process reached through the AppKit launch action.
+        // Readiness is published before the startup details fetch completes.
+        // Baseline request counts only after those results have been applied.
+        try wait("initial details not applied before log snapshot") {
+            item("Copy Advertised Model ID")?.isEnabled == true
+        }
         let initialAction = item(single + "…")
         let before = requests(), inventory = menu.inventoryCalls
         try wait("both streams and post-overlong recovery did not reach the log") {

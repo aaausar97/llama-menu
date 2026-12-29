@@ -157,7 +157,15 @@ struct ProbeTests {
                      #"{"error":{"message":"prompt: out of memory"}}"#, allocation + String(repeating: " ", count: 4096)] {
             await health(500, body, .failed(.http(500)))
         }
+        let boundary = allocation + String(repeating: " ", count: 4096 - allocation.utf8.count)
+        await health(500, boundary, .failed(.allocation(500)))
+        await health(500, boundary + " ", .failed(.http(500)))
+        await health(500, allocation + "garbage", .failed(.http(500)))
+        await health(500, #"{"error":{"message":"out of memory /private/SENTINEL"}}"#, .failed(.http(500)))
+        await health(401, allocation, .failed(.authentication))
+        await health(404, allocation, .failed(.unsupported))
         await health(503, allocation, .loading)
+        print("PASS independent boundary, malformed, suffix, auth, unsupported, loading")
         Wire.reply = ("health", 500, allocation)
         let failure = await probe.health()
         precondition(failure.message == "HTTP 500 · allocation failed", "missed structured allocation evidence")

@@ -1199,8 +1199,7 @@ struct MenuObservability {
         singlePopover.close()
         menu.externalFixture = nil
 
-        // Use a real local filename and a rejected role probe so the untrusted
-        // lines reach the readout via the ordinary launch-error path.
+        // A rejected role must not turn a local filename into status rows.
         let fakeHeading = "Embeddings · trace-filename-canary"
         let fakeDecode = "Backend Decode Calls: 918273645"
         let canary = "trace-filename-canary-🧪\n\(fakeHeading)\n\(fakeDecode)\ntail.gguf"
@@ -1211,17 +1210,22 @@ struct MenuObservability {
             throw Failure(message: "cannot start the multiline-filename pair")
         }
         start.performClick(nil)
+        let roleError = "Chat · /v1/chat/completions: unsupported endpoint"
+        let forged = ["trace-filename-canary", fakeHeading, fakeDecode]
         guard wait({
-            readout.string.contains("/v1/chat/completions") && readout.string.contains(canary) &&
+            readout.string.contains(roleError) &&
                 readout.string.contains("Embeddings · Backend Decode Calls: 4")
-        }) else { throw Failure(message: "multiline filename did not reach the real role error alongside live embeddings") }
+        }) else { throw Failure(message: "missing role rejection alongside live embeddings") }
+        guard !forged.contains(where: readout.string.contains) else {
+            throw Failure(message: "filename injected inspection rows")
+        }
         let (canaryPopover, canaryContent, canaryReadout) = try showCompact()
         try checkWeb(content, "Web chat: Chat is not ready")
         try checkWeb(canaryContent, "Web chat: Chat is not ready")
         try compactGeometry(canaryReadout, canaryPopover, label: "multiline model error",
-                            required: [fakeHeading, fakeDecode, embedLines[0], "Backend Decode Calls: 4"], capture: false)
+                            required: [roleError, embedLines[0], "Backend Decode Calls: 4"], forbidden: forged, capture: false)
         try awaitViewport(.secondary, .embeddings, .visible, decode: 4)
-        print("PASS: visible forged heading/count in ordinary Chat launch error beside real Embeddings decode")
+        print("PASS: forged heading/count suppressed; visible genuine Embeddings decode")
         print("PASS: native pair/default ports, verified copies, automatic decode updates in one dropdown, paired and single compact glyph extents, independent readiness and metrics")
     }
 
@@ -2182,7 +2186,7 @@ struct MenuObservability {
         menu.launchEnvironment.env["LLAMA_SERVER_BIN"] = env["UNSPAWNABLE_SERVER"]!
         try send(item("Start Chat"), "Start Chat")
         try wait("fixture did not reach failed spawn") {
-            menu.makeMenu().items.contains { $0.title.contains("Cannot spawn") }
+            menu.makeMenu().items.contains { $0.title == "Chat · Startup: could not start · Check server executable" }
         }
         try require(try snapshot(single) == stopped, "failed spawn erased or relabeled ended history")
         menu.launchEnvironment.env["LLAMA_SERVER_BIN"] = env["LLAMA_SERVER_BIN"]!

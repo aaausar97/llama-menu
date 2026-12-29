@@ -108,8 +108,10 @@ private final class Menu: AppDelegate {
     }
 
     var roleFailure: ProbeError?
+    var roleRequests = 0
     var advertisedModel = "fake-advertised-model"
     override func proveRole(_ selection: ObservationSelection, role: ServerRole, key: BackendKey?) async throws -> String {
+        roleRequests += 1
         if let roleFailure { throw roleFailure }
         return advertisedModel
     }
@@ -879,6 +881,47 @@ struct MenuTests {
         wait(!menu.isRunning, "unexpected exit not collected")
         precondition(copy("Embeddings").contains("allocation failed") && copy("Chat") == chat)
         print("PASS: role-isolated failure copy, pressure is not a cause, compact width and exit retention")
+        try launch("exec /bin/sleep 15")
+        reply(.ready)
+        wait(menu.primaryTitles.contains { $0.contains("API: HTTP 500 · allocation failed") }, "missing new role failure")
+        let requests = menu.roleRequests
+        menu.roleFailure = nil
+        func views() -> [String] {
+            [menu.makeMenu(), menu.makeDropdownMenu()].map { snapshot in
+                snapshot.items.prefix { !$0.isSeparatorItem }.map(\.title).joined(separator: "\n")
+            }
+        }
+        menu.readMacMemory = { .init(swap: 1024, pressure: 1) }
+        menu.checkHealth()
+        reply(.failed(.http(500)))
+        wait(copy("Embeddings").contains("Health: HTTP 500"), "health observation missing")
+        let latest = copy("Embeddings")
+        precondition(latest.contains("Normal") && latest.contains("1 KiB"))
+        precondition(views().allSatisfy { $0.contains("Health: HTTP 500") && !$0.contains("allocation failed") },
+                     "stale role failure alongside newer health failure")
+        menu.checkHealth()
+        reply(.loading)
+        wait(menu.title.contains("loading"), "loading not published")
+        precondition(views().allSatisfy { !$0.contains("HTTP 500") } && copy("Embeddings") == latest)
+        menu.readMacMemory = { .init(swap: 2048, pressure: 4) }
+        menu.checkHealth()
+        reply(.ready)
+        wait(menu.title.contains("not ready"), "cached proof must still block readiness")
+        precondition(!menu.modelLoaded && menu.roleRequests == requests && menu.metricsRequests.isEmpty)
+        precondition(copy("Embeddings") == latest && views().allSatisfy { !$0.contains("allocation failed") },
+                     "cached proof fabricated new API evidence")
+        let refresh = menu.makeMenu().item(withTitle: "Refresh Server")!
+        _ = menu.perform(refresh.action!, with: refresh)
+        reply(.ready)
+        wait(menu.metricsRequests.count == 1 && menu.modelLoaded, "fresh role proof did not recover")
+        menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 0))
+        wait(menu.primaryTitles.contains { $0.contains("fake-advertised-model") }, "recovered model missing")
+        precondition(menu.roleRequests == requests + 1 && copy("Embeddings") == latest && copy("Chat") == chat)
+        precondition(views().allSatisfy { !$0.contains("HTTP 500") && !$0.contains("not ready") })
+        menu.stopServer()
+        wait(!menu.isRunning, "recovered child did not stop")
+        precondition(copy("Embeddings") == latest)
+        print("PASS: cached role failure blocks readiness without replaying evidence; manual refresh recovers")
         try launch("""
             echo 'libc++abi: terminating due to uncaught exception of type std::bad_alloc: std::bad_alloc' >&2
             echo 'main: exiting due to model loading error' >&2

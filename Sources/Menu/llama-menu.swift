@@ -138,6 +138,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         var retryRole = false
         var rows: [String] = []
         var error: String?
+        // A cached role rejection still gates readiness and replacement. It
+        // isn't the result of a subsequent health probe or loading phase.
+        var showingRoleBlocker = false
+        var visibleError: String? {
+            guard child?.stopping == false, !showingRoleBlocker else { return error }
+            if let failure = currentFailure, failure.stage == .health,
+               case .failed(let probe) = health, probe.message == failure.reason {
+                return failure.summary
+            }
+            if case .failure = proof?.1 { return nil }
+            return error
+        }
         var exitUnverified = false
         var traceInFlight: Int?
         var traceDisplayedPoll: Int?
@@ -175,7 +187,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         case .timeout, .offline, .refused, .invalidPayload: advice = "Check Server Log"
         default: return
         }
-        if let prior = server.currentFailure, prior.stage == stage, prior.reason == error.message { return }
+        if stage == .health, let prior = server.currentFailure, prior.stage == stage, prior.reason == error.message { return }
         let record = Failure(launch: server.generation, role: plan.role, port: plan.endpoint.port,
                              memory: failureMemory(), stage: stage, reason: error.message, advice: advice)
         server.currentFailure = record
@@ -723,7 +735,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 if statusTitle != "○ Stopped" || (!pairControls && !primary.exitUnverified) { addStatus(statusTitle) }
                 if pairControls && !primary.exitUnverified { addStatus("Chat · stopped") }
             }
-            if let error = primary.error { addStatus(error) }
+            if let error = primary.visibleError { addStatus(error) }
             for line in advancedMetrics ?? [] { addStatus(line) }
             let selectedRow = selection.map {
                 Inventory.Row(observation: $0.observation, health: observation.health).externalTitle
@@ -740,7 +752,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 addStatus("Telemetry: \(reason)")
             }
             if showEmbeddings {
-                if let error = embeddings.error { addStatus(error) }
+                if let error = embeddings.visibleError { addStatus(error) }
                 if let plan = embeddings.plan, let child = embeddings.child {
                     let state = inspectionState(embeddings, child: child, plan: plan)
                     addStatus("Embeddings · This app PID: \(child.pid) · \(plan.endpoint) — \(state)")
@@ -1943,7 +1955,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
 
     private func inspectionState(_ server: Managed, child: OwnedChild, plan: LaunchPlan) -> String {
         if child.stopping { return "stopping" }
-        if server.error != nil, case .failed = server.health { return "not ready" }
+        if server.visibleError != nil, case .failed = server.health { return "not ready" }
         return server.health?.message ??
             (plan.credential == nil ? "checking readiness" : ProbeError.backendAuthenticationNotVerified.message)
     }
@@ -1965,10 +1977,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         let idle = idleText(server, metrics: metrics)
         add("\(role.title) · \(Self.compactState(server.health, stopping: child.stopping)) · \(plan.endpoint)\(idle)")
         if let model = displayedModel(server) { add("Model: \(model)") }
-        if let failure = server.currentFailure, failure.stage == .health,
-           case .failed(let error) = server.health, error.message == failure.reason {
-            add(failure.summary)
-        } else if let error = server.error { add(error) }
+        if let error = server.visibleError { add(error) }
         else if case .failed(let error) = server.health { add(error.message) }
         if !child.stopping {
             addCompactMeasurements(metrics, role: role, add: add, decode: decode)
@@ -2277,7 +2286,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                     trace.record(.inventory(poll: poll, state: state, selection: selected, readiness: readiness))
                 }
                 let notVerified = Health.failed(.backendAuthenticationNotVerified)
-                @MainActor func publish(_ result: Health?) {
+                @MainActor func publish(_ result: Health?, roleBlocker: Bool = false) {
                     let selected = key != nil && result != .ready ? .none : choice
                     let starting = owned != nil && attempts > 1 && (result == nil || row?.health == .loading)
                     server.observation.observe(selected, health: result, starting: starting)
@@ -2293,6 +2302,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                         }
                     }
                     server.health = result
+                    server.showingRoleBlocker = roleBlocker
                     if result == .ready { server.currentFailure = nil }
                     updateMenu()
                 }
@@ -2357,6 +2367,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                                 return
                             }
                             server.proof = (selection, proof)
+                            if case .failure(let error) = proof {
+                                recordProbe(error, stage: .role, server: server, plan: plan)
+                                switch error {
+                                case .allocation, .http(500): server.error = server.currentFailure?.summary
+                                default: server.error = "\(plan.role.title) · /\(plan.role.path): \(error.message)"
+                                }
+                            }
                         }
                         switch server.proof?.1 {
                         case .success(let id):
@@ -2365,12 +2382,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                             server.error = nil
                         case .failure(let error):
                             if let trace, let poll { trace.record(.roleProof(poll: poll, state: .failed)) }
-                            recordProbe(error, stage: .role, server: server, plan: plan)
-                            switch error {
-                            case .allocation, .http(500): server.error = server.currentFailure?.summary
-                            default: server.error = "\(plan.role.title) · /\(plan.role.path): \(error.message)"
+                            if server.currentFailure?.stage == .health {
+                                server.error = "\(plan.role.title) · Previous API check failed"
                             }
-                            publish(.failed(error))
+                            publish(.failed(error), roleBlocker: true)
                             return
                         case nil: break
                         }

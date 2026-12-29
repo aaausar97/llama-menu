@@ -18,6 +18,7 @@ enum MemoryTelemetry {
         let swap: UInt64?
         private let pressure: Pressure?
         var level: Int32? { pressure?.rawValue }
+        var pressureLabel: String? { pressure?.label }
 
         private enum Pressure: Int32 {
             case normal = 1, warning = 2, critical = 4
@@ -118,10 +119,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     private var modelFiles: (models: [ModelFile], drafts: [ModelFile])?
     private static let advancedTitle = "Advanced Settings"
     private static let metricsTitle = "📊 Metrics"
-    private final class Managed {
+    @MainActor private final class Managed {
         var generation: UInt64 = 0
         var loadSocket: Observation?
         var pastStartup = false
+        var currentFailure: Failure?
         var pressureTimeout = false
         var child: OwnedChild?
         var memoryIdentity: RuntimeID?
@@ -139,6 +141,81 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         var exitUnverified = false
         var traceInFlight: Int?
         var traceDisplayedPoll: Int?
+    }
+
+    // One in-memory snapshot per role, independent of the slot it ran in.
+    private struct Failure {
+        let launch: UInt64
+        let time = Date()
+        let role: ServerRole
+        let port: UInt16
+        let memory: MemoryTelemetry.MacSample
+        enum Stage: String { case startup = "Startup", server = "Server", health = "Health", role = "API" }
+        let stage: Stage
+        var reason: String
+        var advice: String
+
+        var summary: String { "\(role.title) · \(stage.rawValue): \(reason) · \(advice)" }
+        var report: String {
+            var lines = [summary, ISO8601DateFormatter().string(from: time), "Port: \(port)"]
+            if let label = memory.pressureLabel { lines.append("System pressure: \(label)") }
+            if let swap = memory.swap { lines.append("System swap used: \(MemoryTelemetry.bytes(swap))") }
+            return lines.joined(separator: "\n")
+        }
+    }
+    private var lastFailure: [ServerRole: Failure] = [:]
+
+    private func recordProbe(_ error: ProbeError, stage: Failure.Stage, server: Managed, plan: LaunchPlan) {
+        let advice: String
+        switch error {
+        case .allocation: advice = "Try a smaller model"
+        case .http: advice = "Check Server Log"
+        case .authentication: advice = "Check API key"
+        case .unsupported: advice = "Check server support"
+        case .timeout, .offline, .refused, .invalidPayload: advice = "Check Server Log"
+        default: return
+        }
+        if let prior = server.currentFailure, prior.stage == stage, prior.reason == error.message { return }
+        let record = Failure(launch: server.generation, role: plan.role, port: plan.endpoint.port,
+                             memory: failureMemory(), stage: stage, reason: error.message, advice: advice)
+        server.currentFailure = record
+        lastFailure[plan.role] = record
+    }
+
+    private func recordExit(_ server: Managed, plan: LaunchPlan) -> String {
+        let role = plan.role, launch = server.generation
+        if let prior = server.currentFailure, prior.launch == launch {
+            return "\(role.title) · exited · \(prior.stage.rawValue): \(prior.reason)"
+        }
+        let failure = Failure(launch: launch, role: role, port: plan.endpoint.port, memory: failureMemory(),
+                              stage: server.pastStartup ? .server : .startup,
+                              reason: "exited on port \(plan.endpoint.port)", advice: "Check Server Log")
+        lastFailure[role] = failure
+        if !server.pastStartup {
+            server.log?.history.afterExit { [weak self, weak server] event in
+                DispatchQueue.main.async { [weak self, weak server] in
+                    guard let self, let server, server.generation == launch,
+                          var record = self.lastFailure[role], record.launch == launch else { return }
+                    if event == .allocationFailed {
+                        record.reason = "allocation failed"
+                        record.advice = "Try a smaller model"
+                    } else {
+                        record.reason = "model load failed"
+                        record.advice = "Check model file"
+                    }
+                    self.lastFailure[role] = record
+                    if server.error == failure.summary { server.error = record.summary }
+                    self.updateMenu()
+                }
+            }
+        }
+        return failure.summary
+    }
+
+    private func failureMemory() -> MemoryTelemetry.MacSample {
+        let sample = readMacMemory()
+        protection.invalidateInterruptedWindows(sample.level, at: uptime)
+        return sample
     }
 
     private let primary = Managed()
@@ -464,13 +541,26 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     }
 
     private func logItems() -> [NSMenuItem] {
-        [primary.log, embeddings.log].compactMap { log in
+        let failures = [ServerRole.chat, .embeddings].compactMap { role -> NSMenuItem? in
+            guard let record = lastFailure[role] else { return nil }
+            let item = NSMenuItem(title: "Copy Last Failure · " + role.title,
+                                  action: #selector(copyFailure(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = record
+            return item
+        }
+        return failures + [primary.log, embeddings.log].compactMap { log in
             guard let log else { return nil }
             let item = NSMenuItem(title: log.title + "…", action: #selector(openServerLog(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = log.history.id
             return item
         }
+    }
+
+    @objc private func copyFailure(_ item: NSMenuItem) {
+        guard let record = item.representedObject as? Failure else { return }
+        clipboard(record.report)
     }
 
     @objc private func openServerLog(_ item: NSMenuItem) {
@@ -1217,7 +1307,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                                                        role: role == .chat ? .chat : .embeddings,
                                                        portOverride: portOverride, environment: environment)
                         return PreparedLaunch(plan: plan, settings: settings, model: model, flags: [], paired: true)
-                    } catch { throw LaunchFailure("\(role.title) · \(error.localizedDescription)") }
+                    } catch { throw LaunchFailure("\(role.title) · \(Self.launchMessage(error))") }
                 }
                 let chatPlan = only == .embeddings ? nil : try prepare(.chat, chat, stagedChat)
                 let embedPlan = only == .chat ? nil : try prepare(.embeddings, embed, embedSettings)
@@ -1354,10 +1444,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             server.error = "\(plan.role.title) · endpoint \(plan.endpoint) \(problem)"
         } else {
             do { try spawn(prepared, in: server) }
-            catch { server.error = "\(plan.role.title) · \(error.localizedDescription)" }
+            catch { server.error = error.localizedDescription }
         }
         updateMenu()
         return server.child != nil && server.error == nil
+    }
+
+    // LaunchCore includes paths for CLI users. Do not echo those values
+    // (or arbitrary Foundation errors) in single or paired launch alerts.
+    nonisolated private static func launchMessage(_ error: Error) -> String {
+        guard let error = error as? LaunchFailure else { return "Check launch settings" }
+        let message = error.message
+        if message.hasPrefix("Model not found:") { return "Model not found. Check the selected GGUF." }
+        if message.hasPrefix("Draft model not found:") { return "Draft model not found. Check the selected draft." }
+        if message.hasPrefix("LLAMA_SERVER_BIN is not") { return "Check the LLAMA_SERVER_BIN executable." }
+        return message
     }
 
     private func launch(model: String, flags: [String], applyPending: Bool) {
@@ -1376,7 +1477,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             do {
                 let plan = try result.get()
                 checkAndStart(PreparedLaunch(plan: plan, settings: staged, model: model, flags: flags, paired: false))
-            } catch { updateMenu(); sa("Failed", error.localizedDescription) }
+            } catch { updateMenu(); sa("Failed", Self.launchMessage(error)) }
         }
         if (try? environment.backendMode()) == .authenticated {
             // Keychain can ask for consent. Leave the menu and any existing
@@ -1476,7 +1577,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     private func spawn(_ prepared: PreparedLaunch, in server: Managed) throws {
         guard permits(prepared) else { return }
         let history = ServerLogHistory()
-        let owned = try OwnedChild(prepared.plan, log: history)
+        let owned: OwnedChild
+        do { owned = try OwnedChild(prepared.plan, log: history) }
+        catch {
+            let plan = prepared.plan
+            let failure = Failure(launch: 0, role: plan.role, port: plan.endpoint.port, memory: failureMemory(),
+                                  stage: .startup, reason: "could not start", advice: "Check server executable")
+            lastFailure[plan.role] = failure
+            throw LaunchFailure(failure.summary)
+        }
         // Bind this launch once, while the exact child is still ours to wait
         // on. Even an already-exited child cannot have its PID recycled yet.
         let memory = readProcessMemory(owned.pid)
@@ -1488,6 +1597,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         generation += 1
         server.generation = generation
         server.pastStartup = false
+        server.currentFailure = nil
         server.loadSocket = nil
         server.child = owned
         server.exitUnverified = false
@@ -1855,7 +1965,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         let idle = idleText(server, metrics: metrics)
         add("\(role.title) · \(Self.compactState(server.health, stopping: child.stopping)) · \(plan.endpoint)\(idle)")
         if let model = displayedModel(server) { add("Model: \(model)") }
-        if let error = server.error { add(error) }
+        if let failure = server.currentFailure, failure.stage == .health,
+           case .failed(let error) = server.health, error.message == failure.reason {
+            add(failure.summary)
+        } else if let error = server.error { add(error) }
         else if case .failed(let error) = server.health { add(error.message) }
         if !child.stopping {
             addCompactMeasurements(metrics, role: role, add: add, decode: decode)
@@ -2071,7 +2184,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             }
             if retryTransientRole, case .failure(let error) = server.proof?.1 {
                 switch error {
-                case .timeout, .offline, .refused, .http(408), .http(429), .http(500...599):
+                case .timeout, .offline, .refused, .http(408), .http(429), .http(500...599),
+                     .allocation(408), .allocation(429), .allocation(500...599):
                     server.retryRole = true
                 default: break
                 }
@@ -2109,7 +2223,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             @MainActor func stillRunning() -> Bool {
                 guard !Task.isCancelled, server.child === owned else { return false }
                 if owned?.running == false {
-                    let error = plan.map { "\($0.role.title) · \($0.endpoint): owned server exited (\(server.model))" }
+                    let error = owned?.reaped == true && owned?.stopping == false
+                        ? plan.map { recordExit(server, plan: $0) } : nil
                     clearChild(server, error: error)
                     return false
                 }
@@ -2178,6 +2293,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                         }
                     }
                     server.health = result
+                    if result == .ready { server.currentFailure = nil }
                     updateMenu()
                 }
 
@@ -2187,6 +2303,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                     if row?.health == .ready { server.pastStartup = true }
                     server.loadSocket = row?.health == .loading && row?.observation == selection?.observation
                         ? selection?.observation : nil
+                }
+                if let plan, key == nil, case .failed(let error) = row?.health,
+                   selection?.observation == row?.observation {
+                    switch error {
+                    case .http, .allocation, .authentication, .unsupported:
+                        recordProbe(error, stage: .health, server: server, plan: plan)
+                    default: break
+                    }
                 }
                 var result = row?.health
                 var verifiedID: String?
@@ -2241,8 +2365,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                             server.error = nil
                         case .failure(let error):
                             if let trace, let poll { trace.record(.roleProof(poll: poll, state: .failed)) }
-                            let filename = displayedModel(server) == nil ? " (\(server.model))" : ""
-                            server.error = "\(plan.role.title) · /\(plan.role.path): \(error.message)\(filename)"
+                            recordProbe(error, stage: .role, server: server, plan: plan)
+                            switch error {
+                            case .allocation, .http(500): server.error = server.currentFailure?.summary
+                            default: server.error = "\(plan.role.title) · /\(plan.role.path): \(error.message)"
+                            }
                             publish(.failed(error))
                             return
                         case nil: break

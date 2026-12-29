@@ -96,6 +96,7 @@ final class ServerLogHistory: @unchecked Sendable {
         case loading = "Model loading started."
         case loaded = "Model loaded."
         case loadFailed = "Model loading failed."
+        case allocationFailed = "Memory allocation failed."
         case loop = "Server loop starting."
         case cleanup = "Server cleanup started."
     }
@@ -104,6 +105,19 @@ final class ServerLogHistory: @unchecked Sendable {
     // requestStop logs synchronously; allow that one reentrant append.
     private let lock = NSRecursiveLock()
     private var startupEnded = false
+    private var startupFailure: Event?
+    private var exited = false
+    private var onDrain: (@Sendable (Event) -> Void)?
+
+    // The child may have exited before the first poll. Join its bounded
+    // asynchronous tail without blocking waitpid or the main thread.
+    func afterExit(_ callback: @escaping @Sendable (Event) -> Void) {
+        lock.withLock {
+            if exited {
+                if let startupFailure { callback(startupFailure) }
+            } else { onDrain = callback }
+        }
+    }
 
     func whileStarting(_ body: () throws -> Void) rethrows {
         try lock.withLock { if !startupEnded { try body() } }
@@ -115,8 +129,16 @@ final class ServerLogHistory: @unchecked Sendable {
     func append(_ event: Event) {
         lock.withLock {
             switch event {
-            case .started, .loading: break
+            case .started, .loading, .allocationFailed: break
             default: startupEnded = true
+            }
+            if event == .allocationFailed || (event == .loadFailed && startupFailure == nil) {
+                startupFailure = event
+            }
+            if event == .exited {
+                exited = true
+                if let startupFailure { onDrain?(startupFailure) }
+                onDrain = nil
             }
             ring[next] = event
             next = (next + 1) % ring.count
@@ -183,6 +205,7 @@ private final class ChildLogCapture: @unchecked Sendable {
     // no read-until-empty loop or queued chunks on a continuously full pipe.
     private final class Stream {
         private static let signatures: [([UInt8], ServerLogHistory.Event)] = [
+            (Array("libc++abi: terminating due to uncaught exception of type std::bad_alloc: std::bad_alloc".utf8), .allocationFailed),
             (Array("main: loading model".utf8), .loading),
             (Array("main: model loaded".utf8), .loaded),
             (Array("main: exiting due to model loading error".utf8), .loadFailed),

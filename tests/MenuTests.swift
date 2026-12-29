@@ -107,9 +107,11 @@ private final class Menu: AppDelegate {
         return await super.proveAuthentication(for: observation, owner: owner, endpoint: endpoint, key: key)
     }
 
+    var roleFailure: ProbeError?
     var advertisedModel = "fake-advertised-model"
     override func proveRole(_ selection: ObservationSelection, role: ServerRole, key: BackendKey?) async throws -> String {
-        advertisedModel
+        if let roleFailure { throw roleFailure }
+        return advertisedModel
     }
     var detailsKey: BackendKey?
     var detailsListener: Observation?
@@ -790,9 +792,125 @@ struct MenuTests {
         print("PASS: compact dropdown ownership, external sampling, stale clearance and neutral collision/unknown states")
     }
 
+    @MainActor static func checkFailures(in root: String) throws {
+        let suite = "failure-tests.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        let binary = root + "/failure-server"
+        let previous = String(cString: getenv("LLAMA_SERVER_BIN"))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            setenv("LLAMA_SERVER_BIN", previous, 1)
+        }
+        setenv("LLAMA_SERVER_BIN", binary, 1)
+        var copies: [String] = []
+        let menu = Menu(preferences: defaults, clipboard: { copies.append($0) })
+        menu.customFlags = ["-m", root + "/SENTINEL.gguf"]
+        menu.readMacMemory = { .init(swap: 0, pressure: 2) }
+        func wait(_ condition: @autoclosure () -> Bool, _ message: String) {
+            let deadline = Date().addingTimeInterval(3)
+            while !condition() {
+                if Date() >= deadline { print("FAIL: \(message) \(menu.primaryTitles.prefix(4))"); exit(1) }
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            }
+        }
+        func reply(_ health: Health) {
+            wait(menu.healthRequests.count == 1, "missing health request")
+            menu.healthRequests.removeFirst().resume(returning: health)
+        }
+        func launch(_ script: String) throws {
+            try Data(("#!/bin/bash\n" + script).utf8).write(to: URL(fileURLWithPath: binary))
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binary)
+            menu.startServer()
+            reply(.failed(.refused))
+        }
+        func copy(_ role: String) -> String {
+            let snapshot = menu.makeMenu()
+            let index = snapshot.indexOfItem(withTitle: "Copy Last Failure · " + role)
+            precondition(index >= 0)
+            let count = copies.count
+            let action = snapshot.items[index]
+            precondition(action.target === menu && action.isEnabled)
+            _ = menu.perform(action.action!, with: action)
+            precondition(copies.count == count + 1)
+            let value = copies.last!
+            precondition(value.utf8.count < 512 && !value.contains("SENTINEL") && !value.contains(root))
+            return value
+        }
+        precondition(!menu.makeMenu().items.contains { $0.title.contains("Last Failure") })
+        try launch("""
+            echo 'prompt: out of memory /private/SENTINEL' >&2
+            echo 'main: exiting due to model loading error' >&2
+            exit 1
+            """)
+        wait(!menu.healthRequests.isEmpty || !menu.isRunning && menu.primaryTitles.contains { $0.contains("Startup") }, "exit not observed")
+        if !menu.healthRequests.isEmpty { reply(.failed(.refused)) }
+        wait(!menu.isRunning && menu.primaryTitles.contains { $0.contains("model load failed") }, "startup reason lost")
+        let chat = copy("Chat")
+        precondition(chat.contains("Startup") && chat.contains("Warning") && chat.contains("swap used: 0") &&
+                     !chat.contains("allocation"))
+        print("PASS: early exit retains safe startup evidence and memory snapshot")
+        defaults.set("embeddings", forKey: "serverRole")
+        menu.roleFailure = .http(500)
+        menu.readMacMemory = { .init(swap: 1024, pressure: 4) }
+        try launch("exec /bin/sleep 5")
+        reply(.ready)
+        wait(menu.primaryTitles.contains { $0.contains("HTTP 500") }, "role failure lost")
+        wait(menu.primaryTitles.contains("Copy Last Failure · Embeddings"), "missing role diagnostics")
+        let generic = copy("Embeddings")
+        precondition(generic.contains("HTTP 500") && generic.contains("Critical") && !generic.contains("allocation") &&
+                     !generic.contains("smaller") && copy("Chat") == chat)
+        menu.stopServer()
+        wait(!menu.isRunning, "stop failed")
+        precondition(copy("Embeddings") == generic)
+        menu.roleFailure = .allocation(500)
+        menu.readMacMemory = { .init(swap: nil, pressure: nil) }
+        try launch("exec /bin/sleep 0.7")
+        reply(.ready)
+        wait(menu.primaryTitles.contains { $0.contains("allocation failed") }, "allocation not visible")
+        let compact = menu.makeDropdownMenu().items.prefix { !$0.isSeparatorItem }.map(\.title)
+        let line = compact.first { $0.contains("allocation failed") }!
+        let font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+        precondition(line.contains("Embeddings") && line.contains("500") &&
+                     (line as NSString).size(withAttributes: [.font: font]).width < 440)
+        let allocation = copy("Embeddings")
+        precondition(allocation.contains("smaller") && !allocation.contains("pressure") && !allocation.contains("swap"))
+        RunLoop.current.run(until: Date().addingTimeInterval(0.9))
+        menu.checkHealth()
+        wait(!menu.isRunning, "unexpected exit not collected")
+        precondition(copy("Embeddings").contains("allocation failed") && copy("Chat") == chat)
+        print("PASS: role-isolated failure copy, pressure is not a cause, compact width and exit retention")
+        try launch("""
+            echo 'libc++abi: terminating due to uncaught exception of type std::bad_alloc: std::bad_alloc' >&2
+            echo 'main: exiting due to model loading error' >&2
+            exit 1
+            """)
+        wait(!menu.healthRequests.isEmpty || !menu.isRunning && menu.primaryTitles.contains { $0.contains("Startup") },
+             "startup exit not observed")
+        if !menu.healthRequests.isEmpty { reply(.failed(.refused)) }
+        wait(!menu.isRunning && menu.primaryTitles.contains { $0.contains("Startup") && $0.contains("allocation failed") },
+             "lost explicit allocation failure")
+        precondition(copy("Embeddings").contains("allocation failed"))
+        try launch("exec /bin/sleep 5")
+        reply(.failed(.http(500)))
+        wait(menu.makeDropdownMenu().items.contains { $0.title.contains("Health: HTTP 500") }, "missing health stage")
+        precondition(copy("Embeddings").contains("Health: HTTP 500"))
+        menu.stopServer()
+        wait(!menu.isRunning, "failed health stop")
+        try launch("exit 0")
+        try FileManager.default.removeItem(atPath: binary)
+        wait(!menu.alert.isEmpty, "spawn failure not reported")
+        precondition(!menu.alert.contains(root) && copy("Embeddings").contains("could not start"))
+        menu.alert = ""
+        menu.startServer()
+        wait(!menu.alert.isEmpty, "missing executable not reported")
+        precondition(!menu.alert.contains(root) && menu.alert.contains("LLAMA_SERVER_BIN"), "executable path leaked")
+        print("PASS: owned allocation signature, health stage and safe spawn error")
+    }
+
     @MainActor static func main() throws {
         let root = CommandLine.arguments[1]
         checkDropdownOwnership()
+        try checkFailures(in: root)
         if CommandLine.arguments.dropFirst(2).first == "endpoint" {
             try checkServerPort(in: root)
             return
@@ -974,6 +1092,7 @@ struct MenuTests {
         let missing = NSMenuItem()
         missing.representedObject = "missing.gguf"
         menu.switchModel(missing)
+        require(menu.alert.contains("Model not found") && !menu.alert.contains(root), "launch error leaked model path")
         require(menu.modelLoaded && !menu.customFlags.isEmpty && history() == "start\nstop\nstart\n", "invalid switch stopped server")
         menu.customFlags += ["--host", "::"]
         menu.restartServer()

@@ -4,7 +4,7 @@ enum Endpoint: Sendable { case occupied, unavailable, uncertain }
 
 enum ProbeError: Error, Equatable, Sendable {
     case cancelled, timeout, refused, offline, occupied, bindFailed(Int32)
-    case authentication, backendAuthenticationNotVerified, unsupported, http(Int), invalidPayload
+    case authentication, backendAuthenticationNotVerified, unsupported, http(Int), allocation(Int), invalidPayload
 
     var message: String {
         switch self {
@@ -18,6 +18,7 @@ enum ProbeError: Error, Equatable, Sendable {
         case .backendAuthenticationNotVerified: return "backend authentication not verified"
         case .unsupported: return "unsupported endpoint"
         case .http(let code): return "HTTP \(code)"
+        case .allocation(let code): return "HTTP \(code) · allocation failed"
         case .invalidPayload: return "invalid response"
         }
     }
@@ -246,18 +247,40 @@ final class ProbeClient: Sendable {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         do {
-            if let responseLimit {
+            if responseLimit != nil || path == "health" {
+                let limit = responseLimit ?? Int.max
                 guard !Task.isCancelled, mayRequest() else { throw ProbeError.cancelled }
                 let (bytes, response) = try await session.bytes(for: request)
                 var finished = false
                 defer { if !finished { bytes.task.cancel() } }
-                try checkStatus(response, at: path)
                 let expected = response.expectedContentLength
-                guard expected <= responseLimit else { throw ProbeError.invalidPayload }
+                do { try checkStatus(response, at: path) }
+                catch ProbeError.http(let code) {
+                    // Only inspect failures we actually observe. Never keep an
+                    // incomplete envelope or change the public 503 loading gate.
+                    guard (400...599).contains(code), !(path == "health" && code == 503),
+                          (path == "health" || path.hasPrefix("v1/")), expected <= 4096 else {
+                        throw ProbeError.http(code)
+                    }
+                    var envelope = Data()
+                    do {
+                        for try await byte in bytes {
+                            guard envelope.count < 4096 else { throw ProbeError.http(code) }
+                            envelope.append(byte)
+                        }
+                    } catch {
+                        if Task.isCancelled { throw ProbeError.cancelled }
+                        throw ProbeError.http(code)
+                    }
+                    try Task.checkCancellation()
+                    if Self.allocationFailure(envelope) { throw ProbeError.allocation(code) }
+                    throw ProbeError.http(code)
+                }
+                guard expected <= limit else { throw ProbeError.invalidPayload }
                 var data = Data()
-                if expected > 0 { data.reserveCapacity(Int(expected)) }
+                if expected > 0, responseLimit != nil { data.reserveCapacity(Int(expected)) }
                 for try await byte in bytes {
-                    guard data.count < responseLimit else { throw ProbeError.invalidPayload }
+                    guard data.count < limit else { throw ProbeError.invalidPayload }
                     data.append(byte)
                 }
                 try Task.checkCancellation()
@@ -277,6 +300,20 @@ final class ProbeClient: Sendable {
             case .cannotConnectToHost: throw ProbeError.refused
             default: throw ProbeError.offline
             }
+        }
+    }
+
+    private static func allocationFailure(_ data: Data) -> Bool {
+        struct Envelope: Decodable {
+            struct Detail: Decodable { let type: String?; let message: String? }
+            let error: Detail
+        }
+        guard let detail = try? JSONDecoder().decode(Envelope.self, from: data).error else { return false }
+        if ["out_of_memory", "allocation_failed"].contains(detail.type ?? "") { return true }
+        switch detail.message?.lowercased() {
+        case "out of memory", "failed to allocate memory", "failed to allocate buffer",
+             "memory allocation failed", "std::bad_alloc": return true
+        default: return false
         }
     }
 

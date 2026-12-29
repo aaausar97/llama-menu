@@ -102,6 +102,13 @@ struct ProbeTests {
             try await verify(.chat, [listed, ("v1/chat/completions", "test-token", 200, reply)])
         }
         try await verify(.embeddings, [listed, ("v1/embeddings", "test-token", 200, embeddings)])
+        for role in [ServerRole.chat, .embeddings] {
+            for (body, error) in [(#"{"error":{"type":"out_of_memory","message":"SENTINEL"}}"#, ProbeError.allocation(500)),
+                                  (#"{"error":{"message":"internal error"}}"#, .http(500)),
+                                  (String(repeating: "x", count: 4097), .http(500))] {
+                try await verify(role, [listed, (role.path, "test-token", 500, body)], expected: error)
+            }
+        }
         try await verify(.chat, [], expected: .cancelled, allow: 0)
         try await verify(.chat, [listed], expected: .cancelled, allow: 1)
         for listing in [#"{"data":[{"id":"a"},{"id":"b"}]}"#, #"{"data":[{"id":"  "}]}"#,
@@ -145,6 +152,15 @@ struct ProbeTests {
         for code in [401, 403] { await health(code, "", .failed(.authentication)) }
         for code in [404, 405, 501] { await health(code, "", .failed(.unsupported)) }
         await health(500, "", .failed(.http(500)))
+        let allocation = #"{"error":{"message":"failed to allocate buffer"},"prompt":"/private/SENTINEL"}"#
+        for body in ["out of memory", #"{"prompt":"out of memory"}"#,
+                     #"{"error":{"message":"prompt: out of memory"}}"#, allocation + String(repeating: " ", count: 4096)] {
+            await health(500, body, .failed(.http(500)))
+        }
+        await health(503, allocation, .loading)
+        Wire.reply = ("health", 500, allocation)
+        let failure = await probe.health()
+        precondition(failure.message == "HTTP 500 · allocation failed", "missed structured allocation evidence")
         await health(200, "not json", .failed(.invalidPayload))
         await health(200, #"{"status":"error"}"#, .failed(.invalidPayload))
         await health(0, "", .failed(.offline), .uncertain)

@@ -375,18 +375,19 @@ struct MenuObservability {
                 throw Failure(message: "missing semantic \(state) pressure dot color: \(text.string)")
             }
         }
-        func compactGeometry(_ textView: NSTextView, _ popover: NSPopover, label: String,
+        func compactGeometry(_ textView: NSTextView, _ popover: NSPopover?, label: String,
                              required: @autoclosure () -> [String], forbidden: [String] = [], capture: Bool = true,
                              settled: Bool = false) throws {
             if !settled { RunLoop.current.run(until: Date().addingTimeInterval(0.2)) }
             guard let clip = textView.enclosingScrollView?.contentView, clip.bounds.origin == .zero,
-                  popover.isShown, popover.contentSize.width == 490 else {
-                throw Failure(message: "\(label): missing shown 490 pt dropdown at initial scroll position")
+                  popover.map({ $0.isShown && $0.contentSize.width == 490 }) ?? (textView.window?.isVisible == true) else {
+                throw Failure(message: "\(label): missing visible surface at initial scroll position")
             }
             let viewport = textView.visibleRect
             let origin = textView.textContainerOrigin
             if capture {
-                print("GEOMETRY \(label): popover=\(popover.contentSize) view=\(textView.bounds) viewport=\(viewport)")
+                let size = popover?.contentSize ?? content.bounds.size
+                print("GEOMETRY \(label): surface=\(size) view=\(textView.bounds) viewport=\(viewport)")
             }
             // Read the active text system without causing a compatibility switch.
             // In TextKit 2, inventory actual native line fragments (no estimates).
@@ -444,14 +445,17 @@ struct MenuObservability {
               let chat = popup("Chat Model"), let embed = popup("Embeddings Model"),
               choose("chat.gguf", in: chat), choose("nomic-embed-text-v1.5.Q4_K_M.gguf", in: embed),
               let start = button("Start Pair"), start.isEnabled,
-              let readout = views(content, NSTextView.self).first,
-              let chatStatus = views(content, NSTextField.self).first(where: { $0.stringValue.hasPrefix("Web chat:") })
+              let readout = views(content, NSTextView.self).first
         else { throw Failure(message: "settings has no usable single-server or combined profile controls") }
         guard !readout.string.contains("Model tuning:"), !readout.string.contains("Binding is not authentication"),
               !readout.string.contains("\n\n"), !readout.string.hasSuffix("\n"),
-              readout.string.contains("share this Mac’s memory"), content.bounds.height <= 718 else {
+              !readout.string.contains("share this Mac’s memory"), !readout.string.contains("generated arguments"),
+              readout.string.contains("Chat + Embeddings · Stopped"), webBanner(content) == nil,
+              content.bounds.height < 702, readout.visibleRect.height < 95 else {
             throw Failure(message: "Settings spacing or notes: \(content.bounds) \(readout.string)")
         }
+        try compactGeometry(readout, nil, label: "idle pair Settings", required: ["Chat + Embeddings · Stopped"],
+                            forbidden: ["PID:", "Telemetry:", "Gen: checking", "Started outside"])
         try checkPorts("11434", "8081", in: panel)
         guard button("Edit Server Port") == nil, button("Reset Server Port") == nil else {
             throw Failure(message: "combined primary port actions still use the single-server accessibility labels")
@@ -568,9 +572,15 @@ struct MenuObservability {
         try writeEmbeddingsMetrics(b8500Before)
         // Start the trace before the launch poll that applies the initial zero.
         let startingDropdown = captureBaseline ? nil : try showCompact()
+        if let (popover, dropdown, text) = startingDropdown {
+            try checkWeb(dropdown, nil)
+            try compactGeometry(text, popover, label: "idle pair", required: ["Chat + Embeddings · Stopped"],
+                                forbidden: ["Chat · Stopped", "Telemetry:", "generated arguments"])
+            guard text.visibleRect.height < 95 else { throw Failure(message: "idle pair retained empty rows") }
+        }
         start.performClick(nil)
         guard wait({ readout.string.contains(":\(embedPort) — ready") }),
-              !readout.string.contains(":\(chatPort) — ready"), !chatStatus.stringValue.hasSuffix("server ready"),
+              !readout.string.contains(":\(chatPort) — ready"), webBanner(content)?.hasSuffix("server ready") != true,
               panel.isVisible else { throw Failure(message: "slow chat blocked embeddings or reported false readiness: \(readout.string)") }
         if let (popover, dropdown, text) = startingDropdown {
             try checkWeb(content, "Web chat: waiting for Chat readiness")
@@ -1190,10 +1200,10 @@ struct MenuObservability {
         try singleCaptures()
 
         let (singlePopover, singleContent, singleReadout) = try showCompact()
-        let configuredChat = "Web chat: http://127.0.0.1:\(chatPort) — configured address; no managed server"
-        try checkWeb(content, configuredChat)
-        try checkWeb(singleContent, configuredChat)
-        try compactGeometry(singleReadout, singlePopover, label: "stopped", required: ["Stopped"], forbidden: ["Backend Decode Calls"], capture: false)
+        try checkWeb(content, nil)
+        try checkWeb(singleContent, nil)
+        try compactGeometry(singleReadout, singlePopover, label: "stopped", required: ["Stopped"], forbidden: ["Backend Decode Calls"])
+        guard singleReadout.visibleRect.height < 95 else { throw Failure(message: "idle single retained empty rows") }
         try awaitViewport(.primary, .unknown, .absent)
         // Rendering-only external input. Inventory/socket and auth policy have
         // their own fixtures; no request to this controlled collision child.
@@ -2458,7 +2468,7 @@ struct MenuObservability {
         } else {
             let compact = menu.makeDropdownMenu().items.prefix { !$0.isSeparatorItem }.map(\.title)
             guard compact.filter({ !$0.hasPrefix("Swap:") && !$0.hasPrefix("Pressure:") && $0 != "Try a smaller model" }) ==
-                    ["Started outside llama-menu · read-only", "No verified loopback listener"],
+                    ["Stopped"],
                   RuntimeID.readLive(pid_t(env["FIXTURE_PIDS"]!)!) != nil,
                   !menu.titles.contains(where: { $0.contains("127.0.0.1:\(env["LLAMA_SERVER_PORT"]!) — ready") }),
                   !item("Stop Server").isEnabled, !item("Restart Server").isEnabled, !item("Unload Model").isEnabled else {

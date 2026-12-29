@@ -621,6 +621,9 @@ struct MenuTests {
         require(menu.metricsRequests.count == 1, "model A did not reach details")
         menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 1))
         require(menu.isRunning && menu.modelLoaded, "model A did not become ready")
+        // Injected readiness can precede the fixture shell writing its argv.
+        // Compare lifecycle events only after the initial start is complete.
+        require(launches().count == 1, "model A did not record its initial launch")
         let ownerA = menu.observedOwner
         let endpointA = menu.serverURL
         let before = history()
@@ -706,7 +709,6 @@ struct MenuTests {
         let nonLoopbackListener = Observation(runtime: runtime, destination: nonLoopback,
                                               sockets: [Listener(bind: nonLoopback, generation: 2)])
         let external = "Started outside llama-menu · read-only"
-        let noListener = "No verified loopback listener"
         let api = "Copy API Endpoint (/v1)"
         let model = "Copy Advertised Model ID"
         let manage = ["Stop Server", "Restart Server", "Unload Model"]
@@ -777,7 +779,7 @@ struct MenuTests {
                                      ("independent non-loopback listener", nonLoopbackListener)] {
             poll(Inventory(rows: [.init(observation: observation, health: nil)], fallback: .failed(.refused)))
             expect(state) { lines, enabled in
-                lines == [external, noListener] && !(manage + [api, model]).contains(where: enabled)
+                lines == ["Stopped"] && !(manage + [api, model]).contains(where: enabled)
             }
         }
         for (state, health, title) in [("generic responding endpoint", Health.ready, "Endpoint \(bind) occupied"),
@@ -790,6 +792,28 @@ struct MenuTests {
         }
         poll(Inventory(fallback: .failed(.refused)))
         expect("conflict clears after refusal", stopped)
+        defaults.set(true, forKey: "combinedProfile")
+        menu.launchEnvironment.env["LLAMA_SERVER_PORT"] = "11434"
+        let pair = "Chat + Embeddings · Stopped"
+        // Only the synthetic interface and loopback exist in this fixture.
+        menu.launchEnvironment.bindAddressAvailability = { ["127.0.0.1", "192.0.2.1"].contains($0.text) ? .assigned : .unassigned }
+        let sockets = [UInt16(8081), 11434].map { port -> Inventory.Row in
+            let address = Bind(host: "192.0.2.1", port: port)
+            let id = RuntimeID(pid: pid_t(port), seconds: 10, micros: 1)
+            return .init(observation: Observation(runtime: id, destination: address,
+                         sockets: [Listener(bind: address, generation: 1)]), health: nil)
+        }
+        for host in ["127.0.0.1", "192.0.2.1"] {
+            menu.launchEnvironment.env["LLAMA_SERVER_HOST"] = host
+            poll(Inventory(rows: sockets, fallback: .failed(.refused)))
+            let expected = host == "127.0.0.1" ? [pair] :
+                [pair, "Chat · 192.0.2.1:11434 occupied", "Embeddings · 192.0.2.1:8081 occupied"]
+            expect("pair \(host)") { lines, enabled in lines == expected && !enabled(api) && !enabled(model) }
+            let settings = menu.makeMenu().items.prefix { !$0.isSeparatorItem }.map(\.title)
+            if settings != expected || !menu.metricsRequests.isEmpty {
+                print("FAIL: Settings \(host): \(settings)"); failures += 1
+            }
+        }
         if failures != 0 { exit(1) }
         print("PASS: compact dropdown ownership, external sampling, stale clearance and neutral collision/unknown states")
     }
@@ -1034,7 +1058,7 @@ struct MenuTests {
         menu.checkHealth()
         require(heartbeat && menu.rendered?.item(withTitle: "Start Server")?.isEnabled == false, "main blocked or preflight unlocked")
         respond(.failed(.authentication))
-        require(menu.title.contains("read-only") && menu.title.contains("authentication"), "missing read-only auth status")
+        require(menu.title.contains("occupied") && !menu.title.contains("external") && menu.title.contains("authentication"), "missing neutral auth status")
         menu.restartServer()
         menu.stopServer()
         menu.unload()
@@ -1058,21 +1082,21 @@ struct MenuTests {
                                          .init(observation: idle, health: nil),
                                          .init(observation: separate, health: .ready)])
         menu.checkHealth()
-        require(menu.title.contains("402") && menu.title.contains("127.0.0.1:11434"), "missing identified endpoint")
-        let rows = menu.rendered!.items.filter { $0.title.contains("read-only") }
-        precondition(rows.count == 3 && rows.allSatisfy { !$0.isEnabled && $0.action == nil })
-        let ambiguity = "Telemetry: ambiguous listeners (multiple or overlapping sockets)"
+        require(menu.title.contains("occupied") && menu.title.contains("127.0.0.1:11434"), "missing conflict")
+        precondition(!menu.primaryTitles.contains { $0.contains("read-only") || $0.contains("PID:") })
+        precondition(menu.rendered!.items.prefix { !$0.isSeparatorItem }.allSatisfy { !$0.isEnabled && $0.action == nil })
+        let ambiguity = "Multiple or overlapping listeners"
         precondition(menu.primaryTitles.contains(ambiguity))
         precondition(menu.rendered?.item(withTitle: "Copy API Endpoint (/v1)")?.isEnabled == false &&
                      menu.rendered?.item(withTitle: "Copy Advertised Model ID")?.isEnabled == false)
-        precondition(rows[1].title.contains("403") && rows[1].title.contains("unknown"))
+
         precondition(!menu.modelLoaded && !menu.isRunning && menu.metricsRequests.isEmpty)
         precondition(menu.rendered?.item(withTitle: "Start Server")?.isEnabled == false)
         menu.injected = nil
         menu.checkHealth()
         respond(.failed(.refused))
         require(menu.title.contains("Stopped"), "stale external listener")
-        print("PASS: identified read-only menu rows, process-only and no adoption")
+        print("PASS: neutral ambiguous conflict, process-only suppression and no adoption")
 
         menu.startServer()
         menu.startServer()
@@ -1615,11 +1639,11 @@ struct MenuTests {
         require(configured.title.contains("[::1]:23456"), "fallback status ignored configured IPv6 address")
         require(configured.rendered?.item(withTitle: "Start Server")?.isEnabled == false, "occupied configured endpoint allowed start")
         let unverified = "Telemetry: no verified loopback listener"
-        precondition(configured.primaryTitles.contains(unverified) && configured.detailsListener == nil)
+        precondition(!configured.primaryTitles.contains(unverified) && configured.detailsListener == nil)
         configured.injected = Inventory(rows: [.init(observation: idle, health: nil)])
         configured.checkHealth()
-        require(configured.title.contains("no observed listener") && configured.primaryTitles.contains(unverified),
-                "process-only observation had no explanation")
+        require(configured.title.contains("Stopped") && !configured.primaryTitles.contains(unverified),
+                "process-only observation claimed a listener")
         precondition(configured.detailsListener == nil)
         let distinct = Observation(runtime: idle.runtime, destination: separateBind, sockets: separate.sockets)
         configured.injected = Inventory(rows: [.init(observation: endpoint, health: .ready),
@@ -1746,7 +1770,7 @@ struct MenuTests {
                      configured.rendered?.item(withTitle: modelTitle)?.isEnabled == false)
         configured.rebindDuringDetails = replacement
         pollWire(live, models)
-        require(configured.primaryTitles.contains(unverified), "socket rebind during the GETs kept the old selection")
+        require(configured.title.contains("Stopped") && !configured.primaryTitles.contains(unverified), "socket rebind during the GETs kept the old selection")
         precondition(!configured.primaryTitles.contains { $0.hasSuffix(" — ready") || $0.hasPrefix("Gen: ") || $0 == modelRow })
         precondition(configured.rendered?.item(withTitle: apiTitle)?.isEnabled == false)
         configured.rebindDuringDetails = nil

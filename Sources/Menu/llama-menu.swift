@@ -257,7 +257,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     private var child: OwnedChild? { primary.child }
     private var changing = false
     private var blockedEndpoint: Bind?
-    private var externalRows: [String] = []
+    private var externalRows: [Observation] = []
     private var ownedRows: [String] { primary.rows }
     private var idleFallback: (target: Bind, health: Health)?
     private var preflight: Task<Void, Never>?
@@ -314,7 +314,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     var draftModel: String = ""
 
     private var observation: MenuObservation { primary.observation }
-    private var polling: Task<Void, Never>? { primary.polling }
+    private var idleLayout: Bool {
+        !isRunning && embeddings.child == nil && !changing && observation.choice.selection == nil
+    }
     private var combined: Bool { preferences.bool(forKey: "combinedProfile") }
     // Selection is next-launch intent. A retained, unchanged Chat child
     // also belongs to the pair, even after its sibling exits.
@@ -427,10 +429,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     }
 
     private var chatStatus: String? {
-        guard let serverURL else { return "Web chat: no valid address configured" }
+        guard child != nil || embeddings.child != nil else { return nil }
+        guard serverURL != nil else { return "Web chat: no valid address configured" }
         if primary.plan?.role == .embeddings { return "Web chat: Embeddings only — no chat server" }
         if child == nil, embeddings.child != nil { return "Web chat: Embeddings only — no chat server" }
-        guard let child else { return "Web chat: \(serverURL) — configured address; no managed server" }
+        guard let child else { return nil }
         // The managed Chat readout already shows the address used by Open Web Chat.
         if child.stopping { return nil }
         switch lastHealth {
@@ -447,9 +450,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         var size = StatusSurface.compactSize
         // Keep both roles' compact measurement highlights visible without scrolling.
         if pairControls { size.height = combined ? 494 : 624 }
-        if statusPopover.contentSize != size { statusPopover.contentSize = size }
         let capture = refreshTrace?.canCapturePresentation == true
         surface.update(from: makeMenu(compact: true, traceRows: capture), chatStatus: chatStatus, traceRows: capture)
+        if idleLayout { size.height = surface.fittedIdleHeight(limit: size.height) }
+        if statusPopover.contentSize != size { statusPopover.contentSize = size }
         if capture { queueTraceReadback() }
     }
 
@@ -655,81 +659,74 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         let canSwitchModel = customFlags.isEmpty && !isRunning ? canLaunch :
             self.canLaunch(to: try? LaunchCore.guiEndpoint(switchSettings, environment: launchEnvironment).endpoint)
         let metrics = observation.metrics()
-        let externalStatus = externalRows.isEmpty ? nil : "Started outside llama-menu · read-only"
-        let fallback = !isRunning && idleFallback?.target == next?.endpoint ? idleFallback : nil
-        let fallbackStatus: String?
-        if let fallback, fallback.health.endpoint != .unavailable {
-            if compact {
-                let state = fallback.health.endpoint == .occupied ? "occupied" : "status unknown"
-                fallbackStatus = "Endpoint \(fallback.target) \(state)"
-            } else {
-                fallbackStatus = Inventory(fallback: fallback.health).fallbackTitle(at: fallback.target)
-            }
-        } else {
-            fallbackStatus = nil
-        }
-        let endpointStatus = compact ? externalStatus ?? fallbackStatus : externalRows.first ?? fallbackStatus
         let primaryRole = primary.plan?.role
-        let legacyExternalReadout = !isRunning && !changing && (externalStatus != nil || fallbackStatus != nil)
-        let advancedMetrics = !compact && !legacyExternalReadout ? measurementDisplay(metrics, role: primaryRole) : nil
-
-        // Status for the unmanaged primary (managed status is rendered with its role).
-        let statusTitle: String
-        if changing {
-            statusTitle = "Checking endpoint..."
-        } else if !isRunning, case .failure(let error) = configured {
-            statusTitle = error.localizedDescription
-        } else if !isRunning, let endpointStatus {
-            statusTitle = endpointStatus
-        } else if !compact && polling != nil && idleFallback?.target != next?.endpoint {
-            statusTitle = "Checking endpoint..."
-        } else {
-            statusTitle = "○ Stopped"
-        }
+        let advancedMetrics = !compact && isRunning ? measurementDisplay(metrics, role: primaryRole) : nil
+        let showEmbeddings = (pairControls && primaryRole != .embeddings) || embeddings.child != nil || embeddings.error != nil
+        let stoppedPair = pairControls && !isRunning && embeddings.child == nil &&
+            !primary.exitUnverified && !embeddings.exitUnverified
+        // Only the current unique selection earns an external identity. Other
+        // sockets can establish a conflict, never ownership or a probe target.
+        let inspecting = !isRunning && !changing && !externalRows.isEmpty
+        let selection = inspecting ? observation.choice.selection : nil
         func addStatus(_ title: String) {
             menu.addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
         }
-        let inspectingExternal = !isRunning && !changing && externalStatus != nil
-        let selection = inspectingExternal ? observation.choice.selection : nil
-        let showEmbeddings = (pairControls && primaryRole != .embeddings) || embeddings.child != nil || embeddings.error != nil
+        func conflict(_ endpoint: Bind, role: ServerRole?) -> String? {
+            let prefix = role.map { "\($0.title) · " } ?? "Endpoint "
+            let fallback = role != .embeddings && idleFallback?.target == endpoint ? idleFallback?.health : nil
+            if externalRows.contains(where: { $0.claims(endpoint) }) {
+                // Single-server inspection already shows the selected endpoint.
+                if role == nil, selection?.observation.claims(endpoint) == true { return nil }
+                return "\(prefix)\(endpoint) occupied"
+            }
+            guard let fallback, fallback.endpoint != .unavailable else { return nil }
+            let state = fallback.endpoint == .occupied ? "occupied" : "status unknown"
+            let detail = compact || fallback == .ready ? "" : ": \(fallback.message)"
+            return "\(prefix)\(endpoint) \(state)\(detail)"
+        }
+        func idlePrimary() {
+            if stoppedPair { addStatus("Chat + Embeddings · Stopped") }
+            else if pairControls && !primary.exitUnverified { addStatus("Chat · Stopped") }
+            if changing { addStatus("Checking endpoint...") }
+            if case .failure(let error) = configured { addStatus(error.localizedDescription) }
+            else if let endpoint = next?.endpoint, let issue = conflict(endpoint, role: pairControls ? .chat : nil) {
+                addStatus(issue)
+            } else if !changing && !pairControls && !primary.exitUnverified && selection == nil {
+                addStatus(compact ? "Stopped" : "○ Stopped")
+            }
+            if let error = primary.visibleError { addStatus(error) }
+        }
+        func idleEmbeddings() {
+            if !stoppedPair && pairControls && !embeddings.exitUnverified { addStatus("Embeddings · Stopped") }
+            if pairControls, let host = next?.endpoint.host,
+               let port = try? Bind.tcpPort(embeddingsPortText, setting: "Embeddings Port"),
+               let issue = conflict(Bind(host: host, port: port), role: .embeddings) { addStatus(issue) }
+            if let error = embeddings.visibleError { addStatus(error) }
+        }
         if compact {
             func addDecode(_ value: Int, lane: RefreshTrace.Lane) {
                 let row = menu.addItem(withTitle: "\(Self.decodeLabel)\(value)", action: nil, keyEquivalent: "")
                 row.isEnabled = false
                 if traceRows { row.representedObject = TraceDecode(lane: lane, value: value) }
             }
-            if isRunning || pairControls {
+            if isRunning {
                 addCompactRole(primaryRole ?? .chat, server: primary, metrics: metrics, add: addStatus) {
                     addDecode($0, lane: .primary)
                 }
-                if changing, !isRunning { addStatus("Checking endpoint...") }
-            } else if externalStatus == nil {
-                if !primary.exitUnverified { addStatus(statusTitle == "○ Stopped" ? "Stopped" : statusTitle) }
-                if let error = primary.error { addStatus(error) }
-            }
+            } else { idlePrimary() }
             if showEmbeddings {
-                addCompactRole(.embeddings, server: embeddings, metrics: embeddings.observation.metrics(), add: addStatus) {
-                    addDecode($0, lane: .secondary)
-                }
+                if embeddings.child != nil {
+                    addCompactRole(.embeddings, server: embeddings, metrics: embeddings.observation.metrics(), add: addStatus) {
+                        addDecode($0, lane: .secondary)
+                    }
+                } else { idleEmbeddings() }
             }
-            if let externalStatus {
-                addStatus(externalStatus)
-                if let selection {
-                    let state = observation.health.map { Self.compactState($0, stopping: false) } ?? "Status unknown"
-                    addStatus("Endpoint: \(selection.observation.address) · \(state)")
-                    addExternalTelemetry(metrics, to: menu) { addDecode($0, lane: .external) }
-                } else if inspectingExternal {
-                    addStatus(observation.choice == .ambiguous
-                              ? "Multiple or overlapping listeners" : "No verified loopback listener")
-                }
-            }
-            if let fallbackStatus, isRunning || combined || externalStatus != nil || fallbackStatus != statusTitle {
-                addStatus(fallbackStatus)
-            }
-            if !isRunning, case .failure(let error) = configured, combined || externalStatus != nil {
-                addStatus(error.localizedDescription)
-            }
-            if !isRunning, !combined, externalStatus != nil, let error = primary.error { addStatus(error) }
+            if let selection {
+                addStatus("Started outside llama-menu · read-only")
+                let state = observation.health.map { Self.compactState($0, stopping: false) } ?? "Status unknown"
+                addStatus("Endpoint: \(selection.observation.address) · \(state)")
+                addExternalTelemetry(metrics, to: menu) { addDecode($0, lane: .external) }
+            } else if inspecting && observation.choice == .ambiguous { addStatus("Multiple or overlapping listeners") }
             var ram: [String] = []
             func appendRAM(_ server: Managed) {
                 guard let child = server.child, !child.stopping, let plan = server.plan, let rss = server.rss else { return }
@@ -752,29 +749,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 if let model = displayedModel(primary) { addStatus("\(plan.role.title) · Model: \(model)") }
                 if ownedCredential != nil && modelLoaded { addStatus("Auth: authenticated backend") }
                 if changing && !child.stopping { addStatus("Checking endpoint...") }
-            } else {
-                if statusTitle != "○ Stopped" || (!pairControls && !primary.exitUnverified) { addStatus(statusTitle) }
-                if pairControls && !primary.exitUnverified { addStatus("Chat · stopped") }
-            }
-            if let error = primary.visibleError { addStatus(error) }
-            for line in advancedMetrics ?? [] { addStatus(line) }
-            let selectedRow = selection.map {
-                Inventory.Row(observation: $0.observation, health: observation.health).externalTitle
-            }
-            for title in externalRows {
-                if title != statusTitle { addStatus(title) }
-                if title == selectedRow { addExternalTelemetry(metrics, to: menu) }
-            }
+                if let error = primary.visibleError { addStatus(error) }
+                for line in advancedMetrics ?? [] { addStatus(line) }
+            } else { idlePrimary() }
             for title in ownedRows { addStatus(title) }
-            if let fallbackStatus, fallbackStatus != statusTitle { addStatus(fallbackStatus) }
-            if legacyExternalReadout && selectedRow == nil {
-                let reason = observation.choice == .ambiguous
-                    ? "ambiguous listeners (multiple or overlapping sockets)" : "no verified loopback listener"
-                addStatus("Telemetry: \(reason)")
-            }
             if showEmbeddings {
-                if let error = embeddings.visibleError { addStatus(error) }
                 if let plan = embeddings.plan, let child = embeddings.child {
+                    if let error = embeddings.visibleError { addStatus(error) }
                     let state = inspectionState(embeddings, child: child, plan: plan)
                     addStatus("Embeddings · This app PID: \(child.pid) · \(plan.endpoint) — \(state)")
                     if let model = displayedModel(embeddings) { addStatus("Embeddings · Model: \(model)") }
@@ -784,10 +765,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                     for line in measurementDisplay(embeddings.observation.metrics(), role: .embeddings) {
                         addStatus("Embeddings · \(line)")
                     }
-                } else if pairControls && embeddings.error == nil {
-                    addStatus("Embeddings · stopped")
-                }
+                } else { idleEmbeddings() }
             }
+            if let selection {
+                addStatus(Inventory.Row(observation: selection.observation, health: observation.health).externalTitle)
+                addExternalTelemetry(metrics, to: menu)
+            } else if inspecting && observation.choice == .ambiguous { addStatus("Multiple or overlapping listeners") }
         }
         if let pairIssue { addStatus(pairIssue) }
         if let memoryNotice, protectionEnabled { addStatus(memoryNotice) }
@@ -1031,9 +1014,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         if !customFlags.isEmpty {
             adv.addItem(withTitle: "Clear Custom Flags", action: #selector(clearCustomFlags), keyEquivalent: "").target = self
         }
-        if combined {
-            bindNote("Chat + Embeddings uses generated arguments only. The two models share this Mac’s memory.", in: adv)
-            if !customFlags.isEmpty { bindNote("Clear Custom Flags in More Settings before starting the pair.", in: adv) }
+        if combined && !customFlags.isEmpty {
+            bindNote("Clear Custom Flags in More Settings before starting the pair.", in: adv)
         }
         let rd = NSMenuItem(title: "Reset to Defaults", action: #selector(resetAll), keyEquivalent: ""); rd.target = self; adv.addItem(rd)
         return adv
@@ -1309,7 +1291,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         pendingPair?.cancel()
         pendingPair = nil
         guard customFlags.isEmpty else {
-            pairIssue = "Chat + Embeddings requires generated arguments. Clear Custom Flags or switch to Single Server."
+            pairIssue = "Clear Custom Flags or switch to Single Server."
             updateMenu()
             return
         }
@@ -2263,7 +2245,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 let launched = plan?.endpoint
                 let key = plan?.credential
                 let rows = report.rows.filter { $0.observation.runtime.pid != sibling.child?.pid }
-                var titles = primarySlot ? Inventory(rows: rows, fallback: report.fallback).externalTitles(excluding: owner) : []
+                let otherListeners = rows.filter { $0.observation.runtime != owner }.map(\.observation)
                 if primarySlot, owned == nil, fallbackTarget == target {
                     if let target {
                         idleFallback = report.fallback.map { (target, $0) }
@@ -2309,7 +2291,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                     server.observation.observe(selected, health: result, starting: starting)
                     if let poll, server.observation.metrics().live == nil { server.traceDisplayedPoll = poll }
                     if primarySlot {
-                        externalRows = titles
+                        externalRows = otherListeners
                         server.rows = rows.compactMap {
                             guard $0.observation.runtime == owner else { return nil }
                             if $0.observation.destination == nil { return "This app · No observed listener" }
@@ -2441,10 +2423,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                         // Identity changed during sampling; don't lend readiness or copies to the successor.
                         server.observation.observe(.none, health: nil, starting: true)
                         if primarySlot {
-                            if owned == nil, let row, let index = titles.firstIndex(of: row.externalTitle) {
-                                titles[index] = Inventory.Row(observation: row.observation, health: nil).externalTitle
-                            }
-                            externalRows = titles
+                            externalRows = []
                             server.rows = []
                         }
                         server.health = key == nil ? nil : notVerified
@@ -2620,6 +2599,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         private var snapshot: NSMenu?
         private var decodeRows: [RefreshTrace.Lane: (range: NSRange, value: Int)] = [:]
         private var styledPressure = false
+        private var automaticHeight: CGFloat = 702
         private var advanced: NSMenu? { snapshot?.item(withTitle: AppDelegate.advancedTitle)?.submenu }
 
         private func settingsControls(target: AppDelegate) -> (NSStackView, [NSView]) {
@@ -2728,7 +2708,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 panel.isReleasedWhenClosed = false
                 panel.hidesOnDeactivate = false
                 panel.delegate = self
-                panel.minSize = NSSize(width: 610, height: 685)
+                panel.minSize = NSSize(width: 610, height: 540)
                 panel.center()
                 let close = NSButton(title: "Close", target: panel, action: #selector(NSWindow.close))
                 close.keyEquivalent = "\u{1b}"
@@ -3033,6 +3013,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                     styledPressure = pressure != nil
                 }
             }
+            // Keep the top edge fixed and respect a manually resized panel.
+            if let panel, abs(content.bounds.height - automaticHeight) < 1 {
+                let height: CGFloat = target?.idleLayout == true ? fittedIdleHeight(limit: 702) : 702
+                let delta = height - content.bounds.height
+                if abs(delta) >= 1 {
+                    var frame = panel.frame
+                    frame.origin.y -= delta
+                    frame.size.height += delta
+                    panel.setFrame(frame, display: true)
+                    automaticHeight = content.bounds.height
+                }
+            }
             for button in actionButtons {
                 guard let item = actionItem(named: button.title) else { continue }
                 if button.isEnabled != item.isEnabled { button.isEnabled = item.isEnabled }
@@ -3041,6 +3033,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                     button.keyEquivalentModifierMask = item.keyEquivalentModifierMask
                 }
             }
+        }
+
+        // Size only the idle readout; keep room for active telemetry and let
+        // unusually long diagnostics scroll at the normal maximum height.
+        func fittedIdleHeight(limit: CGFloat) -> CGFloat {
+            guard let text = readout.documentView as? NSTextView else { return limit }
+            content.layoutSubtreeIfNeeded()
+            let width = max(1, readout.bounds.width - 42)
+            let bounds = text.attributedString().boundingRect(with: NSSize(width: width, height: .greatestFiniteMagnitude),
+                                                              options: [.usesLineFragmentOrigin, .usesFontLeading])
+            let chrome = content.bounds.height - readout.bounds.height
+            return min(limit, ceil(chrome + max(18, bounds.height) + 20))
         }
 
         func actionItem(named title: String) -> NSMenuItem? { snapshot?.item(withTitle: title) }

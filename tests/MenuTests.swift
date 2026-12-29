@@ -729,8 +729,8 @@ struct MenuTests {
             let lines = compact.items.prefix { !$0.isSeparatorItem }.map(\.title)
             let enabled: (String) -> Bool = { compact.item(withTitle: $0)?.isEnabled == true }
             // Host memory is independent of listener state and optional.
-            if !check(lines.filter { !$0.hasPrefix("Mac · ") }, enabled) ||
-                lines.contains(where: { $0.hasPrefix("Server RAM: ") }) {
+            if !check(lines.filter { !$0.hasPrefix("Swap:") && !$0.hasPrefix("Pressure:") && $0 != "Try a smaller model" }, enabled) ||
+                lines.contains(where: { $0.hasPrefix("RAM: ") }) {
                 print("FAIL: compact dropdown \(state): \(lines)")
                 failures += 1
             }

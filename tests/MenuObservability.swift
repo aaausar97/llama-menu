@@ -356,8 +356,14 @@ struct MenuObservability {
         let captureBaseline = env["CAPTURE_BASELINE"] == "1"
         let pressureAdvice = "Try a smaller model"
         func pressureRow(_ state: String, swap: String? = nil) -> String {
-            let swapText = swap.map { "Swap used: \($0) · " } ?? ""
-            return "Mac · \(swapText)Pressure: ● \(state)" + (state == "Normal" ? "" : " · \(pressureAdvice)")
+            let swapText = swap.map { "Swap: \($0) · " } ?? ""
+            return "\(swapText)Pressure: ● \(state)"
+        }
+        func memoryLines(_ text: NSTextView) -> [String] {
+            text.string.components(separatedBy: "\n").filter {
+                $0.hasPrefix("RAM:") || $0.hasPrefix("Swap:") || $0.hasPrefix("Pressure:") ||
+                $0.hasPrefix("Mac ·") || $0.hasPrefix("Server RAM:")
+            }
         }
         func checkPressureDot(_ text: NSTextView, _ state: String, color: NSColor) throws {
             let storage = (text.textLayoutManager?.textContentManager as? NSTextContentStorage)?.textStorage
@@ -441,6 +447,11 @@ struct MenuObservability {
               let readout = views(content, NSTextView.self).first,
               let chatStatus = views(content, NSTextField.self).first(where: { $0.stringValue.hasPrefix("Web chat:") })
         else { throw Failure(message: "settings has no usable single-server or combined profile controls") }
+        guard !readout.string.contains("Model tuning:"), !readout.string.contains("Binding is not authentication"),
+              !readout.string.contains("\n\n"), !readout.string.hasSuffix("\n"),
+              readout.string.contains("share this Mac’s memory"), content.bounds.height <= 718 else {
+            throw Failure(message: "Settings spacing or notes: \(content.bounds) \(readout.string)")
+        }
         try checkPorts("11434", "8081", in: panel)
         guard button("Edit Server Port") == nil, button("Reset Server Port") == nil else {
             throw Failure(message: "combined primary port actions still use the single-server accessibility labels")
@@ -570,10 +581,9 @@ struct MenuObservability {
             }
             func startingRSS() -> [String] {
                 guard memory else { return [] }
-                return text.string.components(separatedBy: "Embeddings ·")[0].components(separatedBy: "\n")
-                    .filter { $0.hasPrefix("Server RAM: ") }
+                return memoryLines(text).filter { $0.hasPrefix("RAM: Chat ") && !$0.hasPrefix("RAM: Chat 0 B") }
             }
-            if memory, startingRSS().count != 1 || startingRSS() == ["Server RAM: 0 B"] {
+            if memory, startingRSS().count != 1 {
                 throw Failure(message: "starting Chat did not show real nonzero RSS")
             }
             try compactGeometry(text, popover, label: "starting and auth not verified",
@@ -669,12 +679,18 @@ struct MenuObservability {
                 guard condition else { throw Failure(message: "\(message)\n\(dropdownReadout.string)") }
             }
             func rssRows() -> [[String]] {
-                dropdownReadout.string.components(separatedBy: "Embeddings · ").prefix(2).map {
-                    $0.components(separatedBy: "\n").filter { $0.hasPrefix("Server RAM: ") }
+                let fields = memoryLines(dropdownReadout).filter { $0.hasPrefix("RAM: ") }.flatMap {
+                    $0.components(separatedBy: " · ")[0].dropFirst(5).components(separatedBy: " / ")
+                }
+                return ["Chat ", "Emb "].map { role in
+                    fields.filter { $0.hasPrefix(role) }.map { String($0.dropFirst(role.count)) }
                 }
             }
-            func macRows() -> [String] {
-                dropdownReadout.string.components(separatedBy: "\n").filter { $0.hasPrefix("Mac · ") }
+            func pairedRow(_ chat: String?, _ embed: String?, _ mac: String?) -> [String] {
+                let roles = [chat.map { "Chat \($0)" }, embed.map { "Emb \($0)" }].compactMap { $0 }
+                let ram = roles.isEmpty ? nil : "RAM: " + roles.joined(separator: " / ")
+                let parts = [ram, mac].compactMap { $0 }
+                return parts.isEmpty ? [] : [parts.joined(separator: " · ")]
             }
             func runtime(_ port: String) throws -> RuntimeID {
                 let requests = try String(contentsOf: home.appending(path: "requests"), encoding: .utf8)
@@ -685,11 +701,11 @@ struct MenuObservability {
                 return id
             }
             let native = rssRows()
-            guard native.count == 2, native.allSatisfy({ $0.count == 1 && $0[0] != "Server RAM: 0 B" }) else {
+            guard native.count == 2, native.allSatisfy({ $0.count == 1 && $0[0] != "0 B" }) else {
                 throw Failure(message: "default paired dropdown missing two nonzero owned fixture RSS rows")
             }
             try compactGeometry(dropdownReadout, popover, label: "native paired RSS",
-                                required: rssRows().flatMap { $0 }, capture: false)
+                                required: memoryLines(dropdownReadout), capture: false)
             let chatID = try runtime(chatPort), embedID = try runtime(embedPort)
             try writeEmbeddingsMetrics(b13735Modern)
             menu.checkHealth()
@@ -713,8 +729,8 @@ struct MenuObservability {
             }
             func memoryRows(_ chat: String?, _ embed: String?, _ mac: String? = nil) -> Bool {
                 shows == openCount && shownPopover === popover &&
-                    rssRows() == [chat.map { ["Server RAM: \($0)"] } ?? [], embed.map { ["Server RAM: \($0)"] } ?? []] &&
-                    macRows() == (mac.map { [$0] } ?? [])
+                    memoryLines(dropdownReadout) == pairedRow(chat, embed, mac) &&
+                    dropdownReadout.string.contains(pressureAdvice) == (mac?.contains("Warning") == true || mac?.contains("Critical") == true)
             }
             menu.holdDetailsAt = .init(host: "127.0.0.1", port: UInt16(chatPort)!)
             menu.holdDetails = true
@@ -730,17 +746,17 @@ struct MenuObservability {
             let normal = pressureRow("Normal", swap: "2 MiB")
             let pairedTelemetry = chatBase + embedLines + [
                 "Backend Decode Calls: 31", "Backend Decode Calls: 3", "Input: 1354 tok/s",
-                "Input tokens: 34 tokens", "Processing: 0 · Queued: 0", "Server RAM: 1.5 KiB", "Server RAM: 0 B"
+                "Input tokens: 34 tokens", "Processing: 0 · Queued: 0"
             ]
             try require(memoryRows("1.5 KiB", "0 B", warning), "missing Warning advice or independent nonzero/zero memory")
             try compactGeometry(dropdownReadout, popover, label: "all paired telemetry at Warning",
-                                required: pairedTelemetry + [warning], capture: false)
+                                required: pairedTelemetry + pairedRow("1.5 KiB", "0 B", warning) + [pressureAdvice])
             try checkPressureDot(dropdownReadout, "Warning", color: .systemOrange)
             pressure = 1
             try require(wait({ memoryRows("1.5 KiB", "0 B", normal) }, seconds: 7),
                         "same-open stock tick did not clear Warning while swap stayed nonzero")
             try compactGeometry(dropdownReadout, popover, label: "all paired telemetry back at Normal",
-                                required: pairedTelemetry + [normal], forbidden: [pressureAdvice, "Warning"], capture: false)
+                                required: pairedTelemetry + pairedRow("1.5 KiB", "0 B", normal), forbidden: [pressureAdvice, "Warning"], capture: false)
             try checkPressureDot(dropdownReadout, "Normal", color: .systemGreen)
             try require(RuntimeID.readLive(chatID.pid) == chatID && RuntimeID.readLive(embedID.pid) == embedID,
                         "pressure transition automatically stopped/replaced a paired child")
@@ -750,12 +766,22 @@ struct MenuObservability {
             menu.updateMenu()
             try require(processReads.isEmpty && macReads == 0, "materializing dropdown read the kernel")
 
+            let wide: UInt64 = (1023 * 1024 + 512) * 1024
+            chatSample = .init(runtime: chatID, rss: wide)
+            embedSample = .init(runtime: embedID, rss: wide)
+            swap = wide
+            pressure = 2
+            menu.checkHealth()
+            let large = pairedRow("1023.5 MiB", "1023.5 MiB", pressureRow("Warning", swap: "1023.5 MiB"))
+            try compactGeometry(dropdownReadout, popover, label: "wide paired readings", required: large + [pressureAdvice])
+            try checkPressureDot(dropdownReadout, "Warning", color: .systemOrange)
+
             chatSample = .init(runtime: RuntimeID(pid: chatID.pid, seconds: chatID.seconds,
                                                   micros: chatID.micros + 1), rss: 999)
             embedSample = .init(runtime: embedID, rss: 4096)
             swap = 0
             pressure = 0
-            try require(wait({ memoryRows(nil, "4 KiB", "Mac · Swap used: 0 B") }, seconds: 7),
+            try require(wait({ memoryRows(nil, "4 KiB", "Swap: 0 B") }, seconds: 7),
                         "stock tick did not clear mismatched RSS and update independent zero swap in the open dropdown")
             try require(menu.heldDetails != nil, "memory update depended on HTTP details completion")
             try checkCopies(chatPort, embedPort)
@@ -772,7 +798,7 @@ struct MenuObservability {
             let critical = pressureRow("Critical")
             try require(memoryRows("8 KiB", nil, critical), "critical pressure mapping and advice")
             try compactGeometry(dropdownReadout, popover, label: "paired Critical without swap",
-                                required: [critical], capture: false)
+                                required: pairedRow("8 KiB", nil, critical) + [pressureAdvice], capture: false)
             try checkPressureDot(dropdownReadout, "Critical", color: .systemRed)
             pressure = nil
             menu.checkHealth()
@@ -784,7 +810,7 @@ struct MenuObservability {
             // Restore native reads, then let the real owned fixture exit itself.
             menu.readProcessMemory = MemoryTelemetry.readProcess
             menu.checkHealth()
-            try require(rssRows().allSatisfy({ $0.count == 1 && $0[0] != "Server RAM: 0 B" }), "native RSS did not recover")
+            try require(rssRows().allSatisfy({ $0.count == 1 && $0[0] != "0 B" }), "native RSS did not recover")
             let exit = home.appending(path: "exit-embed")
             try Data().write(to: exit)
             try require(wait({ RuntimeID.readLive(embedID.pid) != embedID }), "Embeddings fixture did not exit")
@@ -818,7 +844,7 @@ struct MenuObservability {
                 throw Failure(message: "could not restart Embeddings")
             }
             restart.performClick(nil)
-            try require(wait({ rssRows().last == ["Server RAM: 16 KiB"] }),
+            try require(wait({ rssRows().last == ["16 KiB"] }),
                         "restart did not display the replacement's own RSS")
             try require(replacement != nil && replacement != unbound && replacement != embedID, "restart did not replace identity")
             try checkCopies(chatPort, embedPort)
@@ -848,7 +874,7 @@ struct MenuObservability {
             pressure = nil
             menu.checkHealth()
             try require(wait({ dropdownReadout.string.contains("Endpoint: \(bind) · Ready") }), "outside listener not shown")
-            try require(processReads.isEmpty && memoryRows(nil, nil, "Mac · Swap used: 4 KiB"),
+            try require(processReads.isEmpty && memoryRows(nil, nil, "Swap: 4 KiB"),
                         "outside listener got an RSS read/row or affected Mac telemetry")
             popover.close()
             menu.externalFixture = nil
@@ -868,11 +894,13 @@ struct MenuObservability {
             menu.checkHealth()
             let (single, singleContent, singleText) = try showCompact()
             let singleOpenCount = shows
-            let singleRSS = singleText.string.components(separatedBy: "\n").filter { $0.hasPrefix("Server RAM: ") }
-            try require(singleRSS.count == 1 && singleRSS[0] != "Server RAM: 0 B", "missing single native RSS")
-            let singleTelemetry = chatBase + ["Backend Decode Calls: 31"] + singleRSS
+            func singleRow(_ suffix: String) -> [String] {
+                memoryLines(singleText).filter { $0.hasPrefix("RAM: ") && !$0.hasPrefix("RAM: 0 B") && $0.hasSuffix(" · " + suffix) }
+            }
+            try require(singleRow(warning).count == 1, "missing single native RSS")
+            let singleTelemetry = chatBase + ["Backend Decode Calls: 31"]
             try compactGeometry(singleText, single, label: "all single telemetry at Warning",
-                                required: singleTelemetry + [warning], capture: false)
+                                required: singleTelemetry + singleRow(warning) + [pressureAdvice])
             try checkPressureDot(singleText, "Warning", color: .systemOrange)
             pressure = 1
             try require(wait({ singleText.string.contains(normal) }, seconds: 7), "single stock tick did not publish Normal")
@@ -882,10 +910,9 @@ struct MenuObservability {
                         RuntimeID.readLive(singleID.pid) == singleID &&
                         button("Copy API Endpoint (/v1)")?.isEnabled == true,
                         "single pressure transition reopened the view or stopped/replaced the child")
-            let currentRAM = singleText.string.components(separatedBy: "\n").filter { $0.hasPrefix("Server RAM: ") }
-            try require(currentRAM.count == 1 && currentRAM[0] != "Server RAM: 0 B", "Normal lost real single Server RAM")
+            try require(singleRow(normal).count == 1, "Normal lost real single Server RAM")
             try compactGeometry(singleText, single, label: "all single telemetry back at Normal",
-                                required: chatBase + ["Backend Decode Calls: 31", normal] + currentRAM,
+                                required: singleTelemetry + singleRow(normal),
                                 forbidden: [pressureAdvice, "Warning"], capture: false)
             try checkPressureDot(singleText, "Normal", color: .systemGreen)
             print("PASS: starting/live Server RAM, zero/absent readings, identity, outside exclusion, and single/paired Warning→Normal in the same dropdown with unchanged swap, visible advice and no automatic stops")
@@ -1128,16 +1155,12 @@ struct MenuObservability {
                 var required = ["\(roleName) · Ready · 127.0.0.1:\(chatPort)", "Model: \(advertised)"] + requiredMetrics
                 if !captureBaseline {
                     let text = dropdownReadout.string
-                    let lines = text.components(separatedBy: "\n")
                     let mac = pressureRow("Normal", swap: "2 MiB")
-                    guard lines.contains(mac) else {
-                        throw Failure(message: "single \(roleName): missing Mac memory backing line '\(mac)'\n\(text)")
-                    }
-                    let rss = lines.filter { $0.hasPrefix("Server RAM: ") }
-                    guard rss.count == 1, rss[0] != "Server RAM: 0 B" else {
+                    let rss = memoryLines(dropdownReadout)
+                    guard rss.count == 1, rss[0].hasPrefix("RAM: "), !rss[0].hasPrefix("RAM: 0 B"), rss[0].hasSuffix(" · " + mac) else {
                         throw Failure(message: "single \(roleName): expected exactly one nonzero owned fixture RSS backing line\n\(text)")
                     }
-                    required += [rss[0], mac]
+                    required += rss
                 }
                 try compactGeometry(dropdownReadout, popover, label: "single \(roleName)",
                                     required: required,
@@ -2434,7 +2457,7 @@ struct MenuObservability {
             try assertNoAuthViolation()
         } else {
             let compact = menu.makeDropdownMenu().items.prefix { !$0.isSeparatorItem }.map(\.title)
-            guard compact.filter({ !$0.hasPrefix("Mac · ") }) ==
+            guard compact.filter({ !$0.hasPrefix("Swap:") && !$0.hasPrefix("Pressure:") && $0 != "Try a smaller model" }) ==
                     ["Started outside llama-menu · read-only", "No verified loopback listener"],
                   RuntimeID.readLive(pid_t(env["FIXTURE_PIDS"]!)!) != nil,
                   !menu.titles.contains(where: { $0.contains("127.0.0.1:\(env["LLAMA_SERVER_PORT"]!) — ready") }),

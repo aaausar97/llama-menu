@@ -12,8 +12,7 @@ Model: Qwen3.5-9B-Q4_K_M.gguf
 Backend Decode Calls: 42
 Generation: 33 tok/s · Input: 64 tok/s
 Generated: 1 token · Input: 36 tokens
-Server RAM: 6.4 GiB
-Mac · Swap used: 0 B · Pressure: ● Normal
+RAM: 6.4 GiB · Swap: 0 B · Pressure: ● Normal
 
 Models
 Qwen3.5-9B-Q4_K_M.gguf (5.3 GB) ✓
@@ -26,7 +25,7 @@ gemma-4-12B-it-Q4_K_M.gguf (7.1 GB)
 
 The dropdown and **Settings & Inspection…** show one model, active endpoint and readiness summary per managed role. The readout uses the advertised model when available, otherwise the launch filename. A verified Chat address is not repeated above the controls. While Chat is pending or has failed, the Web chat notice can appear without repeating that address. When stopped, the notice labels the configured Web chat address, not a live listener. The copy actions still require a verified live listener.
 
-**Server RAM** in the dropdown is the resident memory (RSS) of each live server process started by the app, including while starting if measured. It is not a model-weight estimate and does not include descendants or outside servers. The **Mac** row labels system-wide swap used separately from macOS memory pressure. Pressure is **Normal**, **Warning**, or **Critical** regardless of the swap amount; only Warning and Critical suggest trying a smaller model. These are readings, not automatic stop conditions. Unavailable fields are omitted independently; measured zero bytes are shown as `0 B`.
+**RAM** is the resident memory (RSS) of each live server process started by the app, including while starting if measured. In paired mode, **Chat** and **Emb** identify the two processes. RSS excludes descendants and outside servers. **Swap** and **Pressure** on the same line are system-wide. Pressure is **Normal**, **Warning**, or **Critical** regardless of the swap amount; only Warning and Critical suggest trying a smaller model. These are readings, not automatic stop conditions. Unavailable fields are omitted independently; measured zero bytes are shown as `0 B`.
 
 In **Settings & Inspection… → More Settings**, choose **Server Log…** for an app-owned server. The read-only snapshot labels the launch profile and role and shows up to 128 recent lifecycle and recognized diagnostic lines, not raw server output. Reopen it to update. Stop or a failed spawn retains the last log; a successful spawn replaces only that slot’s history, even if the new server later fails readiness. Logs are in memory only; outside servers have no log action.
 

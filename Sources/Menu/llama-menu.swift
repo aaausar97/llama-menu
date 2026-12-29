@@ -45,16 +45,19 @@ enum MemoryTelemetry {
             self.pressure = pressure.flatMap(Pressure.init(rawValue:))
         }
 
-        var row: (text: String, dot: PressureDot?)? {
-            guard swap != nil || pressure != nil else { return nil }
-            var text = "Mac · "
-            if let swap { text += "Swap used: \(MemoryTelemetry.bytes(swap))" }
+        var needsAdvice: Bool { pressure == .warning || pressure == .critical }
+
+        func row(ram: [String]) -> (text: String, dot: PressureDot?)? {
+            guard !ram.isEmpty || swap != nil || pressure != nil else { return nil }
+            var fields: [String] = []
+            if !ram.isEmpty { fields.append("RAM: " + ram.joined(separator: " / ")) }
+            if let swap { fields.append("Swap: \(MemoryTelemetry.bytes(swap))") }
+            var text = fields.joined(separator: " · ")
             guard let pressure else { return (text, nil) }
-            if swap != nil { text += " · " }
+            if !text.isEmpty { text += " · " }
             text += "Pressure: "
             let dot = PressureDot(offset: text.utf16.count, color: pressure.color)
             text += "● \(pressure.label)"
-            if pressure != .normal { text += " · Try a smaller model" }
             return (text, dot)
         }
     }
@@ -388,10 +391,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         GUISettings.saveModelTuning(tuning, for: launchEnvironment.modelPath(tuningModel), defaults: preferences)
         settings.applyModelTuning(tuning)
         updateMenu()
-    }
-
-    private func modelTuningSummary(_ tuning: ModelTuning) -> String {
-        return "Model tuning: Context \(ctx(tuning.contextSize)), Batch \(tuning.batchSize), KV \(tuning.kvCacheType.uppercased()), Parallel \(tuning.parallelLabel) — saved for next generated launch/restart"
     }
 
     // ─── LIFECYCLE ───────────────────────────────────────────────────────────────
@@ -731,10 +730,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 addStatus(error.localizedDescription)
             }
             if !isRunning, !combined, externalStatus != nil, let error = primary.error { addStatus(error) }
-            if let row = macMemory.row {
+            var ram: [String] = []
+            func appendRAM(_ server: Managed) {
+                guard let child = server.child, !child.stopping, let plan = server.plan, let rss = server.rss else { return }
+                let prefix = showEmbeddings ? (plan.role == .embeddings ? "Emb " : "Chat ") : ""
+                ram.append(prefix + MemoryTelemetry.bytes(rss))
+            }
+            appendRAM(primary)
+            if showEmbeddings { appendRAM(embeddings) }
+            if let row = macMemory.row(ram: ram) {
                 let item = menu.addItem(withTitle: row.text, action: nil, keyEquivalent: "")
                 item.isEnabled = false
                 if let dot = row.dot { item.representedObject = dot }
+                if macMemory.needsAdvice { addStatus("Try a smaller model") }
             }
         } else {
             if let child, let plan = primary.plan {
@@ -922,9 +930,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                                       action: nil, keyEquivalent: "")
         parallelItem.submenu = parallelMenu; parallelItem.isEnabled = modelTuningEditable; adv.addItem(parallelItem)
 
-        if modelTuningEditable {
-            adv.addItem(withTitle: modelTuningSummary(displayedTuning), action: nil, keyEquivalent: "").isEnabled = false
-        } else {
+        if !modelTuningEditable {
             let hint = !customFlags.isEmpty ? "Custom Flags supersede generated model tuning" :
                 "Choose a model before editing model tuning"
             adv.addItem(withTitle: "Model tuning unavailable — \(hint)", action: nil, keyEquivalent: "").isEnabled = false
@@ -977,7 +983,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         } else if case .failure(let error) = configured {
             bindNote("Next launch unavailable: \(error.localizedDescription)", in: adv)
         }
-        bindNote("Binding is not authentication; HTTP is not TLS.", in: adv)
 
         // Speculative decoding
         if !drafts.isEmpty {
@@ -1994,7 +1999,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         else if case .failed(let error) = server.health { add(error.message) }
         if !child.stopping {
             addCompactMeasurements(metrics, role: role, add: add, decode: decode)
-            if let rss = server.rss { add("Server RAM: \(MemoryTelemetry.bytes(rss))") }
         }
     }
 
@@ -2691,7 +2695,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
 
         init(target: AppDelegate, isInspection: Bool) {
             self.target = target
-            let frame = NSRect(origin: .zero, size: isInspection ? NSSize(width: 660, height: 750) : Self.compactSize)
+            let frame = NSRect(origin: .zero, size: isInspection ? NSSize(width: 660, height: 702) : Self.compactSize)
             content = NSView(frame: frame)
             panel = isInspection ? NSPanel(contentRect: frame, styleMask: [.titled, .closable, .resizable],
                                            backing: .buffered, defer: false) : nil
@@ -2972,7 +2976,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             if let text = readout.documentView as? NSTextView {
                 let status = snapshot.items.prefix { !$0.isSeparatorItem }
                 var lines: [String] = []
-                var pressure: (range: NSRange, color: NSColor)?
+                var pressure: (range: NSRange, color: NSColor, line: NSRange)?
                 var start = 0
                 if !decodeRows.isEmpty { decodeRows.removeAll(keepingCapacity: traceRows) }
                 lines.reserveCapacity(status.count)
@@ -2985,12 +2989,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                     if traceRows, let decode = item.representedObject as? TraceDecode {
                         decodeRows[decode.lane] = (NSRange(location: start, length: length), decode.value)
                     } else if let dot = item.representedObject as? MemoryTelemetry.PressureDot {
-                        pressure = (NSRange(location: start + dot.offset, length: 1), dot.color)
+                        pressure = (NSRange(location: start + dot.offset, length: 1), dot.color,
+                                    NSRange(location: start, length: length))
                     }
                     start += length + 1 // The separator used by joined(separator:) below.
                 }
                 if let advanced {
-                    lines.append("")
                     for item in [hostItem, portItem] {
                         if let items = item?.submenu?.items { lines += items.filter { $0.action == nil }.map(\.title) }
                     }
@@ -3002,10 +3006,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 if text.string != value {
                     if pressure != nil || styledPressure {
                         let replacement = NSMutableAttributedString(string: value, attributes: [
-                            .font: text.font ?? .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular),
+                            .font: NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular),
                             .foregroundColor: NSColor.labelColor,
                         ])
                         if let pressure {
+                            // The 490 pt dropdown leaves 425 pt after scroll chrome and text insets.
+                            // Fit only the generated row, even before the popover has laid out.
+                            let line = (value as NSString).substring(with: pressure.line) as NSString
+                            for size in stride(from: NSFont.systemFontSize, through: 10, by: -0.5) {
+                                let font = NSFont.monospacedDigitSystemFont(ofSize: size, weight: .regular)
+                                if line.size(withAttributes: [.font: font]).width <= 422 || size == 10 {
+                                    replacement.addAttribute(.font, value: font, range: pressure.line)
+                                    break
+                                }
+                            }
                             replacement.addAttribute(.foregroundColor, value: pressure.color, range: pressure.range)
                         }
                         if let storage = text.textLayoutManager?.textContentManager as? NSTextContentStorage {

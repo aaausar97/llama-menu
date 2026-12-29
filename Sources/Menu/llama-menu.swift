@@ -287,7 +287,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         let elapsed = clockOrigin.duration(to: .now).components
         return Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
     }
-    var currentModel: String = ""
+    private(set) var selectedModel = "" // Single selection; primary.model belongs to the child.
     var isRunning: Bool { child != nil }
     private var lastHealth: Health? { primary.health }
     var modelLoaded: Bool { isRunning && lastHealth == .ready }
@@ -367,6 +367,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         return (models, drafts)
     }
 
+    private func refreshModels() {
+        let files = scanModelFiles()
+        modelFiles = files
+        if !files.models.contains(where: { $0.file == selectedModel }) { selectedModel = "" }
+    }
+
     func formatSize(_ bytes: Int64) -> String {
         let gb = Double(bytes) / 1_000_000_000
         if gb >= 1 { return String(format: "%.1f GB", gb) }
@@ -376,7 +382,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
 
     func ctx(_ v: Int) -> String { v >= 1024 ? "\(v/1024)K" : "\(v)" }
 
-    private var tuningModel: String { combined ? chatModel : currentModel }
+    private var tuningModel: String { combined ? chatModel : selectedModel }
     private var modelTuningEditable: Bool { !tuningModel.isEmpty && customFlags.isEmpty }
 
     private func loadedModelTuning(for model: String) -> ModelTuning {
@@ -441,8 +447,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             return observation.choice.selection?.ownedEndpoint == ownedEndpoint
                 ? nil : "Web chat: listener not uniquely verified"
         case nil, .loading, .failed(.backendAuthenticationNotVerified):
-            return "Web chat: waiting for Chat readiness"
-        case .failed: return "Web chat: Chat is not ready"
+            return pairControls ? "Web chat: waiting for Chat readiness" : nil
+        case .failed: return pairControls ? "Web chat: Chat is not ready" : nil
         }
     }
 
@@ -474,7 +480,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             controller.view = surface.content
             statusPopover.contentViewController = controller
         }
-        modelFiles = scanModelFiles()
+        refreshModels()
         updateDropdown(surface, chatStatus: chatStatus)
         statusPopover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         if statusPopover.isShown {
@@ -544,10 +550,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         statusPopover.close()
         let surface = inspection ?? StatusSurface(target: self, isInspection: true)
         inspection = surface
-        modelFiles = scanModelFiles()
+        refreshModels()
         surface.update(from: makeMenu(), chatStatus: chatStatus)
         if NSApp.isRunning { NSApp.activate() }
         surface.panel?.makeKeyAndOrderFront(nil)
+        surface.focusModels()
     }
 
     func applicationDidResignActive(_ notification: Notification) {
@@ -654,10 +661,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         let files = modelFiles ?? scanModelFiles()
         let configured = configuredEndpoint
         let next = try? configured.get()
-        let canLaunch = self.canLaunch(to: next?.endpoint)
-        let switchSettings = settingsForLaunch(applyPending: false)
-        let canSwitchModel = customFlags.isEmpty && !isRunning ? canLaunch :
-            self.canLaunch(to: try? LaunchCore.guiEndpoint(switchSettings, environment: launchEnvironment).endpoint)
+        let hasTarget = !customFlags.isEmpty || files.models.contains { $0.file == selectedModel }
+        let canLaunch = hasTarget && self.canLaunch(to: next?.endpoint)
         let metrics = observation.metrics()
         let primaryRole = primary.plan?.role
         let advancedMetrics = !compact && isRunning ? measurementDisplay(metrics, role: primaryRole) : nil
@@ -685,9 +690,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             return "\(prefix)\(endpoint) \(state)\(detail)"
         }
         func idlePrimary() {
-            if stoppedPair { addStatus("Chat + Embeddings · Stopped") }
-            else if pairControls && !primary.exitUnverified { addStatus("Chat · Stopped") }
-            if changing { addStatus("Checking endpoint...") }
+            if stoppedPair && !changing { addStatus("Chat + Embeddings · Stopped") }
+            else if pairControls && !changing && !primary.exitUnverified { addStatus("Chat · Stopped") }
+            if changing && embeddings.child?.stopping != true { addStatus("Checking endpoint...") }
             if case .failure(let error) = configured { addStatus(error.localizedDescription) }
             else if let endpoint = next?.endpoint, let issue = conflict(endpoint, role: pairControls ? .chat : nil) {
                 addStatus(issue)
@@ -697,7 +702,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             if let error = primary.visibleError { addStatus(error) }
         }
         func idleEmbeddings() {
-            if !stoppedPair && pairControls && !embeddings.exitUnverified { addStatus("Embeddings · Stopped") }
+            if !stoppedPair && pairControls && !changing && !embeddings.exitUnverified { addStatus("Embeddings · Stopped") }
             if pairControls, let host = next?.endpoint.host,
                let port = try? Bind.tcpPort(embeddingsPortText, setting: "Embeddings Port"),
                let issue = conflict(Bind(host: host, port: port), role: .embeddings) { addStatus(issue) }
@@ -748,9 +753,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 addStatus("This app  \(plan.role.title) · PID: \(child.pid)  \(plan.endpoint)\(activity) — \(state)")
                 if let model = displayedModel(primary) { addStatus("\(plan.role.title) · Model: \(model)") }
                 if ownedCredential != nil && modelLoaded { addStatus("Auth: authenticated backend") }
-                if changing && !child.stopping { addStatus("Checking endpoint...") }
                 if let error = primary.visibleError { addStatus(error) }
-                for line in advancedMetrics ?? [] { addStatus(line) }
+                for line in inspectionMetrics(primary) { addStatus(line) }
             } else { idlePrimary() }
             for title in ownedRows { addStatus(title) }
             if showEmbeddings {
@@ -762,7 +766,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                     if plan.credential != nil && embeddings.health == .ready {
                         addStatus("Embeddings · Authenticated backend")
                     }
-                    for line in measurementDisplay(embeddings.observation.metrics(), role: .embeddings) {
+                    for line in inspectionMetrics(embeddings) {
                         addStatus("Embeddings · \(line)")
                     }
                 } else { idleEmbeddings() }
@@ -778,9 +782,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
 
         // Model list with sizes
         for m in files.models {
-            let check = (isRunning && modelLoaded && currentModel == m.file) ? " ✓" : ""
-            let item = NSMenuItem(title: "\(m.file) (\(formatSize(m.size)))\(check)", action: #selector(switchModel(_:)), keyEquivalent: "")
-            item.target = self; item.representedObject = m.file; item.isEnabled = !combined && canSwitchModel; menu.addItem(item)
+            let check = (isRunning && modelLoaded && primary.model == m.file) ? " ✓" : ""
+            let item = NSMenuItem(title: "\(m.file) (\(formatSize(m.size)))\(check)", action: #selector(selectModel(_:)), keyEquivalent: "")
+            item.target = self; item.representedObject = m.file; item.isEnabled = !combined; menu.addItem(item)
         }
         if files.models.isEmpty {
             let i = NSMenuItem(title: "No .gguf files in \(modelsDir)", action: nil, keyEquivalent: "")
@@ -827,7 +831,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             control("Unload Model", #selector(unload), canStop, key: "u")
             control("Start Server", #selector(startServer), canLaunch && !isRunning, key: "s")
             control("Stop Server", #selector(stopServer), canStop, key: "x")
-            control("Restart Server", #selector(restartServer), canLaunch && isRunning, key: "r")
+            if switchingModel {
+                control("Apply Model", #selector(applyModel), hasTarget && canApplyModel, key: "s")
+            } else {
+                control("Restart Server", #selector(restartServer), canLaunch && isRunning, key: "r")
+            }
         }
         menu.addItem(NSMenuItem.separator())
         let gateway = copyAssociation()
@@ -1053,10 +1061,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         return true
     }
 
-    @objc func tMlock() { settings.useMlock.toggle(); applyLaunchTuning() }
-    @objc func tPrio() { settings.useHighPrio.toggle(); applyLaunchTuning() }
-    @objc func tFA() { settings.useFlashAttn.toggle(); applyLaunchTuning() }
-    @objc func toggleSpec() { useSpeculative.toggle(); applyLaunchTuning() }
+    @objc func tMlock() { settings.useMlock.toggle(); updateMenu() }
+    @objc func tPrio() { settings.useHighPrio.toggle(); updateMenu() }
+    @objc func tFA() { settings.useFlashAttn.toggle(); updateMenu() }
+    @objc func toggleSpec() { useSpeculative.toggle(); updateMenu() }
     @objc func pickDraft(_ s: NSMenuItem) { if let f = s.representedObject as? String { draftModel = f; updateMenu() } }
     @objc func setCtx(_ s: NSMenuItem) {
         guard let value = s.representedObject as? Int else { return }
@@ -1090,12 +1098,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     }
     @objc func setSamplingPreset(_ s: NSMenuItem) {
         if let p = s.representedObject as? String, let preset = SamplingPreset(rawValue: p) { settings.sampling = preset }
-        applyLaunchTuning()
-    }
-
-    private func applyLaunchTuning() {
-        if isRunning && !combined { launch(model: currentModel, flags: customFlags, applyPending: false) }
-        else { updateMenu() }
+        updateMenu()
     }
 
     @objc private func editServerHost() {
@@ -1197,10 +1200,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
 
     func editorArguments() throws -> [String] {
         var seed = settingsForLaunch(applyPending: false)
-        if customFlags.isEmpty && !currentModel.isEmpty {
-            seed.applyModelTuning(loadedModelTuning(for: currentModel))
+        if customFlags.isEmpty && !selectedModel.isEmpty {
+            seed.applyModelTuning(loadedModelTuning(for: selectedModel))
         }
-        return try LaunchCore.guiArguments(seed, modelPath: launchEnvironment.modelPath(currentModel),
+        return try LaunchCore.guiArguments(seed, modelPath: launchEnvironment.modelPath(selectedModel),
                                            draftPath: selectedDraft.map(launchEnvironment.modelPath),
                                            custom: customFlags, role: roleChoice, environment: launchEnvironment)
     }
@@ -1217,16 +1220,31 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         a.accessoryView = i; a.addButton(withTitle: "Start"); a.addButton(withTitle: "Cancel")
         if runAlert(a) == .alertFirstButtonReturn {
             do {
-                launch(model: currentModel, flags: try ArgumentText.parse(i.stringValue), applyPending: false)
+                launch(model: selectedModel, flags: try ArgumentText.parse(i.stringValue), applyPending: false)
             } catch { sa("Invalid flags", error.localizedDescription) }
         }
     }
 
     // ─── MODEL SWITCHING ─────────────────────────────────────────────────────────
 
-    @objc func switchModel(_ s: NSMenuItem) {
+    @objc func selectModel(_ s: NSMenuItem) {
         guard !combined, let f = s.representedObject as? String else { return }
-        launch(model: f, flags: [], applyPending: false)
+        selectedModel = f
+        updateMenu()
+    }
+
+    private var switchingModel: Bool {
+        !pairControls && isRunning && customFlags.isEmpty && !selectedModel.isEmpty && selectedModel != primary.model
+    }
+
+    private var canApplyModel: Bool {
+        let active = settingsForLaunch(applyPending: false)
+        return canLaunch(to: try? LaunchCore.guiEndpoint(active, environment: launchEnvironment).endpoint)
+    }
+
+    @objc func applyModel() {
+        guard switchingModel, canApplyModel else { return }
+        launch(model: selectedModel, flags: [], applyPending: false)
     }
 
     // ─── SERVER CONTROL ─────────────────────────────────────────────────────────
@@ -1234,20 +1252,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     var selectedDraft: String? { useSpeculative && !draftModel.isEmpty ? draftModel : nil }
 
     @objc func startServer() {
-        guard !isRunning else { return }
+        guard !isRunning, combined || !livePair else { return }
         if combined { applyPair(.chat) }
-        else { launch(model: currentModel, flags: customFlags, applyPending: true) }
+        else { launch(model: selectedModel, flags: customFlags, applyPending: true) }
     }
 
     @objc func restartServer() {
-        guard isRunning else { return }
+        guard isRunning, combined || !livePair else { return }
         if combined { applyPair(.chat) }
-        else { launch(model: currentModel, flags: customFlags, applyPending: true) }
+        else { launch(model: selectedModel, flags: customFlags, applyPending: true) }
     }
 
     @objc private func applySingle() {
         guard !combined, livePair else { return }
-        launch(model: currentModel, flags: customFlags, applyPending: true)
+        launch(model: selectedModel, flags: customFlags, applyPending: true)
     }
     @objc private func stopChat() {
         guard primary.plan?.role == .chat else { return }
@@ -1474,7 +1492,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     }
 
     private func launch(model: String, flags: [String], applyPending: Bool) {
-        guard !combined, canReplace else { return }
+        guard !combined, canReplace, !model.isEmpty || !flags.isEmpty else { return }
         pendingPair?.cancel()
         pendingPair = nil
         var launchSettings = settingsForLaunch(applyPending: applyPending)
@@ -1488,7 +1506,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         func apply(_ result: Result<LaunchPlan, Error>) {
             do {
                 let plan = try result.get()
-                checkAndStart(PreparedLaunch(plan: plan, settings: staged, model: model, flags: flags, paired: false))
+                guard child != nil || blockedEndpoint != plan.endpoint else { updateMenu(); return }
+                checkAndStart(PreparedLaunch(plan: plan, settings: staged, model: flags.isEmpty ? model : "", flags: flags, paired: false))
             } catch { updateMenu(); sa("Failed", Self.launchMessage(error)) }
         }
         if (try? environment.backendMode()) == .authenticated {
@@ -1623,7 +1642,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             blockedEndpoint = nil
             pairedPrimary = prepared.paired
             appliedSettings = prepared.settings
-            currentModel = prepared.model
             customFlags = prepared.flags
             if prepared.flags.isEmpty, !prepared.model.isEmpty {
                 settings.applyModelTuning(loadedModelTuning(for: prepared.model))
@@ -2053,6 +2071,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         menu.addItem(withTitle: "Metrics: \(status)", action: nil, keyEquivalent: "").isEnabled = false
     }
 
+    // Keep the complete field-by-field diagnostics in More Settings → Metrics.
+    private func inspectionMetrics(_ server: Managed) -> [String] {
+        guard server.child?.stopping == false else { return [] }
+        let metrics = server.observation.metrics()
+        switch metrics {
+        case .checking, .notReported: return []
+        case .live:
+            return measurementDisplay(metrics, role: server.plan?.role).filter { !$0.hasSuffix(": not reported") }
+        default: return ["Metrics: \(metrics.emptyLabel)"]
+        }
+    }
+
     private func measurementDisplay(_ metrics: MenuObservation.Readout, role: ServerRole?) -> [String] {
         role == .embeddings ? embeddingsMeasurementDisplay(metrics) : standardMeasurementDisplay(metrics)
     }
@@ -2134,7 +2164,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     }
 
     @objc private func refreshServer() {
-        modelFiles = scanModelFiles()
+        refreshModels()
         refreshChat()
         updateMenu()
     }
@@ -2526,33 +2556,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     }
 
     private final class ModelTable: NSTableView {
-        var returnAction: Selector?
         var isDropdown = false
-        private var pressedRow = -1
 
         override func mouseDown(with event: NSEvent) {
-            guard isDropdown else { super.mouseDown(with: event); return }
-            pressedRow = -1
             let row = row(at: convert(event.locationInWindow, from: nil))
-            guard event.clickCount == 1, row >= 0, delegate?.tableView?(self, shouldSelectRow: row) == true else { return }
+            guard row >= 0, delegate?.tableView?(self, shouldSelectRow: row) == true else { return }
             window?.makeFirstResponder(self)
             selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-            pressedRow = row
-        }
-
-        override func mouseUp(with event: NSEvent) {
-            guard isDropdown else { super.mouseUp(with: event); return }
-            defer { pressedRow = -1 }
-            if pressedRow >= 0, pressedRow == selectedRow, pressedRow == row(at: convert(event.locationInWindow, from: nil)) {
-                sendAction(returnAction, to: target)
-            }
         }
 
         override func keyDown(with event: NSEvent) {
             if isDropdown && AppDelegate.handleDropdownKey(from: self, event: event) { return }
             switch event.charactersIgnoringModifiers {
             case "\r", "\u{3}":
-                if !event.isARepeat { sendAction(returnAction, to: target) }
+                return
             default:
                 super.keyDown(with: event)
             }
@@ -2693,7 +2710,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 return row
             }
             let refresh = actionRow(["Refresh Server", "Refresh Chat", "Open Web Chat"])
-            let server = actionRow(["Start Server", "Stop Server", "Restart Server", "Unload Model",
+            let server = actionRow(["Start Server", "Apply Model", "Stop Server", "Restart Server", "Unload Model",
                                     "Start Pair", "Apply Single", "Stop Pair", "Start Chat", "Stop Chat", "Restart Chat"])
             let footer = actionRow([CopyKind.apiEndpoint.title, CopyKind.modelID.title, "Quit"])
             let pairs = actionRow(["Start Embeddings", "Stop Embeddings", "Restart Embeddings"])
@@ -2730,15 +2747,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             modelList.dataSource = self
             modelList.delegate = self
             modelList.isDropdown = !isInspection
-            modelList.target = self
-            modelList.action = #selector(launchClickedModel(_:))
-            modelList.returnAction = #selector(launchSelectedModel(_:))
             modelList.setAccessibilityLabel("Models")
             let modelScroll = NSScrollView()
             modelScroll.borderType = .bezelBorder
             modelScroll.hasVerticalScroller = true
             modelScroll.documentView = modelList
-            let modelHelp = NSTextField(labelWithString: "Models — click or press Return to launch")
+            let modelHelp = NSTextField(labelWithString: "Models")
             modelViews = [modelHelp, modelScroll]
             let bottom = NSStackView(views: modelViews + [server, pairs, embeddingsCopies] +
                                      (isInspection ? [extra, footer] : [footer, extra]))
@@ -2802,12 +2816,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             if let item = actionItem(named: sender.title) { target?.dispatch(item) }
         }
 
-        @objc private func launchClickedModel(_ sender: NSTableView) {
-            if let item = modelItem(at: sender.clickedRow) { target?.dispatch(item) }
-        }
+        private var syncingSelection = false
 
-        @objc private func launchSelectedModel(_ sender: NSTableView) {
-            if let item = modelItem(at: sender.selectedRow) { target?.dispatch(item) }
+        func tableViewSelectionDidChange(_ notification: Notification) {
+            guard !syncingSelection, let item = modelItem(at: modelList.selectedRow) else { return }
+            target?.dispatch(item)
         }
 
         func windowDidResignKey(_ notification: Notification) { dismissUnlessEditing() }
@@ -2842,6 +2855,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
 
         private func updateModels(from snapshot: NSMenu) {
             let items = snapshot.items.drop(while: { !$0.isSeparatorItem }).dropFirst().prefix { !$0.isSeparatorItem }
+            syncingSelection = true
+            defer { syncingSelection = false }
             // Labels, checkmarks and enabled state are not structural changes.
             // In particular do not reload the table or reselect on poll publication.
             if items.count == modelItems.count &&
@@ -2854,15 +2869,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                     }
                 }
             } else {
-                let selectedFile = modelItem(at: modelList.selectedRow).flatMap(modelFile)
                 modelItems = Array(items)
                 modelList.reloadData()
-                if let selectedFile, let row = modelItems.firstIndex(where: { modelFile($0) == selectedFile }) {
-                    if modelList.selectedRow != row {
-                        modelList.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-                    }
-                } else { modelList.deselectAll(nil) }
             }
+            if let file = target?.selectedModel, !file.isEmpty,
+               let row = modelItems.firstIndex(where: { modelFile($0) == file }) {
+                if modelList.selectedRow != row {
+                    modelList.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                    modelList.scrollRowToVisible(row)
+                }
+            } else if modelList.selectedRow != -1 { modelList.deselectAll(nil) }
         }
 
         private func group(_ title: String) -> NSMenuItem? {
@@ -2884,7 +2900,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             for view in modelViews { view.isHidden = combined }
             for button in actionButtons {
                 let unavailable = actionItem(named: button.title) == nil
-                let redundant = (button.title == "Start Chat" && target.isRunning) ||
+                let redundant = (button.title == "Start Server" && target.isRunning) ||
+                    (["Stop Server", "Restart Server", "Unload Model"].contains(button.title) && !target.isRunning) ||
+                    (button.title == "Start Chat" && target.isRunning) ||
                     (button.title == "Restart Chat" && !target.isRunning)
                 button.isHidden = unavailable || redundant
             }

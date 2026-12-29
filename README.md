@@ -14,7 +14,7 @@ bash build.sh &&
 
 The build produces `.build/llama-menu.app` and `.build/llama-launch`. It doesn't install anything or edit the asset template. [`setup.sh`](setup.sh) is for [explicit installation](docs/guide.md#explicit-installation), not required here.
 
-Click the **llama-menu icon in the macOS menu bar** to open its dropdown. The server doesn't start automatically. Click a model to start it, or use **Start Server**. Wait for **Ready**, then use **Copy API Endpoint (/v1)** and **Copy Advertised Model ID** for the verified live values. Use **Unload Model** to stop the app-owned server and free its model memory.
+Click the **llama-menu icon in the macOS menu bar** to open its dropdown. The server doesn't start automatically. Select a model, then choose **Start Server**. Selection alone lets you tune it in **Settings & Inspection** without launching. Use **Apply Model** to switch a running server. Wait for **Ready**, then use **Copy API Endpoint (/v1)** and **Copy Advertised Model ID** for the verified live values. Use **Unload Model** to stop the app-owned server and free its model memory.
 
 ## Memory Protection (off by default)
 

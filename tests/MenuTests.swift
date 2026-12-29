@@ -298,6 +298,7 @@ struct MenuTests {
                 "Advanced Settings lacks editable Server Port and dedicated reset")
         let modelItem = menu.rendered!.items.first { $0.representedObject as? String == model }!
         invoke(modelItem)
+        menu.startServer()
         respond(.failed(.refused))
         respond(.ready)
         sample(31)
@@ -615,15 +616,40 @@ struct MenuTests {
         menu.customFlags = []
         menu.updateMenu()
 
+        menu.checkHealth()
+        respond(.ready)
+        require(menu.rendered!.item(withTitle: "Start Server")?.isEnabled == false && menu.title.contains("occupied"),
+                "fixture did not occupy endpoint")
+        require(modelItem(modelA).isEnabled, "occupied port disabled model selection")
         invoke(modelItem(modelA))
+        require(advanced("Workload Presets").isEnabled && menu.healthRequests.isEmpty && history().isEmpty,
+                "occupied selection left tuning disabled or launched")
+        menu.checkHealth()
         respond(.failed(.refused))
+        require(menu.rendered!.item(withTitle: "Start Server")?.isEnabled == true, "start not restored")
+        menu.startServer()
+        require(menu.healthRequests.count == 1, "missing preflight")
+        invoke(modelItem(modelB))
+        require(!menu.rendered!.item(withTitle: "Start Server")!.isEnabled && advanced("Workload Presets").isEnabled,
+                "preflight disabled tuning or enabled start")
+        menu.startServer()
+        respond(.failed(.refused))
+        require(menu.isRunning && menu.selectedModel == modelB &&
+                menu.rendered!.item(withTitle: "Apply Model")?.isEnabled == false,
+                "start completion stole selection or allowed a busy switch")
+        menu.applyModel()
         respond(.ready)
         require(menu.metricsRequests.count == 1, "model A did not reach details")
+        require(modelItem(modelA).title.hasSuffix(" ✓") && menu.selectedModel == modelB,
+                "running and selected identity confused")
+        invoke(modelItem(modelA))
         menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 1))
         require(menu.isRunning && menu.modelLoaded, "model A did not become ready")
         // Injected readiness can precede the fixture shell writing its argv.
         // Compare lifecycle events only after the initial start is complete.
         require(launches().count == 1, "model A did not record its initial launch")
+        require(menu.primaryTitles.contains("Gen: 1 tok/s") && !menu.primaryTitles.contains { $0.contains("not reported") },
+                "partial metrics filled Settings with placeholders")
         let ownerA = menu.observedOwner
         let endpointA = menu.serverURL
         let before = history()
@@ -656,6 +682,9 @@ struct MenuTests {
 
         try menu.settings.selectServerPort("8001", defaults: defaults)
         invoke(modelItem(modelB))
+        require(modelItem(modelA).title.hasSuffix(" ✓") && !modelItem(modelB).title.hasSuffix(" ✓") &&
+                menu.healthRequests.isEmpty && launches().count == 2, "selection replaced the running model")
+        invoke(menu.rendered!.item(withTitle: "Apply Model")!)
         respond(.failed(.refused))
         respond(.ready)
         require(menu.metricsRequests.count == 1, "model B switch did not request details")
@@ -682,6 +711,7 @@ struct MenuTests {
                 "context-only edit after revert lost displayed legacy batch fallback")
 
         invoke(modelItem(modelA))
+        invoke(menu.rendered!.item(withTitle: "Apply Model")!)
         respond(.failed(.refused))
         respond(.ready)
         require(menu.metricsRequests.count == 1, "switch back to A did not request details")
@@ -738,7 +768,7 @@ struct MenuTests {
             }
         }
         func stopped(_ lines: [String], _ enabled: (String) -> Bool) -> Bool {
-            lines == ["Stopped"] && enabled("Start Server") && !(manage + [api, model]).contains(where: enabled)
+            lines == ["Stopped"] && !enabled("Start Server") && !(manage + [api, model]).contains(where: enabled)
         }
 
         poll(Inventory(fallback: .failed(.refused)))
@@ -1191,7 +1221,12 @@ struct MenuTests {
         precondition(menu.healthRequests.isEmpty, "overlapping periodic poll")
         let missing = NSMenuItem()
         missing.representedObject = "missing.gguf"
-        menu.switchModel(missing)
+        let savedFlags = menu.customFlags
+        menu.selectModel(missing)
+        require(menu.customFlags == savedFlags && menu.healthRequests.isEmpty, "selection cleared Custom Flags")
+        menu.customFlags = []
+        menu.restartServer()
+        menu.customFlags = savedFlags
         require(menu.alert.contains("Model not found") && !menu.alert.contains(root), "launch error leaked model path")
         require(menu.modelLoaded && !menu.customFlags.isEmpty && history() == "start\nstop\nstart\n", "invalid switch stopped server")
         menu.customFlags += ["--host", "::"]
@@ -1240,8 +1275,11 @@ struct MenuTests {
         newModel.representedObject = fixture
         menu.launchEnvironment.env["LLAMA_SERVER_ALLOW_REMOTE"] = "1"
         menu.launchEnvironment.readBackendKey = { throw LaunchFailure("private fixture diagnostic") }
-        menu.switchModel(newModel)
+        menu.selectModel(newModel)
+        menu.customFlags = []
+        menu.restartServer()
         require(menu.alert.contains("Keychain") && !menu.alert.contains("private fixture diagnostic"), "GUI did not report key failure safely")
+        menu.customFlags = ordinaryFlags
         menu.restartServer()
         require(menu.alert.contains("Custom Flags"), "GUI did not refuse Custom Flags under auth")
         require(menu.modelLoaded && menu.healthRequests.isEmpty && RuntimeID.read(owner.pid) == owner && history() == beforePreset,
@@ -1269,7 +1307,9 @@ struct MenuTests {
         menu.observed = try menu.launchEnvironment.endpoint()
         menu.launchEnvironment.env["LLAMA_SERVER_ALLOW_REMOTE"] = "1"
         menu.launchEnvironment.readBackendKey = { Data("fixture_only_Llama_Backend_0123456789".utf8) }
-        menu.switchModel(newModel)
+        menu.customFlags = []
+        menu.selectModel(newModel)
+        menu.startServer()
         respond(.failed(.refused))
         require(history() == beforeAuth + "start\n" && menu.healthRequests.count == 1,
                 "authenticated GUI fake child did not reach its first inventory poll")
@@ -1687,6 +1727,8 @@ struct MenuTests {
                 "a distinct non-probeable listener suppressed the verified wildcard or hid loading")
         precondition(configured.detailsListener == wildcardEndpoint && configured.detailsKey == nil)
         precondition(configured.primaryTitles.contains { $0.contains("0.0.0.0:11434") && $0.hasSuffix(" — loading") })
+        configured.customFlags = ["-m", "fixture.gguf"]
+        configured.updateMenu()
         precondition(configured.rendered?.item(withTitle: "Start Server")?.isEnabled == true,
                      "different external endpoint blocked start")
         configured.metricsRequests.removeFirst().resume(throwing: ProbeError.http(503))

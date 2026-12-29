@@ -17,7 +17,7 @@ RAM: 6.4 GiB · Swap: 0 B · Pressure: ● Normal
 Models
 Qwen3.5-9B-Q4_K_M.gguf (5.3 GB) ✓
 gemma-4-12B-it-Q4_K_M.gguf (7.1 GB)
-[Start Server] [Stop Server] [Restart Server] [Unload Model]
+[Stop Server] [Restart Server] [Unload Model]
 
 [Copy API Endpoint (/v1)] [Copy Advertised Model ID] [Quit]
 [Settings & Inspection…]
@@ -204,7 +204,7 @@ Checks don't overlap. Missing measurements are not zero. An unrelated Prometheus
 
 ### Settings & Inspection
 
-Click the menu bar icon to open the dropdown. Refresh the server or chat readiness and switch models without closing it. Only **Open Web Chat** opens your browser. Use Tab to move between controls, Up/Down to select a model, and Return to launch it. Click away, click the icon again, or press Escape to dismiss the dropdown. **Quit** exits the app and stops its managed server.
+Click the menu bar icon to open the dropdown. Refresh the server or chat readiness and switch models without closing it. Only **Open Web Chat** opens your browser. Use Up/Down to select a model. Tab to **Start Server** or **Apply Model**, then press Space. Click away, click the icon again, or press Escape to dismiss the dropdown. **Quit** exits the app and stops its managed server.
 
 Choose **Settings & Inspection…** to close the dropdown and open the settings window. Host and Port each have **Edit** and **Reset** buttons, with model tuning directly below them. Memory, priority, flash attention, speculative decoding, sampling, Custom Flags and Reset to Defaults are under **More Settings**.
 
@@ -214,8 +214,8 @@ Choose **Settings & Inspection…** to close the dropdown and open the settings 
 - **Batch Size** — pick 512, 1024, 2048 (default), or 4096 for the selected model.
 - **Parallel Slots** — keep **Automatic (native)** for llama-server defaults, or save an explicit 1, 2, or 4 slots for the selected model. Total context is shared across active slots.
 - **Workload Presets** — save a complete tuning snapshot per selected model (Single Request or Concurrent Requests), then override Context/KV/Batch/Parallel individually. **Revert Model Tuning to Fallback** removes only the selected model profile.
-- Model tuning edits are **save-only**. They never stop/restart the server, change endpoint/auth/tools/exposure/custom flags, or mutate the running child. They apply on the next explicit generated **Start Server** or **Restart Server**.
-- Clicking a model row or pressing Return on the selected row launches that model, even if it is already the running model. Moving the keyboard selection alone does not launch it.
+- Model tuning edits are **save-only**. They never stop/restart the server, change endpoint/auth/tools/exposure/custom flags, or mutate the running child. They apply on the next explicit generated **Start Server**, **Apply Model** or **Restart Server**.
+- The highlighted row is the tuning target in both views, even on an occupied port. The checkmark identifies the ready managed model. Clicks, arrows and Return in the list never launch. Custom Flags supply their own model and disable generated tuning until cleared.
 - **Memory Lock** — toggle --mlock on/off (OFF by default)
 - **High Priority** — toggle --prio 2 on/off (OFF by default)
 - **Flash Attention** — toggle -fa on/off (ON by default)
@@ -236,7 +236,7 @@ Choose **Settings & Inspection…** to close the dropdown and open the settings 
 1. In **Settings & Inspection**, choose **Edit** next to **Server Host**. Keep `127.0.0.1` for local-only access, or enter one IP assigned to an active interface on this Mac. For example, enter `100.115.189.67` only if that exact IP is assigned locally. Enter IPv6 without brackets. DNS names, wildcards, multicast, broadcast, mapped IPv4 and scoped or link-local IPv6 are not accepted.
 2. Choose **Edit** next to **Server Port** and enter an unused TCP port (`1`–`65535`, ASCII digits). The default is `11434`. Each row has its own **Reset** button; **More Settings → Reset to Defaults** clears both.
 
-Saving leaves the running server and copy address unchanged. Choose a model or **Start Server** if stopped, or choose **Restart Server** to apply the saved address and port. Switching models while running keeps the previously applied Host/Port preferences. If the new address is unavailable or its port is occupied (including by a wildcard listener), the app normally refuses before stopping the current server. If it has to reuse its own socket, it checks ownership before stopping and checks for conflicts again after the child exits.
+Saving leaves the running server and copy address unchanged. Select a model and use **Start Server** if stopped, or choose **Restart Server** to apply the saved address and port. Switching models while running keeps the previously applied Host/Port preferences. If the new address is unavailable or its port is occupied (including by a wildcard listener), the app normally refuses before stopping the current server. If it has to reuse its own socket, it checks ownership before stopping and checks for conflicts again after the child exits.
 
 **Binding is not authentication; HTTP is not TLS.** Only use a non-loopback address on a network you trust and restrict access separately. Selecting a Host doesn't configure Tailscale, HTTPS, or access policy.
 
@@ -262,7 +262,8 @@ curl "$BASE_URL/embeddings" -H 'Content-Type: application/json' \
 Optional authentication is configured separately. With the [Keychain opt-in](#native-backend-authentication), protected routes expect `Authorization: Bearer <backend token>`; keep the token out of the URL and logs and don't send it over remote plaintext HTTP.
 
 ### Server Control
-- **Start Server** — loads model and starts serving
+- **Start Server** — loads the selected model and starts serving
+- **Apply Model** — replaces the running model with the selection, keeping the active Host and Port preferences
 - **Stop Server** — asks this app’s server to exit
 - **Restart Server** — applies pending Host and Port settings and reloads the model
 - **Unload Model** — stops server, frees model RAM

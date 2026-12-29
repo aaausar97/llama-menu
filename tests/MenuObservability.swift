@@ -80,9 +80,13 @@ private final class FixtureMenu: AppDelegate {
     }
     override func sa(_ title: String, _ message: String) { failure = "\(title): \(message)" }
     override func openWeb() { webOpens += 1 }
-    override func switchModel(_ item: NSMenuItem) {
+    override func startServer() {
         modelLaunches += 1
-        super.switchModel(item)
+        super.startServer()
+    }
+    override func applyModel() {
+        modelLaunches += 1
+        super.applyModel()
     }
 
     var titles: [String] { rendered?.items.map(\.title) ?? [] }
@@ -894,6 +898,7 @@ struct MenuObservability {
                   let model = menu.makeMenu().items.first(where: { $0.title.hasPrefix("chat.gguf (") }),
                   model.isEnabled, let launch = model.action,
                   app.sendAction(launch, to: model.target, from: model),
+                  app.sendAction(#selector(AppDelegate.startServer), to: menu, from: nil),
                   wait({ button("Copy API Endpoint (/v1)")?.isEnabled == true &&
                          readout.string.contains("Chat · Model: fixture/chat:current") }) else {
                 throw Failure(message: "could not launch a verified single Chat fixture")
@@ -1096,6 +1101,13 @@ struct MenuObservability {
                   wait({ shownPopover != nil }), shownPopover === popover, popover.contentSize == size else {
                 throw Failure(message: "\(name) did not restore the expected size \(size) on the reused dropdown: \(popover.contentSize)")
             }
+            if name == "Single Server" {
+                guard let table = views(dropdownContent, NSTableView.self).first,
+                      menu.makeMenu().item(withTitle: "Apply Single")?.isEnabled == false else {
+                    throw Failure(message: "pair inferred a Single target without selection")
+                }
+                table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+            }
             let expected = name == "Single Server" ? ["Apply Single", "Stop Pair", "Stop Chat", "Stop Embeddings"] :
                 ["Start Pair", "Stop Pair", "Stop Chat", "Restart Chat", "Stop Embeddings", "Restart Embeddings"]
             for view in [dropdownContent, content] {
@@ -1130,6 +1142,7 @@ struct MenuObservability {
                       let item = menu.makeMenu().items.first(where: { $0.title.hasPrefix(file + " (") }),
                       let select = item.action, item.isEnabled,
                       app.sendAction(select, to: item.target, from: item),
+                      app.sendAction(#selector(AppDelegate.startServer), to: menu, from: nil),
                       wait({ menu.modelLoaded && menu.makeMenu().item(withTitle: "Copy Advertised Model ID")?.isEnabled == true })
                 else { throw Failure(message: "could not start single \(roleName)") }
                 if checkStoppedTrace {
@@ -1229,7 +1242,55 @@ struct MenuObservability {
             try compactGeometry(singleReadout, singlePopover, label: "selected external",
                                 required: externalLines + warnings, forbidden: omitted + ["Chat ·", "Embeddings ·"], capture: false)
         }
-        singlePopover.close()
+        // Same listener, now on the configured endpoint. Selection must remain local.
+        menu.launchEnvironment.env["LLAMA_SERVER_PORT"] = String(externalBind.port)
+        menu.checkHealth()
+        guard wait({ menu.makeMenu().item(withTitle: "Start Server")?.isEnabled == false }),
+              let dropdownTable = views(singleContent, NSTableView.self).first,
+              let settingsTable = views(content, NSTableView.self).first,
+              let settings = views(singleContent, NSButton.self).first(where: { $0.title == "Settings & Inspection…" }),
+              let context = views(content, NSSegmentedControl.self).first(where: { $0.accessibilityLabel() == "Context Size" })
+        else { throw Failure(message: "missing occupied selection fixture") }
+        func click(_ table: NSTableView, _ row: Int) {
+            let rect = table.rect(ofRow: row)
+            let point = table.convert(NSPoint(x: rect.midX, y: rect.midY), to: nil)
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0,
+                    windowNumber: table.window!.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+                if type == .leftMouseDown { table.mouseDown(with: event) } else { table.mouseUp(with: event) }
+            }
+        }
+        func key(_ table: NSTableView, _ character: String, _ code: UInt16) {
+            table.keyDown(with: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: table.window!.windowNumber, context: nil, characters: character,
+                charactersIgnoringModifiers: character, isARepeat: false, keyCode: code)!)
+        }
+        let launches = menu.modelLaunches
+        click(dropdownTable, 0)
+        key(dropdownTable, "\u{f701}", 125)
+        key(dropdownTable, "\r", 36)
+        let selected = menu.selectedModel
+        guard dropdownTable.selectedRow == 1, !selected.isEmpty,
+              views(singleContent, NSTextField.self).contains(where: { $0.stringValue == "Models" && visible($0) })
+        else { throw Failure(message: "dropdown selection or Models heading missing") }
+        settings.performClick(nil)
+        guard wait({ panel.isVisible && !singlePopover.isShown && settingsTable.selectedRow == 1 }),
+              context.isEnabled, visible(context), button("Start Server")?.isEnabled == false,
+              views(content, NSTextField.self).contains(where: { $0.stringValue == "Models" && visible($0) })
+        else { throw Failure(message: "occupied handoff lost target or disabled tuning") }
+        click(settingsTable, 0)
+        guard menu.selectedModel != selected && context.isEnabled else { throw Failure(message: "Settings click ignored") }
+        key(settingsTable, "\u{f701}", 125)
+        key(settingsTable, "\u{3}", 76)
+        button("Refresh Server")?.performClick(nil)
+        panel.makeFirstResponder(context)
+        app.sendAction(NSSelectorFromString("openInspection"), to: menu, from: nil)
+        guard panel.firstResponder === settingsTable, settingsTable.selectedRow == 1, context.isEnabled,
+              menu.selectedModel == selected, !menu.isRunning, menu.modelLaunches == launches else {
+            throw Failure(message: "Settings refocus, selection or launch isolation failed")
+        }
+        print("PASS: occupied dropdown and Settings click, arrows, Return/Enter, refresh, handoff and refocus")
+        menu.launchEnvironment.env.removeValue(forKey: "LLAMA_SERVER_PORT")
         menu.externalFixture = nil
 
         // A rejected role must not turn a local filename into status rows.
@@ -1315,6 +1376,7 @@ struct MenuObservability {
         menu.updateMenu()
         if mode == "wrong-role" {
             try send("reject.gguf")
+            try send("Start Server")
             try require(wait { menu.titles.contains(where: { $0.contains("/v1/chat/completions") && $0.contains("unsupported") }) },
                         "healthy wrong-role model never reported /v1/chat/completions rejection")
             try require(!menu.modelLoaded && item(api)?.isEnabled == false, "wrong-role model was ready or copyable")
@@ -1339,6 +1401,7 @@ struct MenuObservability {
                 """.utf8).write(to: home.appending(path: "embed-metrics"), options: .atomic)
             try Data().write(to: home.appending(path: "embed-ready"))
             try send(embedding)
+            try send("Apply Model")
             try require(wait { ready(chatPort) && item(model)?.isEnabled == true } && item("Open Web Chat")?.isEnabled == false,
                         "single Auto embeddings was not ready, or offered web chat")
             let embeddingMeasurements = menu.measurements
@@ -1377,6 +1440,7 @@ struct MenuObservability {
                     defaults.set(false, forKey: "combinedProfile")
                     menu.updateMenu()
                     try send(embedding)
+                    try send("Start Server")
                     try require(wait { ready(chatPort) && item(model)?.isEnabled == true }, "single not ready")
                     let single = pid(chatPort, embedding)!
                     let before = try spawns()
@@ -1504,6 +1568,7 @@ struct MenuObservability {
             menu.allowReplacement = true
             menu.updateMenu()
             try send(embedding)
+            try send("Apply Single")
             try require(wait { menu.titles.contains { $0.contains("Embeddings skipped: Critical") } } &&
                         !stopped(survivor) && ready(chatPort), "Single switch bypassed pressure preflight")
             defaults.set(true, forKey: "combinedProfile")
@@ -1526,6 +1591,7 @@ struct MenuObservability {
         let chatGate = home.appending(path: "hold-chat-route")
         try Data().write(to: chatGate)
         try send("chat.gguf")
+        try send("Start Server")
         try require(wait { menu.titles.contains { $0.contains("/v1/chat/completions") && $0.contains("HTTP 503") } }
                     && !ready(chatPort) && item(api)?.isEnabled == false, "transient chat failure did not withhold readiness and copies")
         let original = pid(chatPort, "chat.gguf")!
@@ -1836,6 +1902,8 @@ struct MenuObservability {
         try require(ready(chatPort) && ready(embedPort) && !stopped(oldChat) && !stopped(oldEmbed),
                     "selection alone changed running pair")
         try send("chat.gguf")
+        try require(menu.confirmations == 0, "selection requested replacement")
+        try send("Apply Single")
         try require(wait { menu.confirmations == 1 } && !stopped(oldChat) && !stopped(oldEmbed),
                     "model switch bypassed confirmation or Cancel disturbed pair")
         menu.allowReplacement = true
@@ -1992,6 +2060,7 @@ struct MenuObservability {
         }
 
         try send(menu.makeMenu().items.first(where: { $0.title.hasPrefix("fixture.gguf (") }))
+        try send(item("Start Server"))
         try require(wait { owned(old) != nil && item(model)?.isEnabled == true }, "saved IPv4 launch did not become ready")
         let original = owned(old)!.runtime
         let originalArgs = try argv(original)
@@ -2158,6 +2227,7 @@ struct MenuObservability {
                     "external listener offered a managed log action")
         menu.externalFixture = nil
         try send(menu.makeMenu().items.first { $0.title.hasPrefix("chat.gguf (") }, "single model")
+        menu.startServer()
         try wait("single server not ready or initial fixture writes blocked") { menu.modelLoaded && marked("initial-written") }
         // Readiness is published before the startup details fetch completes.
         // Baseline request counts only after those results have been applied.
@@ -2332,6 +2402,7 @@ struct MenuObservability {
             menu.launchEnvironment.readBackendKey = { Data("fixture_only_Llama_Backend_0123456789".utf8) }
             let choice = menu.rendered!.items.first { $0.title.hasPrefix("fixture.gguf (") }!
             NSApplication.shared.sendAction(choice.action!, to: choice.target, from: choice)
+            menu.startServer()
             try wait("authenticated owned listener reporting loading") {
                 menu.ownedListener != nil && menu.measurements.contains("Gen: checking") &&
                     menu.titles.contains { $0.hasPrefix("This app  ") && $0.hasSuffix("backend authentication not verified") }
@@ -2357,7 +2428,7 @@ struct MenuObservability {
             guard menu.titles.contains("External (read-only)  PID: \(pid)  127.0.0.1:\(env["LLAMA_SERVER_PORT"]!) — ready"),
                   !menu.isRunning, !menu.modelLoaded, !item("Stop Server").isEnabled, !item("Restart Server").isEnabled,
                   !item("Unload Model").isEnabled, !item("Start Server").isEnabled,
-                  menu.rendered?.items.first(where: { $0.title.hasPrefix("fixture.gguf (") })?.isEnabled == false,
+                  menu.rendered?.items.first(where: { $0.title.hasPrefix("fixture.gguf (") })?.isEnabled == true,
                   menu.rendered?.item(withTitle: "Copy Embeddings Endpoint (/v1)") == nil,
                   menu.rendered?.item(withTitle: "Copy Embeddings Model ID") == nil else {
                 throw Failure(message: "verified external PID acquired managed launch/stop or role-copy controls: \(menu.titles)")
@@ -2487,6 +2558,7 @@ struct MenuObservability {
         defer { defaults.removePersistentDomain(forName: suite) }
         var copied: [String] = []
         let menu = FixtureMenu(preferences: defaults, clipboard: { copied.append($0) })
+        menu.readMacMemory = { .init(swap: 0, pressure: 1) }
         let savedPort = target.port == 23000 ? "23001" : "23000"
         try menu.settings.selectServerPort(savedPort, defaults: defaults)
         let tracking = RunLoop.Mode.eventTracking
@@ -2583,7 +2655,6 @@ struct MenuObservability {
             else { panel.sendEvent(event) }
         }
         guard var readout = controls(content, NSTextView.self).first,
-              var chat = controls(content, NSTextField.self).first(where: { $0.stringValue.hasPrefix("Web chat: ") }),
               let table = controls(content, NSTableView.self).first,
               let refreshServer = button("Refresh Server", in: content),
               let refreshChat = button("Refresh Chat", in: content),
@@ -2596,7 +2667,7 @@ struct MenuObservability {
             panel.isVisible && view.window === panel && !view.isHiddenOrHasHiddenAncestor && !view.visibleRect.isEmpty
         }
         func sameSurface(allowing modal: NSWindow? = nil) -> Bool {
-            [readout, chat, endpoint, model].allSatisfy(visible) && menu.webOpens == 0 &&
+            [readout, endpoint, model].allSatisfy(visible) && menu.webOpens == 0 &&
                 otherVisibleWindows.allSatisfy { $0 === panel || $0 === modal } &&
                 (panel === dropdown
                     ? popover.isShown && settingsWindow() == nil && [table, refreshServer, refreshChat, browser, settings].allSatisfy(visible)
@@ -2604,7 +2675,7 @@ struct MenuObservability {
         }
         func require(_ condition: Bool, _ reason: String) throws {
             if !condition {
-                throw Failure(message: "\(target) \(reason); \(menu.failure ?? ""); \(chat.stringValue)\n\(readout.string)")
+                throw Failure(message: "\(target) \(reason); \(menu.failure ?? ""); \n\(readout.string)")
             }
         }
         func cell(_ row: Int) -> NSTextField? {
@@ -2652,12 +2723,13 @@ struct MenuObservability {
         try require(sameSurface() && table.numberOfRows == 1 && panel.makeFirstResponder(table),
                     "primary panel, model table or focus missing")
         guard let originalCell = cell(0) else { throw Failure(message: "initial model row missing") }
-        try require(readout.string == "Stopped", "idle dropdown showed more than its stopped status")
+        try require(readout.string.components(separatedBy: "\n").first == "Stopped", "idle dropdown showed more than its stopped status")
         sendKey("\r", code: 36)
         try require(table.selectedRow == -1 && menu.modelLaunches == 0, "Return launched with no selected model")
         table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
         sendKey("\r", code: 36)
-        try require(menu.modelLaunches == 1, "Return did not dispatch exactly one model launch")
+        guard let start = button("Start Server", in: content), menu.modelLaunches == 0,
+              menu.selectedModel == "fixture.gguf", invoke(start) else { throw Failure(message: "selection or explicit start failed") }
         try require(wait { rate() > 0 } && sameSurface() && cell(0) === originalCell &&
                     originalCell.stringValue.hasSuffix(" ✓") && table.selectedRow == 0 && panel.firstResponder === table,
                     "owned model launch did not publish to the same focused table and readout")
@@ -2700,7 +2772,7 @@ struct MenuObservability {
                     wait(.default, 2) { menu.heldDetails != nil } &&
                     sameSurface() && menu.inventoryCalls == inventoryCount + 1 &&
                     panel.firstResponder === refreshChat && table.selectedRow == 1 &&
-                    chat.stringValue == "Web chat: \(target.directURL!.absoluteString) — server ready",
+                    readout.string.contains("Chat · Ready · \(target)"),
                     "Refresh Chat did not recheck the current address in place")
         try require(invoke(refreshChat) && invoke(refreshServer) &&
                     !wait(.default, 1) { menu.inventoryCalls != inventoryCount + 1 } &&
@@ -2714,7 +2786,7 @@ struct MenuObservability {
 
         let readyGate = URL(fileURLWithPath: env["READY_GATE"]!)
         try FileManager.default.removeItem(at: readyGate)
-        try require(invoke(refreshChat) && wait(.default, 2) { chat.stringValue.hasSuffix(" — loading") } &&
+        try require(invoke(refreshChat) && wait(.default, 2) { readout.string.contains("Chat · Starting · \(target)") } &&
                     sameSurface() && panel.firstResponder === refreshChat && table.selectedRow == 1 &&
                     !endpoint.isEnabled && !model.isEnabled,
                     "Refresh Chat did not render loading or withhold copies at the same address")
@@ -2737,16 +2809,19 @@ struct MenuObservability {
         guard let alternateCell = cell(0) else { throw Failure(message: "alternate model cell missing") }
         sendKey("\r", code: 36, repeatKey: true)
         try require(menu.modelLaunches == launches, "autorepeated Return dispatched a model launch")
-        for (index, key) in [("\r", UInt16(36)), ("\u{3}", UInt16(76))].enumerated() {
-            let owner = menu.ownedListener?.runtime
-            sendKey(key.0, code: key.1)
-            try require(menu.modelLaunches == launches + index + 1 &&
-                        wait { rate() > 0 && menu.currentModel == "alternate.gguf" && menu.ownedListener?.runtime != owner } &&
-                        sameSurface() && panel.firstResponder === table && table.selectedRow == 0 &&
-                        cell(0) === alternateCell && alternateCell.stringValue.hasSuffix(" ✓") &&
-                        cell(1) === refreshedCell && !refreshedCell.stringValue.hasSuffix(" ✓"),
-                        "switch or same-model launch did not retain the original surface, cells and selection")
+        let owner = menu.ownedListener?.runtime
+        sendKey("\r", code: 36)
+        sendKey("\u{3}", code: 76)
+        guard let apply = button("Apply Model", in: content), visible(apply), menu.modelLaunches == launches,
+              menu.selectedModel == "alternate.gguf", refreshedCell.stringValue.hasSuffix(" ✓"), invoke(apply) else {
+            throw Failure(message: "keyboard selection launched or lost Apply")
         }
+        try require(menu.modelLaunches == launches + 1 &&
+                    wait { rate() > 0 && menu.ownedListener?.runtime != owner } &&
+                    sameSurface() && panel.firstResponder === table && table.selectedRow == 0 &&
+                    cell(0) === alternateCell && alternateCell.stringValue.hasSuffix(" ✓") &&
+                    cell(1) === refreshedCell && !refreshedCell.stringValue.hasSuffix(" ✓"),
+                    "explicit switch did not retain surface, cells and selection")
         let clicked = table.rect(ofRow: 1)
         let point = table.convert(NSPoint(x: clicked.midX, y: clicked.midY), to: nil)
         func mouseEvent(_ type: NSEvent.EventType) -> NSEvent {
@@ -2754,12 +2829,10 @@ struct MenuObservability {
                                windowNumber: dropdown.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
         }
         table.mouseDown(with: mouseEvent(.leftMouseDown))
-        try require(menu.modelLaunches == launches + 2, "mouse-down launched before model click completed")
         table.mouseUp(with: mouseEvent(.leftMouseUp))
-        try require(menu.modelLaunches == launches + 3 &&
-                    wait { rate() > 0 && menu.currentModel == "fixture.gguf" } &&
-                    sameSurface() && table.selectedRow == 1 && panel.firstResponder === table,
-                    "model click did not launch on the same dropdown after keyboard launches (launches: \(menu.modelLaunches - launches), selected: \(table.selectedRow), hit: \(table.row(at: table.convert(point, from: nil))))")
+        try require(menu.modelLaunches == launches + 1 && menu.selectedModel == "fixture.gguf" &&
+                    alternateCell.stringValue.hasSuffix(" ✓") && sameSurface() && table.selectedRow == 1 &&
+                    panel.firstResponder === table, "model click launched or lost selection")
         print("PASS: \(target) Refresh Server rescanned; Refresh Chat rechecked without overlap; Tab, Up/Down, Return, keypad Enter and click worked on one dropdown")
 
         endpoint.performClick(nil)
@@ -2800,13 +2873,11 @@ struct MenuObservability {
               let more = controls(content, NSPopUpButton.self).first(where: { $0.accessibilityLabel() == "More Settings" }),
               let moreMenu = more.menu,
               let settingsReadout = controls(content, NSTextView.self).first,
-              let settingsChat = controls(content, NSTextField.self).first(where: { $0.stringValue.hasPrefix("Web chat: ") }),
               let settingsEndpoint = button("Copy API Endpoint (/v1)", in: content),
               let settingsModel = button("Copy Advertised Model ID", in: content) else {
             throw Failure(message: "explicit panel lost directly reachable settings or readout controls")
         }
         readout = settingsReadout
-        chat = settingsChat
         endpoint = settingsEndpoint
         model = settingsModel
         try require(visible(editHost) && visible(resetHost) && editHost.isEnabled && resetHost.isEnabled &&
@@ -2890,13 +2961,13 @@ struct MenuObservability {
                     "telemetry displaced focused settings or selection")
         let status = URL(fileURLWithPath: env["MENU_METRICS_STATUS"]!)
         try Data("503".utf8).write(to: status, options: .atomic)
-        guard wait(.default, 7, { readout.string.contains("Gen: stale") && !readout.string.contains("tok/s") }) else {
+        guard wait(.default, 7, { readout.string.contains("Metrics: stale") && !readout.string.contains("tok/s") }) else {
             throw Failure(message: "panel kept the previous live rate after HTTP 503: \(readout.string)")
         }
         try Data("404".utf8).write(to: status, options: .atomic)
         try Data(#"{"data":[{"id":"a"},{"id":"b"}]}"#.utf8)
             .write(to: URL(fileURLWithPath: env["MODELS_FILE"]!), options: .atomic)
-        guard wait(.default, 7, { readout.string.contains("Gen: not supported") && !model.isEnabled }),
+        guard wait(.default, 7, { readout.string.contains("Metrics: not supported") && !model.isEnabled }),
               sameSurface(), endpoint.isEnabled else {
             throw Failure(message: "panel did not show disabled metrics after HTTP 404: \(readout.string)")
         }

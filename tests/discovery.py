@@ -135,6 +135,12 @@ def owned_direct(hosts, port):
     return not any(results)
 
 
+if sys.argv[2:] == ['--selection-ui']:
+    with bound() as spare:
+        port = spare.getsockname()[1]
+    sys.exit(not owned_direct(('127.0.0.1',), port))
+
+
 if len(sys.argv) == 5 and sys.argv[2] == '--owned-direct':
     sys.exit(not owned_direct(('127.0.0.1', sys.argv[3]), int(sys.argv[4])))
 

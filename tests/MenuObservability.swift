@@ -1108,15 +1108,22 @@ struct MenuObservability {
                 }
                 table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
             }
-            let expected = name == "Single Server" ? ["Apply Single", "Stop Pair", "Stop Chat", "Stop Embeddings"] :
+            let enabled = name == "Single Server" ? ["Apply Single", "Stop Pair", "Stop Chat", "Stop Embeddings"] :
                 ["Start Pair", "Stop Pair", "Stop Chat", "Restart Chat", "Stop Embeddings", "Restart Embeddings"]
+            let disabled = name == "Single Server" ? ["Start Server", "Stop Server", "Restart Server", "Unload Model"] :
+                ["Start Chat", "Start Embeddings"]
             for view in [dropdownContent, content] {
                 view.layoutSubtreeIfNeeded()
-                for title in expected {
+                for title in enabled + disabled {
                     guard let control = views(view, NSButton.self).first(where: { $0.title == title }),
-                          control.isEnabled, !control.isHiddenOrHasHiddenAncestor,
-                          control.visibleRect.width >= control.intrinsicContentSize.width - 1,
-                          control.visibleRect.height > 0 else { throw Failure(message: "\(name): clipped or missing \(title)") }
+                          !control.isHiddenOrHasHiddenAncestor, !control.visibleRect.isEmpty,
+                          control.visibleRect.contains(control.bounds),
+                          control.bounds.width >= control.intrinsicContentSize.width - 1 else {
+                        throw Failure(message: "\(name): clipped or missing \(title)")
+                    }
+                    guard control.isEnabled == enabled.contains(title) else {
+                        throw Failure(message: "\(name): visible \(title) has wrong enabled state")
+                    }
                 }
             }
             try compactGeometry(dropdownReadout, popover, label: "live pair under \(name)",
@@ -1245,8 +1252,7 @@ struct MenuObservability {
         // Same listener, now on the configured endpoint. Selection must remain local.
         menu.launchEnvironment.env["LLAMA_SERVER_PORT"] = String(externalBind.port)
         menu.checkHealth()
-        guard wait({ menu.makeMenu().item(withTitle: "Start Server")?.isEnabled == false }),
-              let dropdownTable = views(singleContent, NSTableView.self).first,
+        guard let dropdownTable = views(singleContent, NSTableView.self).first,
               let settingsTable = views(content, NSTableView.self).first,
               let settings = views(singleContent, NSButton.self).first(where: { $0.title == "Settings & Inspection…" }),
               let context = views(content, NSSegmentedControl.self).first(where: { $0.accessibilityLabel() == "Context Size" })
@@ -1275,7 +1281,7 @@ struct MenuObservability {
         else { throw Failure(message: "dropdown selection or Models heading missing") }
         settings.performClick(nil)
         guard wait({ panel.isVisible && !singlePopover.isShown && settingsTable.selectedRow == 1 }),
-              context.isEnabled, visible(context), button("Start Server")?.isEnabled == false,
+              context.isEnabled, visible(context), button("Start Server")?.isEnabled == true,
               views(content, NSTextField.self).contains(where: { $0.stringValue == "Models" && visible($0) })
         else { throw Failure(message: "occupied handoff lost target or disabled tuning") }
         click(settingsTable, 0)
@@ -1609,9 +1615,13 @@ struct MenuObservability {
         defaults.set(embedding, forKey: "embeddingsModel")
         for (port, diagnostic) in [(chatPort, "different ports"), (env["COLLISION_PORT"]!, "occupied")] {
             defaults.set(port, forKey: "embeddingsPort")
+            menu.failure = nil
             menu.updateMenu()
             try send("Start Pair")
-            try require(wait { menu.titles.contains(where: { $0.contains(diagnostic) }) },
+            try require(wait {
+                diagnostic == "occupied" ? menu.failure?.contains(diagnostic) == true :
+                    menu.titles.contains(where: { $0.contains(diagnostic) })
+            },
                         "did not report pair preflight failure: \(diagnostic)")
             try require(!stopped(original) && ready(chatPort) && !stopped(env["COLLISION_PID"]!),
                         "pair preflight disturbed original chat or unrelated listener")
@@ -1731,11 +1741,12 @@ struct MenuObservability {
             try post(healthyPort, embeddings ? chatPath : embedPath, embeddings ? chatBody : embedBody, expected: 200)
             // Same-bind Restart requires the old child to still prove ownership
             // of the listener. With no socket, recover via explicit Stop/Start.
+            menu.failure = nil
             try send(embeddings ? "Restart Embeddings" : "Restart Chat")
-            try require(wait { menu.titles.contains {
-                $0.contains("\(role) · endpoint 127.0.0.1:\(failedPort)") &&
-                    $0.contains("could not be verified as an exclusive app-owned listener")
-            } } && !stopped(failedPID) && !stopped(healthyPID), "\(role) lost-listener Restart did not fail closed")
+            try require(wait {
+                menu.failure?.contains("\(role) · endpoint 127.0.0.1:\(failedPort)") == true &&
+                    menu.failure?.contains("could not be verified as an exclusive app-owned listener") == true
+            } && !stopped(failedPID) && !stopped(healthyPID), "\(role) lost-listener Restart did not fail closed")
             try send(embeddings ? "Stop Embeddings" : "Stop Chat")
             let start = embeddings ? "Start Embeddings" : "Start Chat"
             try require(wait { stopped(failedPID) && item(start)?.isEnabled == true }, "\(role) Stop did not reap child")
@@ -1816,9 +1827,13 @@ struct MenuObservability {
             menu.launchEnvironment.env["LLAMA_SERVER_PORT"] = primaryPort
             menu.launchEnvironment.env["LLAMA_SERVER_HOST"] = host
             defaults.set(secondaryPort, forKey: "embeddingsPort")
+            menu.failure = nil
             menu.updateMenu()
             try send("Restart Embeddings")
-            try require(wait { menu.titles.contains(where: { $0.contains(diagnostic) }) } &&
+            try require(wait {
+                diagnostic == "occupied" ? menu.failure?.contains(diagnostic) == true :
+                    menu.titles.contains(where: { $0.contains(diagnostic) })
+            } &&
                         ready(chatPort) && ready(embedPort) && pid(chatPort, "chat.gguf") == thirdChat &&
                         pid(embedPort, embedding) == thirdEmbed && !stopped(thirdChat) && !stopped(thirdEmbed),
                         "individual restart failed to guard \(diagnostic) or disturbed a running child")
@@ -1943,7 +1958,7 @@ struct MenuObservability {
         print("PASS: stolen wait revoked authority without claiming a verified exit")
     }
 
-    @MainActor private static func runHostPort(_ env: [String: String]) throws {
+    @MainActor private static func runHostPort(_ env: [String: String], lifecycleUI: Bool = false) throws {
         let suite = "llama-menu-host-port.\(UUID())"
         let defaults = UserDefaults(suiteName: suite)!
         let home = URL(fileURLWithPath: env["HOST_PORT_FIXTURE"]!, isDirectory: true)
@@ -2059,6 +2074,288 @@ struct MenuObservability {
                                 in: panel, rejection: rejection)
         }
 
+        if lifecycleUI {
+            guard let status = menu.statusItem.button, let parent = status.superview else {
+                throw Failure(message: "no status button anchor")
+            }
+            let frame = status.frame
+            let anchor = NSPanel(contentRect: NSRect(x: 80, y: 560, width: 60, height: 36),
+                                 styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            status.removeFromSuperview()
+            status.frame.origin = .zero
+            anchor.contentView?.addSubview(status)
+            anchor.orderFront(nil)
+            defer {
+                anchor.close()
+                status.removeFromSuperview()
+                status.frame = frame
+                parent.addSubview(status)
+            }
+            var shown: NSPopover?
+            let observer = NotificationCenter.default.addObserver(forName: NSPopover.didShowNotification,
+                                                                  object: nil, queue: nil) { notification in
+                MainActor.assumeIsolated { shown = notification.object as? NSPopover }
+            }
+            defer { NotificationCenter.default.removeObserver(observer) }
+            func dropdown() throws -> NSView {
+                if shown?.isShown != true { status.performClick(nil) }
+                guard wait({ shown?.isShown == true }), let view = shown?.contentViewController?.view else {
+                    throw Failure(message: "no rendered dropdown")
+                }
+                return view
+            }
+            defer { shown?.close() }
+            func descendants<T: NSView>(_ view: NSView, _ type: T.Type) -> [T] {
+                (view as? T).map { [$0] } ?? view.subviews.flatMap { descendants($0, type) }
+            }
+            func visibleButton(_ title: String, in view: NSView) -> NSButton? {
+                view.layoutSubtreeIfNeeded()
+                return button(title, in: view).flatMap { b in
+                    b.window?.isVisible == true && b.visibleRect.contains(b.bounds) &&
+                        b.bounds.width >= b.intrinsicContentSize.width - 1 ? b : nil
+                }
+            }
+            func expect(_ title: String, enabled: Bool, in view: NSView, _ surface: String) throws {
+                guard let control = visibleButton(title, in: view) else {
+                    throw Failure(message: "\(surface): \(title) missing, hidden or clipped")
+                }
+                try require(control.isEnabled == enabled, "\(surface): visible \(title) should be \(enabled ? "enabled" : "disabled")")
+            }
+            var failures: [String] = []
+            @discardableResult
+            func click(_ title: String, in view: NSView, _ surface: String) -> Bool {
+                let control = visibleButton(title, in: view)
+                guard let control, control.isEnabled else {
+                    let failure = "\(surface): \(title) \(control == nil ? "missing from visible controls" : "visible but disabled")"
+                    print("CONTROL FAILURE: \(failure)")
+                    failures.append(failure)
+                    return false
+                }
+                control.performClick(nil)
+                return true
+            }
+            func select(_ file: String, in view: NSView) throws {
+                guard let table = descendants(view, NSTableView.self).first,
+                      !table.isHiddenOrHasHiddenAncestor, !table.visibleRect.isEmpty,
+                      let row = (0..<table.numberOfRows).first(where: {
+                          (table.view(atColumn: 0, row: $0, makeIfNecessary: true) as? NSTextField)?
+                              .stringValue.hasPrefix("\(file) (") == true
+                      }) else { throw Failure(message: "no rendered model row for \(file)") }
+                table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                try require(menu.selectedModel == file, "selection did not reach the tuning target")
+            }
+
+            func assertNoOccupied(_ view: NSView, _ surface: String) throws {
+                try require(descendants(view, NSTextView.self).first?.string.localizedCaseInsensitiveContains("occupied") == false,
+                            "\(surface) rendered a persistent occupied status")
+            }
+            func changeSetting<T: NSControl>(_ type: T.Type, _ label: String, change: (T) -> Void) throws {
+                guard panel.isVisible, let control = descendants(content, type).first(where: {
+                    $0.accessibilityLabel() == label && !$0.isHiddenOrHasHiddenAncestor && !$0.visibleRect.isEmpty
+                }), control.isEnabled, let action = control.action else {
+                    throw Failure(message: "no visible enabled \(label) in Settings")
+                }
+                change(control)
+                try require(app.sendAction(action, to: control.target, from: control), "\(label) did not dispatch")
+            }
+            func choose(_ label: String, _ value: String) throws {
+                try changeSetting(NSPopUpButton.self, label) { $0.selectItem(withTitle: value) }
+            }
+            func stopSingle(in view: NSView, _ surface: String, _ bind: Bind) throws {
+                guard let prior = owned(bind)?.runtime else { throw Failure(message: "\(surface): no ready child to stop") }
+                try require(click("Stop Server", in: view, surface) && wait { !menu.isRunning } &&
+                            RuntimeID.readLive(prior.pid) == nil, "\(surface) did not reap the exact child")
+            }
+
+            let compact = try dropdown()
+            try select("fixture.gguf", in: compact)
+            try changeSetting(NSSegmentedControl.self, "Context Size") { control in
+                control.selectedSegment = (0..<control.segmentCount).first { control.label(forSegment: $0) == "4K" }!
+            }
+            try require(!menu.isRunning && (try launches()).isEmpty, "selection or tuning launched a child")
+            for (surface, view) in [("Dropdown", compact), ("Settings", content)] {
+                try expect("Start Server", enabled: true, in: view, surface)
+                for title in ["Stop Server", "Restart Server", "Unload Model"] {
+                    try expect(title, enabled: false, in: view, surface)
+                }
+            }
+            try require(click("Start Server", in: compact, "Dropdown") && wait { owned(old) != nil },
+                        "initial visible Start did not become ready")
+            let tuned = try argv(owned(old)!.runtime)
+            try require(tuned.firstIndex(of: "--ctx-size").map { tuned[$0 + 1] } == "4096", "Start ignored saved context")
+            for (surface, view) in [("Dropdown", compact), ("Settings", content)] {
+                let prior = owned(old)!.runtime
+                let file = (try argv(prior))[1].hasSuffix("/fixture.gguf") ? "alternate.gguf" : "fixture.gguf"
+                let spawns = try launches()
+                try select(file, in: view)
+                try require(owned(old)?.runtime == prior && (try launches()) == spawns, "\(surface) selection replaced the child")
+                try expect("Start Server", enabled: false, in: view, surface)
+                for title in ["Stop Server", "Restart Server", "Unload Model", "Apply Model"] {
+                    try expect(title, enabled: true, in: view, surface)
+                }
+                // Exercise both distinct actions across the two surfaces.
+                let action = surface == "Dropdown" ? "Apply Model" : "Restart Server"
+                try require(click(action, in: view, surface) &&
+                            wait { owned(old).map { $0.runtime != prior } ?? false } &&
+                            RuntimeID.readLive(prior.pid) == nil &&
+                            (try argv(owned(old)!.runtime))[1] == home.appending(path: file).path,
+                            "\(surface) \(action) failed to apply the selected model")
+            }
+            // Simulate an address that was assigned when saved but is now gone.
+            // Never bind or probe the non-loopback address in this fixture.
+            let unavailable = "192.0.2.1"
+            let nativeAvailability = menu.launchEnvironment.bindAddressAvailability
+            menu.launchEnvironment.bindAddressAvailability = {
+                $0.text == unavailable ? .assigned : nativeAvailability($0)
+            }
+            shown?.close()
+            try edit("Server Host", old.host, unavailable)
+            menu.launchEnvironment.bindAddressAvailability = {
+                $0.text == unavailable ? .unassigned : nativeAvailability($0)
+            }
+            let prior = owned(old)!.runtime, configuredSpawns = try launches()
+            let disconnected = try dropdown()
+            for (surface, view) in [("Dropdown", disconnected), ("Settings", content)] {
+                menu.failure = nil
+                try require(click("Restart Server", in: view, surface) &&
+                            wait { menu.failure?.contains("not assigned to an active local interface") == true &&
+                                menu.failure?.contains("Choose an assigned Server Host in Settings & Inspection") == true } &&
+                            owned(old)?.runtime == prior && (try launches()) == configuredSpawns,
+                            "\(surface) lost saved host check or stopped the existing server")
+            }
+            try stopSingle(in: content, "Settings", old)
+            for (surface, view) in [("Dropdown", disconnected), ("Settings", content)] {
+                menu.failure = nil
+                try require(click("Start Server", in: view, surface) &&
+                            wait { menu.failure?.contains("not assigned to an active local interface") == true &&
+                                menu.failure?.contains("Choose an assigned Server Host in Settings & Inspection") == true } &&
+                            !menu.isRunning && (try launches()) == configuredSpawns, "\(surface) Start accepted a vanished address")
+            }
+            shown?.close()
+            try edit("Server Host", unavailable, old.host)
+            menu.launchEnvironment.bindAddressAvailability = nativeAvailability
+
+            var saved = old
+            for (surface, bind) in [("Dropdown", early), ("Settings", late)] {
+                let initialView = surface == "Dropdown" ? try dropdown() : content
+                try require(click("Start Server", in: initialView, surface) && wait { owned(saved) != nil },
+                            "\(surface) could not start on the saved endpoint")
+                let retained = owned(saved)!.runtime
+                shown?.close()
+                let outside = try sentinel(bind)
+                beforeStop = outside
+                let runtime = RuntimeID.readLive(outside.processIdentifier)!
+                try require(try health(bind) == .ready, "busy fixture not listening")
+                try edit("Server Port", String(saved.port), String(bind.port))
+                let view = surface == "Dropdown" ? try dropdown() : content
+                let beforeRestart = try launches()
+                menu.failure = nil
+                try require(click("Restart Server", in: view, surface) &&
+                            wait { menu.failure?.contains("Endpoint \(bind) is occupied") == true &&
+                                menu.failure?.contains("a free Server Port") == true } &&
+                            owned(saved)?.runtime == retained && (try launches()) == beforeRestart &&
+                            RuntimeID.readLive(runtime.pid) == runtime && (try health(bind)) == .ready,
+                            "\(surface) busy Restart did not retain both listeners")
+                try stopSingle(in: view, surface, saved)
+                saved = bind
+                menu.externalFixture = (.init(runtime: runtime, destination: bind,
+                                              sockets: [.init(bind: bind, generation: 1)]), .success(Metrics()))
+                menu.checkHealth()
+                try require(wait {
+                    descendants(view, NSTextView.self).first?.string.contains(bind.description) == true
+                }, "\(surface) did not publish the external observation")
+                try assertNoOccupied(view, surface)
+                let beforeBusy = try launches()
+                menu.failure = nil
+                try require(click("Start Server", in: view, surface) &&
+                            wait { menu.failure?.contains("Endpoint \(bind) is occupied") == true &&
+                                menu.failure?.contains("a free Server Port") == true } &&
+                            !menu.isRunning && RuntimeID.readLive(runtime.pid) == runtime &&
+                            (try health(bind)) == .ready && (try launches()) == beforeBusy,
+                            "\(surface) busy Start did not protect the unrelated listener")
+                try assertNoOccupied(view, surface)
+                stopSentinel(outside)
+                // Leave the old inventory injected, and do not press Refresh.
+                try require(click("Start Server", in: view, surface) && wait { owned(bind) != nil } &&
+                            (try health(bind)) == .ready, "\(surface) Start did not recover the freed port")
+                menu.externalFixture = nil
+                try stopSingle(in: view, surface, bind)
+                try require(try health(bind) == .failed(.refused), "\(surface) Stop left a listener")
+            }
+            try require(failures.isEmpty, failures.joined(separator: "; "))
+            print("PASS: visible dropdown and Settings Start/Restart/Stop, save-only selection and context, vanished saved host, busy Restart and Start, and retry without refresh")
+
+            let embedding = "nomic-embed-text-v1.5.Q4_K_M.gguf"
+            try edit("Server Port", String(saved.port), String(old.port))
+            func readyRuntime(copyTitle: String, port: UInt16) -> RuntimeID? {
+                guard item(copyTitle)?.isEnabled == true, let files = try? launches() else { return nil }
+                for file in files {
+                    if let pid = pid_t(file.dropLast(".argv".count)), let id = RuntimeID.readLive(pid),
+                       let args = try? argv(id), args[5] == String(port) {
+                        return id
+                    }
+                }
+                return nil
+            }
+            func chatRuntime() -> RuntimeID? { readyRuntime(copyTitle: api, port: old.port) }
+            func embedRuntime() -> RuntimeID? { readyRuntime(copyTitle: "Copy Embeddings Endpoint (/v1)", port: late.port) }
+            for surface in ["Dropdown", "Settings"] {
+                try choose("Server Profile", "Chat + Embeddings")
+                try edit("Embeddings Port", defaults.string(forKey: "embeddingsPort") ?? "8081", String(late.port))
+                try choose("Chat Model", "fixture.gguf")
+                try choose("Embeddings Model", embedding)
+                let view = surface == "Dropdown" ? try dropdown() : content
+                for role in ["Chat", "Embeddings"] {
+                    try expect("Start \(role)", enabled: true, in: view, surface)
+                    try expect("Stop \(role)", enabled: false, in: view, surface)
+                    try expect("Restart \(role)", enabled: false, in: view, surface)
+                }
+                try require(click("Start Chat", in: view, surface) && wait { chatRuntime() != nil } &&
+                            click("Start Embeddings", in: view, surface) && wait { embedRuntime() != nil },
+                            "\(surface) did not start both role controls")
+                for (role, identity) in [("Chat", chatRuntime), ("Embeddings", embedRuntime)] {
+                    try expect("Start \(role)", enabled: false, in: view, surface)
+                    try expect("Stop \(role)", enabled: true, in: view, surface)
+                    try expect("Restart \(role)", enabled: true, in: view, surface)
+                    guard let original = identity() else { throw Failure(message: "\(surface): \(role) not ready") }
+                    try require(click("Restart \(role)", in: view, surface) &&
+                                wait { identity().map { $0 != original } ?? false } &&
+                                RuntimeID.readLive(original.pid) == nil,
+                                "\(surface) did not restart \(role)")
+                    let replacement = identity()!
+                    try require(click("Stop \(role)", in: view, surface) &&
+                                wait { RuntimeID.readLive(replacement.pid) == nil && item("Start \(role)")?.isEnabled == true } &&
+                                click("Start \(role)", in: view, surface) && wait { identity() != nil },
+                                "\(surface) did not stop and then start \(role)")
+                }
+                guard let chat = chatRuntime(), let embed = embedRuntime() else {
+                    throw Failure(message: "\(surface): pair was not ready to replace")
+                }
+                let confirmations = menu.confirmations
+                try choose("Server Profile", "Single Server")
+                let singleView = surface == "Dropdown" ? try dropdown() : content
+                try select("alternate.gguf", in: singleView)
+                try require(chatRuntime() == chat && embedRuntime() == embed && menu.confirmations == confirmations,
+                            "\(surface) profile or model selection touched the pair")
+                menu.allowReplacement = false
+                try expect("Restart Server", enabled: false, in: singleView, surface)
+                try require(click("Apply Single", in: singleView, surface) &&
+                            wait { menu.confirmations == confirmations + 1 } &&
+                            chatRuntime() == chat && embedRuntime() == embed,
+                            "\(surface) Cancel changed the pair")
+                menu.allowReplacement = true
+                try require(click("Apply Single", in: singleView, surface) &&
+                            wait { owned(old).map { $0.runtime != chat } ?? false } &&
+                            RuntimeID.readLive(chat.pid) == nil && RuntimeID.readLive(embed.pid) == nil &&
+                            (try argv(owned(old)!.runtime))[1] == home.appending(path: "alternate.gguf").path &&
+                            (try health(late)) == .failed(.refused), "\(surface) failed to replace the exact pair with Single")
+                try stopSingle(in: singleView, surface, old)
+                shown?.close()
+            }
+            print("PASS: visible Chat and Embeddings Start/Stop/Restart plus pair→Single Cancel and confirm in both surfaces")
+            return
+        }
+
         try send(menu.makeMenu().items.first(where: { $0.title.hasPrefix("fixture.gguf (") }))
         try send(item("Start Server"))
         try require(wait { owned(old) != nil && item(model)?.isEnabled == true }, "saved IPv4 launch did not become ready")
@@ -2116,15 +2413,13 @@ struct MenuObservability {
 
         stopSentinel(afterStop)
         try require(!afterStop!.isRunning && (try health(late)) == .failed(.refused), "late sentinel did not release the port")
-        try send(item("Refresh Server"))
-        try require(wait { item("Start Server")?.isEnabled == true }, "refresh did not clear the released conflict")
         try send(item("Start Server"))
         try require(wait { owned(late) != nil && item(model)?.isEnabled == true }, "explicit Start did not recover the freed port")
         let recovered = owned(late)!.runtime
         try require(recovered != original && (try health(late)) == .ready && beforeStop!.isRunning &&
                     (try health(early)) == .ready, "recovery did not serve or disturbed the remaining sentinel")
         try copy("http://127.0.0.1:\(late.port)/v1")
-        print("PASS: explicit Refresh Server and Start Server recovered the freed IPv4 endpoint")
+        print("PASS: explicit Start Server recovered the freed IPv4 endpoint without refresh")
 
         let prior = GUISettings.load(from: defaults).serverHost
         try edit("Server Host", "127.0.0.1", "not-an-ip", rejection: "numeric unicast IP")
@@ -2336,7 +2631,10 @@ struct MenuObservability {
     @MainActor static func run() throws {
         let env = ProcessInfo.processInfo.environment
         if CommandLine.arguments[1] == "direct" { try runDirect(env); return }
-        if CommandLine.arguments[1] == "host-port" { try runHostPort(env); return }
+        if ["host-port", "lifecycle-ui"].contains(CommandLine.arguments[1]) {
+            try runHostPort(env, lifecycleUI: CommandLine.arguments[1] == "lifecycle-ui")
+            return
+        }
         if CommandLine.arguments[1] == "server-logs" { try runServerLogs(env); return }
         if CommandLine.arguments[1] == "profile-ui" { try runProfileUI(env); return }
         if CommandLine.arguments[1] == "server-memory" { try runProfileUI(env, memory: true); return }
@@ -2812,10 +3110,12 @@ struct MenuObservability {
         let owner = menu.ownedListener?.runtime
         sendKey("\r", code: 36)
         sendKey("\u{3}", code: 76)
-        guard let apply = button("Apply Model", in: content), visible(apply), menu.modelLaunches == launches,
-              menu.selectedModel == "alternate.gguf", refreshedCell.stringValue.hasSuffix(" ✓"), invoke(apply) else {
-            throw Failure(message: "keyboard selection launched or lost Apply")
+        guard let restart = button("Restart Server", in: content), visible(restart), restart.isEnabled,
+              let apply = button("Apply Model", in: content), visible(apply), apply.isEnabled,
+              menu.modelLaunches == launches, menu.selectedModel == "alternate.gguf", refreshedCell.stringValue.hasSuffix(" ✓") else {
+            throw Failure(message: "keyboard selection launched or lost Apply Model or Restart Server")
         }
+        apply.performClick(nil)
         try require(menu.modelLaunches == launches + 1 &&
                     wait { rate() > 0 && menu.ownedListener?.runtime != owner } &&
                     sameSurface() && panel.firstResponder === table && table.selectedRow == 0 &&

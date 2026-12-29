@@ -149,10 +149,13 @@ if sys.argv[2:] == ['--menu-only']:
     sys.exit(not menu_observability())
 
 
-def host_port_fixture():
-    home = root / 'host-port'
+def host_port_fixture(mode='host-port'):
+    home = root / mode
     home.mkdir(mode=0o700)
     (home / 'fixture.gguf').touch()
+    if mode == 'lifecycle-ui':
+        (home / 'alternate.gguf').touch()
+        (home / 'nomic-embed-text-v1.5.Q4_K_M.gguf').touch()
     # Hold all assignments simultaneously, including the IPv4 side of the
     # IPv6 port, so the negative probe has a distinct, unused destination.
     with bound() as old, bound() as early, bound() as late, bound() as spare:
@@ -164,11 +167,11 @@ def host_port_fixture():
                    LLAMA_SERVER_BIN=str(root / 'llama-server'), HOST_PORT_FIXTURE=str(home),
                    SENTINEL_BIN=str(other))
     fixture.update(zip(('OLD_PORT', 'EARLY_PORT', 'LATE_PORT', 'V6_PORT'), map(str, ports)))
-    return subprocess.run([root / 'menu-observability', 'host-port'], env=fixture, timeout=40).returncode
+    return subprocess.run([root / 'menu-observability', mode], env=fixture, timeout=55).returncode
 
 
-if sys.argv[2:] == ['--host-port']:
-    sys.exit(host_port_fixture())
+if sys.argv[2:] in (['--host-port'], ['--lifecycle-ui']):
+    sys.exit(host_port_fixture(sys.argv[2][2:]))
 
 
 def check_refresh_trace(stderr, enabled):
@@ -535,5 +538,5 @@ with bound() as responder:
 
 menu_result = menu_observability()
 profile_results = [profile_fixture(mode) for mode in ('wrong-role', 'profile', 'profile-ui', 'server-memory')]
-host_port_result = host_port_fixture()
-sys.exit(not (menu_result and mapped_result.wasSuccessful() and not any(profile_results) and not host_port_result))
+host_port_results = [host_port_fixture(mode) for mode in ('host-port', 'lifecycle-ui')]
+sys.exit(not (menu_result and mapped_result.wasSuccessful() and not any(profile_results + host_port_results)))

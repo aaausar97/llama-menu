@@ -43,7 +43,7 @@ For two independent listeners:
 2. Leave **Server Host** at `127.0.0.1` for local or SSH-forwarded use. Both launches use this host. **Chat Port** defaults to `11434`; **Embeddings Port** defaults to `8081`. Use two different free ports. Each port has its own Edit and Reset actions. Reset restores just that port’s default. Existing explicit values are kept on upgrade and when you reopen settings. **Chat Port** is the same saved primary setting called **Server Port** in Single Server. `LLAMA_SERVER_PORT`, if set, still overrides the primary port only. **Chat + Embeddings** requires generated arguments; if you have Custom Flags, choose **More Settings → Clear Custom Flags** or keep **Single Server**.
 3. Choose **Start Pair**. The app verifies both launch plans and checks the exact addresses before replacing any owned child. Both children start without waiting for the other model to load. A verified, unchanged child is kept. Saved settings do not change the live listener or the copy address until applied. **Start** or **Restart** for either role checks only that role’s model and listener; the configured ports must still differ. Use **Start Pair** to change the shared host while both roles are running. **Stop Pair** stops both app-owned children, or the remaining child if one has already exited. **Stop Chat** and **Stop Embeddings** affect only the named role.
 
-Selecting **Single Server** leaves running roles visible and controllable. Choose **Apply Single** or a model to replace them. **Cancel** keeps the pair running; **Stop and Replace** waits for both exits before launching one server. If either stop fails, check the role’s status. No replacement starts on a failed stop.
+Selecting **Single Server** leaves running roles visible and controllable. Select a model, then choose **Apply Single** to replace the running pair. **Cancel** keeps the pair running; **Stop and Replace** waits for both exits before launching one server. If either stop fails, check the role’s status. No replacement starts on a failed stop.
 4. Wait for each role to show **ready**. Owned readiness requires one bounded request to that role’s real API using the exact returned model ID, after listener ownership and any configured authentication are verified. A valid assistant reply can contain an empty string if the one-token chat probe stops immediately. **Refresh Server** and **Refresh Chat** can retry transient probe failures. Periodic polls do not retry failed probes, and neither kind of refresh reruns a successful probe on the same listener. Wrong-role responses leave a role/path error instead of a ready label. **Open Web Chat** does not use an embeddings-only launch.
 5. Copy **Copy API Endpoint (/v1)** and **Copy Advertised Model ID** for Chat. Copy **Copy Embeddings Endpoint (/v1)** and **Copy Embeddings Model ID** for Embeddings. Use the four live values, not saved port numbers or guessed filenames. The dropdown shows both active roles; **Settings & Inspection** shows separate metrics, stale/disabled states, and independent controls. The app never adopts or stops an outside listener. Its generated idle sleep tracks requests inside llama.cpp, not generation token counts, so embedding traffic does not look idle just because it generates no tokens.
 
@@ -204,7 +204,7 @@ Checks don't overlap. Missing measurements are not zero. An unrelated Prometheus
 
 ### Settings & Inspection
 
-Click the menu bar icon to open the dropdown. Refresh the server or chat readiness and switch models without closing it. Only **Open Web Chat** opens your browser. Use Up/Down to select a model. Tab to **Start Server** or **Apply Model**, then press Space. Click away, click the icon again, or press Escape to dismiss the dropdown. **Quit** exits the app and stops its managed server.
+Click the menu bar icon to open the dropdown. Refresh the server or chat readiness and switch models without closing it. Only **Open Web Chat** opens your browser. Use Up/Down to select a model, then Tab to an enabled action and press Space. **Start Server**, **Stop Server**, and **Restart Server** stay visible in both views even when unavailable. Click away, click the icon again, or press Escape to dismiss the dropdown. **Quit** exits the app and stops its managed server.
 
 Choose **Settings & Inspection…** to close the dropdown and open the settings window. Host and Port each have **Edit** and **Reset** buttons, with model tuning directly below them. Memory, priority, flash attention, speculative decoding, sampling, Custom Flags and Reset to Defaults are under **More Settings**.
 
@@ -214,7 +214,7 @@ Choose **Settings & Inspection…** to close the dropdown and open the settings 
 - **Batch Size** — pick 512, 1024, 2048 (default), or 4096 for the selected model.
 - **Parallel Slots** — keep **Automatic (native)** for llama-server defaults, or save an explicit 1, 2, or 4 slots for the selected model. Total context is shared across active slots.
 - **Workload Presets** — save a complete tuning snapshot per selected model (Single Request or Concurrent Requests), then override Context/KV/Batch/Parallel individually. **Revert Model Tuning to Fallback** removes only the selected model profile.
-- Model tuning edits are **save-only**. They never stop/restart the server, change endpoint/auth/tools/exposure/custom flags, or mutate the running child. They apply on the next explicit generated **Start Server**, **Apply Model** or **Restart Server**.
+- Model tuning edits are **save-only**. They never stop/restart the server, change endpoint/auth/tools/exposure/custom flags, or mutate the running child. They apply on the next explicit generated **Start Server**, **Apply Model**, or **Restart Server**.
 - The highlighted row is the tuning target in both views, even on an occupied port. The checkmark identifies the ready managed model. Clicks, arrows and Return in the list never launch. Custom Flags supply their own model and disable generated tuning until cleared.
 - **Memory Lock** — toggle --mlock on/off (OFF by default)
 - **High Priority** — toggle --prio 2 on/off (OFF by default)
@@ -236,7 +236,7 @@ Choose **Settings & Inspection…** to close the dropdown and open the settings 
 1. In **Settings & Inspection**, choose **Edit** next to **Server Host**. Keep `127.0.0.1` for local-only access, or enter one IP assigned to an active interface on this Mac. For example, enter `100.115.189.67` only if that exact IP is assigned locally. Enter IPv6 without brackets. DNS names, wildcards, multicast, broadcast, mapped IPv4 and scoped or link-local IPv6 are not accepted.
 2. Choose **Edit** next to **Server Port** and enter an unused TCP port (`1`–`65535`, ASCII digits). The default is `11434`. Each row has its own **Reset** button; **More Settings → Reset to Defaults** clears both.
 
-Saving leaves the running server and copy address unchanged. Select a model and use **Start Server** if stopped, or choose **Restart Server** to apply the saved address and port. Switching models while running keeps the previously applied Host/Port preferences. If the new address is unavailable or its port is occupied (including by a wildcard listener), the app normally refuses before stopping the current server. If it has to reuse its own socket, it checks ownership before stopping and checks for conflicts again after the child exits.
+Saving leaves the running server and copy address unchanged. Select a model and use **Start Server** if stopped, **Apply Model** to switch models without changing the running endpoint, or **Restart Server** to load the selected model and apply saved Host and Port. If the preflight finds that the address is unavailable or its port is occupied (including by a wildcard listener), the app refuses before stopping the current server. The alert tells you where to choose an assigned Host or a free Port. The app rechecks after a managed child exits and never stops an outside listener. After resolving a conflict, retry directly; no refresh is required.
 
 **Binding is not authentication; HTTP is not TLS.** Only use a non-loopback address on a network you trust and restrict access separately. Selecting a Host doesn't configure Tailscale, HTTPS, or access policy.
 
@@ -263,9 +263,9 @@ Optional authentication is configured separately. With the [Keychain opt-in](#na
 
 ### Server Control
 - **Start Server** — loads the selected model and starts serving
-- **Apply Model** — replaces the running model with the selection, keeping the active Host and Port preferences
 - **Stop Server** — asks this app’s server to exit
-- **Restart Server** — applies pending Host and Port settings and reloads the model
+- **Restart Server** — loads the selected model and applies pending Host and Port settings
+- **Apply Model** — switches to a different model while keeping the active Host and Port
 - **Unload Model** — stops server, frees model RAM
 
 ### Other
@@ -482,6 +482,8 @@ Set `TMPDIR` to a physical, existing scratch parent before running checks. The n
 `bash tests/discovery.sh --menu-only` runs the headless AppKit fixtures with an authenticated GUI launch and a separate read-only CLI launch. They use fake loopback servers, an injected test key, isolated preferences and a recording copy sink, not a live model, Keychain or the system clipboard. `bash tests/discovery.sh --owned-direct <assigned-IPv4>` requires an explicit IPv4 assigned to this Mac. It exercises the attached dropdown and explicit settings window with exact-bound fixtures on loopback and that IPv4. It uses programmatic AppKit actions and responder events, including a simulated event-tracking run-loop mode. Both fixtures are local; they do not post desktop input, open a browser, or demonstrate traffic from a second Mac.
 
 `bash tests/discovery.sh` also runs focused local fixtures. For example, run it with `--wrong-role`, `--profile`, or `--profile-ui` for single-server role verification, two-child ownership and collisions (including explicit refresh after role HTTP 503s), or settings and copy behavior. The settings fixture checks exact default launch arguments and copies with socket-free children and injected listener/probe results. It then uses real loopback sockets on dynamically assigned override ports to check authenticated readiness, copies and metrics. It does not bind or connect to the default ports. `bash tests/auth-launch.sh` checks that a loading local child survives the CLI startup wait and that explicit status verifies and caches its role on the same listener, alongside authenticated launch refusals.
+
+`bash tests/discovery.sh --lifecycle-ui` checks fully visible, enabled AppKit lifecycle buttons in the dropdown and Settings using real loopback fixture children. It covers save-only tuning, a saved host that becomes unassigned (simulated), busy-port refusal and retry without refresh, and confirmed replacement of a pair with a single server.
 
 `bash tests/discovery.sh --server-memory` exercises the dropdown with owned loopback fixtures and controlled memory readings. It checks that Warning advice is visible without scrolling and clears at Normal with swap unchanged, in the same open dropdown for both one and two servers. It does not induce memory pressure or assume the host's swap usage. The full discovery suite also runs it.
 

@@ -271,8 +271,8 @@ struct MenuTests {
             menu.rendered?.item(withTitle: "Advanced Settings")?.submenu?.items
                 .first(where: { $0.title.hasPrefix("Server Port:") })?.submenu
         }
-        func respond(_ result: Health) {
-            require(menu.healthRequests.count == 1, "missing or stacked port fixture probe")
+        func respond(_ result: Health, line: UInt = #line) {
+            require(menu.healthRequests.count == 1, "missing or stacked port fixture probe at line \(line)")
             menu.healthRequests.removeFirst().resume(returning: result)
         }
         func sample(_ rate: Double) {
@@ -376,8 +376,8 @@ struct MenuTests {
         assigned.remove(target.host)
         menu.updateMenu()
         require(advanced("Next launch unavailable: Server Host: \(target.host) is not assigned to an active local interface.") != nil &&
-                menu.rendered?.item(withTitle: "Restart Server")?.isEnabled == false, "unavailable saved host appeared launchable")
-        menu.restartServer()
+                menu.rendered?.item(withTitle: "Restart Server")?.isEnabled == true, "saved host preflight did not remain actionable")
+        invoke(menu.rendered!.item(withTitle: "Restart Server")!)
         require(menu.alert.contains("not assigned") && menu.healthRequests.isEmpty &&
                 RuntimeID.readLive(original.pid) == original && history() == before, "unavailable target stopped the child")
         copy("http://127.0.0.1:11434/v1")
@@ -440,9 +440,10 @@ struct MenuTests {
                 menu.rendered?.item(withTitle: api)?.isEnabled == false,
                 "idle fallback did not use saved port or made an unverified port copyable")
         invoke(menu.rendered!.item(withTitle: "Refresh Server")!)
+        let refreshing = menu.rendered
         respond(.ready)
-        require(menu.title.contains("127.0.0.1:8001") && menu.inventoryTarget == loopback,
-                "refreshed fallback health did not use saved port")
+        require(menu.rendered !== refreshing && menu.title.contains("Stopped") && menu.inventoryTarget == loopback,
+                "refresh did not use the saved port or made an unowned bind actionable status")
 
         let reloaded = Menu(preferences: UserDefaults(suiteName: suite)!, clipboard: { _ in })
         reloaded.launchEnvironment = menu.launchEnvironment
@@ -583,11 +584,11 @@ struct MenuTests {
             args.filter { $0 == flag }.count
         }
         func requireLaunch(_ args: [String], ctx: String, batch: String, cache: String, parallel: String?,
-                           modelPath: String, label: String) {
+                           modelPath: String, label: String, endpoint: Bind = .standard) {
             require(flagValue("-m", in: args) == modelPath, "\(label): missing model path")
-            require(flagValue("--host", in: args) == "127.0.0.1" && flagCount("--host", in: args) == 1,
+            require(flagValue("--host", in: args) == endpoint.host && flagCount("--host", in: args) == 1,
                     "\(label): missing or duplicated --host")
-            require(flagValue("--port", in: args) == "11434" && flagCount("--port", in: args) == 1,
+            require(flagValue("--port", in: args) == String(endpoint.port) && flagCount("--port", in: args) == 1,
                     "\(label): missing or duplicated --port")
             require(flagValue("--ctx-size", in: args) == ctx && flagCount("--ctx-size", in: args) == 1,
                     "\(label): wrong --ctx-size")
@@ -618,15 +619,12 @@ struct MenuTests {
 
         menu.checkHealth()
         respond(.ready)
-        require(menu.rendered!.item(withTitle: "Start Server")?.isEnabled == false && menu.title.contains("occupied"),
-                "fixture did not occupy endpoint")
+        require(menu.title.contains("Stopped"), "inventory published a persistent conflict")
         require(modelItem(modelA).isEnabled, "occupied port disabled model selection")
         invoke(modelItem(modelA))
-        require(advanced("Workload Presets").isEnabled && menu.healthRequests.isEmpty && history().isEmpty,
-                "occupied selection left tuning disabled or launched")
-        menu.checkHealth()
-        respond(.failed(.refused))
-        require(menu.rendered!.item(withTitle: "Start Server")?.isEnabled == true, "start not restored")
+        require(advanced("Workload Presets").isEnabled && menu.healthRequests.isEmpty && history().isEmpty &&
+                menu.rendered!.item(withTitle: "Start Server")?.isEnabled == true,
+                "occupied selection left tuning or Start disabled, or launched")
         menu.startServer()
         require(menu.healthRequests.count == 1, "missing preflight")
         invoke(modelItem(modelB))
@@ -635,9 +633,11 @@ struct MenuTests {
         menu.startServer()
         respond(.failed(.refused))
         require(menu.isRunning && menu.selectedModel == modelB &&
-                menu.rendered!.item(withTitle: "Apply Model")?.isEnabled == false,
-                "start completion stole selection or allowed a busy switch")
+                menu.rendered!.item(withTitle: "Apply Model")?.isEnabled == false &&
+                menu.rendered!.item(withTitle: "Restart Server")?.isEnabled == false,
+                "start completion stole selection or allowed a busy replacement")
         menu.applyModel()
+        menu.restartServer()
         respond(.ready)
         require(menu.metricsRequests.count == 1, "model A did not reach details")
         require(modelItem(modelA).title.hasSuffix(" ✓") && menu.selectedModel == modelB,
@@ -680,18 +680,23 @@ struct MenuTests {
         requireLaunch(launches().last!, ctx: "16384", batch: "2048", cache: "q8_0", parallel: "2",
                       modelPath: modelAPath, label: "model A explicit restart")
 
-        try menu.settings.selectServerPort("8001", defaults: defaults)
+        let pending = Bind(host: "192.0.2.1", port: 8001)
+        menu.launchEnvironment.bindAddressAvailability = { [Bind.standard.host, pending.host].contains($0.text) ? .assigned : .unassigned }
+        try menu.settings.selectServerHost(pending.host, defaults: defaults, check: menu.launchEnvironment.bindAddressAvailability)
+        try menu.settings.selectServerPort(String(pending.port), defaults: defaults)
         invoke(modelItem(modelB))
         require(modelItem(modelA).title.hasSuffix(" ✓") && !modelItem(modelB).title.hasSuffix(" ✓") &&
                 menu.healthRequests.isEmpty && launches().count == 2, "selection replaced the running model")
+        require(menu.rendered?.item(withTitle: "Restart Server")?.isEnabled == true, "selecting B removed Restart")
         invoke(menu.rendered!.item(withTitle: "Apply Model")!)
         respond(.failed(.refused))
         respond(.ready)
         require(menu.metricsRequests.count == 1, "model B switch did not request details")
         menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 3))
         require(launches().count == 3 && menu.checkedEndpoint == .standard &&
-                menu.serverURL == endpointA && defaults.string(forKey: "serverPort") == "8001",
-                "switch to B applied the pending port instead of only changing the model")
+                menu.serverURL == endpointA && defaults.string(forKey: "serverPort") == String(pending.port) &&
+                defaults.string(forKey: "serverHost") == pending.host,
+                "Apply Model changed the active endpoint or discarded the pending Host/Port")
         requireLaunch(launches().last!, ctx: "16384", batch: "2048", cache: "q8_0", parallel: nil,
                       modelPath: modelBPath, label: "model B initial launch")
 
@@ -720,8 +725,21 @@ struct MenuTests {
         requireLaunch(launches().last!, ctx: "16384", batch: "2048", cache: "q8_0", parallel: "2",
                       modelPath: modelAPath, label: "model A restored launch")
 
+        invoke(modelItem(modelB))
+        invoke(menu.rendered!.item(withTitle: "Restart Server")!)
+        respond(.failed(.refused))
+        respond(.failed(.refused))
+        menu.observed = pending
+        respond(.ready)
+        require(menu.metricsRequests.count == 1, "restart on pending Host/Port did not request details")
+        menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 5))
+        require(launches().count == 5 && menu.checkedEndpoint == pending && menu.serverURL == "http://\(pending)",
+                "Restart did not apply the selected model and pending Host/Port")
+        requireLaunch(launches().last!, ctx: "32768", batch: "512", cache: "q8_0", parallel: nil,
+                      modelPath: modelBPath, label: "model B restart at pending endpoint", endpoint: pending)
+
         menu.stopServer()
-        print("PASS: model tuning controls are save-only, explicit restart applies tuning, and generated launches restore A→B→A profiles")
+        print("PASS: selection/tuning save-only; Apply Model restores A→B→A profiles on the active Host/Port; separate Restart applies pending Host/Port")
     }
 
     @MainActor private static func checkDropdownOwnership() {
@@ -812,13 +830,11 @@ struct MenuTests {
                 lines == ["Stopped"] && !(manage + [api, model]).contains(where: enabled)
             }
         }
-        for (state, health, title) in [("generic responding endpoint", Health.ready, "Endpoint \(bind) occupied"),
-                                       ("generic TCP conflict", .failed(.occupied), "Endpoint \(bind) occupied"),
-                                       ("unknown endpoint after conflict", .failed(.timeout), "Endpoint \(bind) status unknown")] {
+        for (state, health) in [("generic responding endpoint", Health.ready),
+                                ("generic TCP conflict", .failed(.occupied)),
+                                ("unknown endpoint after conflict", .failed(.timeout))] {
             poll(Inventory(fallback: health))
-            expect(state) { lines, enabled in
-                lines == [title] && !(manage + [api, model, "Start Server"]).contains(where: enabled)
-            }
+            expect(state, stopped)
         }
         poll(Inventory(fallback: .failed(.refused)))
         expect("conflict clears after refusal", stopped)
@@ -836,8 +852,7 @@ struct MenuTests {
         for host in ["127.0.0.1", "192.0.2.1"] {
             menu.launchEnvironment.env["LLAMA_SERVER_HOST"] = host
             poll(Inventory(rows: sockets, fallback: .failed(.refused)))
-            let expected = host == "127.0.0.1" ? [pair] :
-                [pair, "Chat · 192.0.2.1:11434 occupied", "Embeddings · 192.0.2.1:8081 occupied"]
+            let expected = [pair]
             expect("pair \(host)") { lines, enabled in lines == expected && !enabled(api) && !enabled(model) }
             let settings = menu.makeMenu().items.prefix { !$0.isSeparatorItem }.map(\.title)
             if settings != expected || !menu.metricsRequests.isEmpty {
@@ -845,7 +860,7 @@ struct MenuTests {
             }
         }
         if failures != 0 { exit(1) }
-        print("PASS: compact dropdown ownership, external sampling, stale clearance and neutral collision/unknown states")
+        print("PASS: compact dropdown ownership, external sampling, stale clearance and no persistent conflict")
     }
 
     @MainActor static func checkFailures(in root: String) throws {
@@ -1088,18 +1103,22 @@ struct MenuTests {
         menu.checkHealth()
         require(heartbeat && menu.rendered?.item(withTitle: "Start Server")?.isEnabled == false, "main blocked or preflight unlocked")
         respond(.failed(.authentication))
-        require(menu.title.contains("occupied") && !menu.title.contains("external") && menu.title.contains("authentication"), "missing neutral auth status")
+        require(menu.alert.contains("occupied") && menu.alert.contains("authentication") &&
+                menu.title.contains("Stopped"), "preflight did not report the conflict only on attempt")
         menu.restartServer()
         menu.stopServer()
         menu.unload()
         require(!menu.isRunning && history().isEmpty, "external endpoint adopted")
-        for title in ["Start Server", "Stop Server", "Restart Server", "Unload Model"] {
+        for title in ["Stop Server", "Restart Server", "Unload Model"] {
             require(menu.rendered?.item(withTitle: title)?.isEnabled == false, "external control enabled: \(title)")
         }
+        require(menu.rendered?.item(withTitle: "Start Server")?.isEnabled == true, "conflict stranded Start")
         require(menu.prepareToQuit { _ in exit(1) } == .terminateNow, "external server blocked quit")
+        let beforePoll = menu.rendered
         menu.checkHealth()
         respond(.failed(.refused))
-        require(menu.rendered?.item(withTitle: "Start Server")?.isEnabled == true, "external endpoint not cleared")
+        require(menu.rendered !== beforePoll && menu.rendered?.item(withTitle: "Start Server")?.isEnabled == true,
+                "idle poll did not finish with Start still available")
         print("PASS: GUI responsive preflight and read-only external endpoint")
 
         let other = RuntimeID(pid: 402, seconds: 10, micros: 1)
@@ -1112,20 +1131,19 @@ struct MenuTests {
                                          .init(observation: idle, health: nil),
                                          .init(observation: separate, health: .ready)])
         menu.checkHealth()
-        require(menu.title.contains("occupied") && menu.title.contains("127.0.0.1:11434"), "missing conflict")
+        let ambiguity = "Multiple or overlapping listeners"
+        require(menu.primaryTitles.contains(ambiguity), "missing inventory ambiguity")
         precondition(!menu.primaryTitles.contains { $0.contains("read-only") || $0.contains("PID:") })
         precondition(menu.rendered!.items.prefix { !$0.isSeparatorItem }.allSatisfy { !$0.isEnabled && $0.action == nil })
-        let ambiguity = "Multiple or overlapping listeners"
-        precondition(menu.primaryTitles.contains(ambiguity))
         precondition(menu.rendered?.item(withTitle: "Copy API Endpoint (/v1)")?.isEnabled == false &&
                      menu.rendered?.item(withTitle: "Copy Advertised Model ID")?.isEnabled == false)
 
         precondition(!menu.modelLoaded && !menu.isRunning && menu.metricsRequests.isEmpty)
-        precondition(menu.rendered?.item(withTitle: "Start Server")?.isEnabled == false)
+        precondition(menu.rendered?.item(withTitle: "Start Server")?.isEnabled == true)
         menu.injected = nil
         menu.checkHealth()
         respond(.failed(.refused))
-        require(menu.title.contains("Stopped"), "stale external listener")
+        require(menu.title.contains("Stopped") && !menu.primaryTitles.contains(ambiguity), "stale external listener")
         print("PASS: neutral ambiguous conflict, process-only suppression and no adoption")
 
         menu.startServer()
@@ -1676,8 +1694,8 @@ struct MenuTests {
                 "configured editor seed did not round-trip to the launch endpoint")
         configured.injected = Inventory(fallback: .ready)
         configured.checkHealth()
-        require(configured.title.contains("[::1]:23456"), "fallback status ignored configured IPv6 address")
-        require(configured.rendered?.item(withTitle: "Start Server")?.isEnabled == false, "occupied configured endpoint allowed start")
+        require(configured.title.contains("Stopped") && configured.serverURL == "http://[::1]:23456",
+                "fallback status claimed the configured IPv6 listener")
         let unverified = "Telemetry: no verified loopback listener"
         precondition(!configured.primaryTitles.contains(unverified) && configured.detailsListener == nil)
         configured.injected = Inventory(rows: [.init(observation: idle, health: nil)])

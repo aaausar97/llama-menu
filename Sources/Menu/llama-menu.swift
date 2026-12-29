@@ -137,7 +137,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         var proof: (ObservationSelection, Result<String, ProbeError>)?
         var retryRole = false
         var rows: [String] = []
-        var error: String?
+        var error: String? { didSet { startupTimedOut = false } }
+        var startupTimedOut = false
         // A cached role rejection still gates readiness and replacement. It
         // isn't the result of a subsequent health probe or loading phase.
         var showingRoleBlocker = false
@@ -148,6 +149,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 return failure.summary
             }
             if case .failure = proof?.1 { return nil }
+            // The timeout still gates replacement, but its probe is not live.
+            if startupTimedOut, let plan {
+                if health == .loading { return nil }
+                return "\(plan.role.title) · \(plan.endpoint): not ready (\(health?.message ?? "no verified listener"))"
+            }
             return error
         }
         var exitUnverified = false
@@ -196,18 +202,23 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
 
     private func recordExit(_ server: Managed, plan: LaunchPlan) -> String {
         let role = plan.role, launch = server.generation
-        if let prior = server.currentFailure, prior.launch == launch {
-            return "\(role.title) · exited · \(prior.stage.rawValue): \(prior.reason)"
-        }
         let failure = Failure(launch: launch, role: role, port: plan.endpoint.port, memory: failureMemory(),
                               stage: server.pastStartup ? .server : .startup,
                               reason: "exited on port \(plan.endpoint.port)", advice: "Check Server Log")
-        lastFailure[role] = failure
+        // Keep the probe snapshot unless drained startup output confirms a cause.
+        let summary: String
+        if let prior = server.currentFailure, prior.launch == launch {
+            summary = "\(role.title) · exited · \(prior.stage.rawValue): \(prior.reason)"
+        } else {
+            lastFailure[role] = failure
+            summary = failure.summary
+        }
         if !server.pastStartup {
             server.log?.history.afterExit { [weak self, weak server] event in
                 DispatchQueue.main.async { [weak self, weak server] in
                     guard let self, let server, server.generation == launch,
-                          var record = self.lastFailure[role], record.launch == launch else { return }
+                          self.lastFailure[role]?.launch == launch else { return }
+                    var record = failure
                     if event == .allocationFailed {
                         record.reason = "allocation failed"
                         record.advice = "Try a smaller model"
@@ -216,12 +227,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                         record.advice = "Check model file"
                     }
                     self.lastFailure[role] = record
-                    if server.error == failure.summary { server.error = record.summary }
+                    if server.error == summary { server.error = record.summary }
                     self.updateMenu()
                 }
             }
         }
-        return failure.summary
+        return summary
     }
 
     private func failureMemory() -> MemoryTelemetry.MacSample {
@@ -257,6 +268,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     private let clockOrigin = ContinuousClock.now
     #if MENU_TEST
     private var testTime: Double?
+    var testFastStartup = false
+    var testStartupTimedOut: Bool { primary.polling == nil && primary.startupTimedOut && primary.error != nil }
     var testCheckingLoad: Bool { checkingLoad }
     var testStoppingChat: Bool { primary.child?.stopping == true }
     func testPressureTick(at time: Double) {
@@ -2442,9 +2455,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                     return
                 }
                 if attempt < attempts {
+                    #if MENU_TEST
+                    if testFastStartup { continue }
+                    #endif
                     do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 } else if attempts > 1, let plan {
-                    server.error = "\(plan.role.title) · \(plan.endpoint): not ready (\(result?.message ?? "no verified listener"))"
+                    server.error = "\(plan.role.title) · \(plan.endpoint): not ready"
+                    server.startupTimedOut = true
                     updateMenu()
                 }
             }

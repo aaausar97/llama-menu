@@ -923,6 +923,39 @@ struct MenuTests {
         precondition(copy("Embeddings") == latest)
         print("PASS: cached role failure blocks readiness without replaying evidence; manual refresh recovers")
         try launch("""
+            sleep 1.5
+            echo 'libc++abi: terminating due to uncaught exception of type std::bad_alloc: std::bad_alloc' >&2
+            exit 1
+            """)
+        reply(.failed(.http(500)))
+        wait(menu.primaryTitles.contains { $0.contains("Health: HTTP 500") }, "missing startup probe")
+        precondition(copy("Embeddings").contains("Critical"))
+        menu.readMacMemory = { .init(swap: 4096, pressure: 1) }
+        reply(.loading)
+        wait(!menu.isRunning && views().allSatisfy { $0.contains("Startup: allocation failed") && !$0.contains("500") },
+             "startup allocation evidence masked by health probe")
+        let exited = copy("Embeddings")
+        precondition(exited.contains("Startup: allocation failed") && exited.contains("Normal") &&
+                     exited.contains("4 KiB") && copy("Chat") == chat)
+        print("PASS: confirmed startup failure supersedes health probe with exit-time memory")
+        menu.testFastStartup = true
+        try launch("exec /bin/sleep 15")
+        for _ in 1...60 { reply(.failed(.http(500))) }
+        wait(menu.testStartupTimedOut, "startup did not reach timeout")
+        menu.testFastStartup = false
+        let timedOut = copy("Embeddings")
+        precondition(timedOut.contains("Health: HTTP 500"))
+        menu.checkHealth()
+        reply(.loading)
+        wait(menu.title.contains("loading"), "missing loading after timeout")
+        let clean = views().allSatisfy { !$0.contains("HTTP 500") && !$0.contains("not ready") }
+        precondition(menu.testStartupTimedOut && !menu.modelLoaded && menu.roleRequests == requests + 1 &&
+                     copy("Embeddings") == timedOut)
+        menu.stopServer()
+        wait(!menu.isRunning, "timed out child did not stop")
+        precondition(clean, "startup timeout leaked stale HTTP diagnosis while loading")
+        print("PASS: loading after startup timeout retains the HTTP failure only in history")
+        try launch("""
             echo 'libc++abi: terminating due to uncaught exception of type std::bad_alloc: std::bad_alloc' >&2
             echo 'main: exiting due to model loading error' >&2
             exit 1

@@ -2593,8 +2593,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         private var readoutBelowBanner: NSLayoutConstraint!
         private var readoutBelowActions: NSLayoutConstraint!
         private var topActions: NSStackView!
+        private var serverActions: NSStackView!
         private var transitionActions: NSStackView!
+        private var footerActions: NSStackView!
         private var stopPairButton: NSButton!
+        private var settingsButton: NSButton?
         private var trailingKeys: [NSView] = []
         private let modelList = ModelTable()
         private var modelItems: [NSMenuItem] = []
@@ -2697,23 +2700,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 row.spacing = 8
                 return row
             }
-            let top = actionRow(["Start Server", "Start Pair", "Stop Server", "Stop Pair", "Open Web Chat"])
+            let top = actionRow(["Start Server", "Start Pair", "Stop Server", "Stop Pair", "Open Web Chat", "Quit"])
             topActions = top
             stopPairButton = actionButtons.first { $0.title == "Stop Pair" }
-            let transition = actionRow(["Apply Single"])
-            transitionActions = transition
+            serverActions = actionRow(["Restart Server", "Unload Model", "Apply Model"])
+            transitionActions = actionRow(["Apply Single"])
             lifecycleRows = [
-                actionRow(["Restart Server", "Unload Model", "Apply Model"]),
-                transition,
+                serverActions,
+                transitionActions,
                 actionRow(["Start Chat", "Stop Chat", "Restart Chat"]),
                 actionRow(["Start Embeddings", "Stop Embeddings", "Restart Embeddings"]),
                 actionRow(["Retry Chat Check", "Retry Embeddings Check"]),
             ]
-            let footer = actionRow([CopyKind.apiEndpoint.title, CopyKind.modelID.title, "Quit"])
+            let footer = actionRow([CopyKind.apiEndpoint.title, CopyKind.modelID.title])
+            footerActions = footer
             let embeddingsCopies = actionRow(["Copy Embeddings Endpoint (/v1)", "Copy Embeddings Model ID"])
             pairCopies = embeddingsCopies
-            let extra: NSView
-            let extraKeys: [NSView]
+            var settingsViews: [NSView] = []
+            trailingKeys = embeddingsCopies.arrangedSubviews
             if let panel {
                 panel.contentView = content
                 panel.title = "Settings & Inspection"
@@ -2727,11 +2731,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 close.keyEquivalentModifierMask = []
                 footer.spacing = 2
                 footer.addArrangedSubview(close)
-                (extra, extraKeys) = settingsControls(target: target)
+                let (settings, keys) = settingsControls(target: target)
+                settingsViews = [settings]
+                trailingKeys += keys
             } else {
-                let settings = DropdownButton(title: "Settings & Inspection…", target: target, action: #selector(openInspection))
-                extra = settings
-                extraKeys = [settings]
+                let settings = DropdownButton(title: "Settings…", target: target, action: #selector(openInspection))
+                settings.setAccessibilityLabel("Settings & Inspection")
+                serverActions.addArrangedSubview(settings)
+                settingsButton = settings
             }
 
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("model"))
@@ -2750,8 +2757,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             modelScroll.documentView = modelList
             let modelHelp = NSTextField(labelWithString: "Models")
             modelViews = [modelHelp, modelScroll]
-            let bottom = NSStackView(views: modelViews + lifecycleRows + [embeddingsCopies] +
-                                     (isInspection ? [extra, footer] : [footer, extra]))
+            let bottom = NSStackView(views: modelViews + lifecycleRows + [embeddingsCopies] + settingsViews + [footer])
             bottom.orientation = .vertical
             bottom.alignment = .leading
             bottom.spacing = 4
@@ -2789,14 +2795,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 modelScroll.widthAnchor.constraint(equalTo: bottom.widthAnchor),
                 modelScroll.heightAnchor.constraint(equalToConstant: 96),
             ])
-            trailingKeys = embeddingsCopies.arrangedSubviews +
-                (isInspection ? extraKeys + footer.arrangedSubviews : footer.arrangedSubviews + extraKeys)
             linkKeys()
             panel?.initialFirstResponder = modelList
         }
 
         private func linkKeys() {
-            let keyViews = topActions.arrangedSubviews + [modelList] + lifecycleRows.flatMap(\.arrangedSubviews) + trailingKeys
+            let keyViews = (topActions.arrangedSubviews + [modelList] + lifecycleRows.flatMap(\.arrangedSubviews) +
+                trailingKeys + footerActions.arrangedSubviews).filter { !$0.isHiddenOrHasHiddenAncestor && $0.isDescendant(of: content) }
             for (view, next) in zip(keyViews, keyViews.dropFirst()) { view.nextKeyView = next }
             keyViews.last?.nextKeyView = keyViews.first
         }
@@ -2899,7 +2904,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             let combined = target.combined
             pairCopies?.isHidden = !target.pairControls
             for view in modelViews { view.isHidden = combined }
-            for button in actionButtons { button.isHidden = actionItem(named: button.title) == nil }
+            var keyLayoutChanged = false
+            for button in actionButtons {
+                let hidden = actionItem(named: button.title) == nil
+                if button.isHidden != hidden {
+                    button.isHidden = hidden
+                    keyLayoutChanged = true
+                }
+            }
             let stopPairRow = combined ? topActions! : transitionActions!
             if !stopPairRow.arrangedSubviews.contains(stopPairButton) {
                 // Reuse the action when the saved profile and live pair differ.
@@ -2910,12 +2922,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                     topActions.removeView(stopPairButton)
                     transitionActions.addArrangedSubview(stopPairButton)
                 }
-                linkKeys()
+                if let settingsButton {
+                    // Paired mode has no Single Server lifecycle row.
+                    let (source, destination) = combined ? (serverActions!, footerActions!) : (footerActions!, serverActions!)
+                    if source.arrangedSubviews.contains(settingsButton) {
+                        source.removeView(settingsButton)
+                        destination.addArrangedSubview(settingsButton)
+                    }
+                }
+                keyLayoutChanged = true
             }
             for row in lifecycleRows { row.isHidden = row.arrangedSubviews.allSatisfy(\.isHidden) }
-            guard panel != nil else { return }
             singleRoleRow?.isHidden = combined
             pairSettings?.isHidden = !combined
+            if keyLayoutChanged { linkKeys() }
+            guard panel != nil else { return }
             profile.selectItem(at: combined ? 1 : 0)
             singleRole.selectItem(withTitle: target.roleChoice.rawValue.capitalized)
             guard combined else { return }

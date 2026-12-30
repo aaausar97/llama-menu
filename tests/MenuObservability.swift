@@ -1254,7 +1254,7 @@ struct MenuObservability {
         menu.checkHealth()
         guard let dropdownTable = views(singleContent, NSTableView.self).first,
               let settingsTable = views(content, NSTableView.self).first,
-              let settings = views(singleContent, NSButton.self).first(where: { $0.title == "Settings & Inspection…" }),
+              let settings = views(singleContent, NSButton.self).first(where: { $0.title == "Settings…" }),
               let context = views(content, NSSegmentedControl.self).first(where: { $0.accessibilityLabel() == "Context Size" })
         else { throw Failure(message: "missing occupied selection fixture") }
         func click(_ table: NSTableView, _ row: Int) {
@@ -2114,12 +2114,13 @@ struct MenuObservability {
                         b.bounds.width >= b.intrinsicContentSize.width - 1 ? b : nil
                 }
             }
-            func expectActions(in view: NSView, _ surface: String, pair: Bool = false, retry: String? = nil) throws {
+            func expectActions(in view: NSView, _ surface: String, pair: Bool = false,
+                               applying: String? = nil, retry: String? = nil) throws {
                 view.layoutSubtreeIfNeeded()
                 let buttons = descendants(view, NSButton.self)
                 try require(view.bounds.width == 490 && !buttons.contains { $0.title.hasPrefix("Refresh ") },
                             "\(surface): expected width 490 and no obsolete refresh action, got \(view.bounds.width)")
-                let top = pair ? ["Start Pair", "Stop Pair", "Open Web Chat"] : ["Start Server", "Stop Server", "Open Web Chat"]
+                let top = (pair ? ["Start Pair", "Stop Pair"] : ["Start Server", "Stop Server"]) + ["Open Web Chat", "Quit"]
                 let rows = descendants(view, NSStackView.self).filter {
                     !$0.isHiddenOrHasHiddenAncestor && $0.arrangedSubviews.allSatisfy {
                         ($0 as? NSButton).map { !($0 is NSPopUpButton) } ?? false
@@ -2131,8 +2132,20 @@ struct MenuObservability {
                 let titles = groups.flatMap { $0 }
                 try require(groups.contains(top) && groups.allSatisfy { !$0.isEmpty } &&
                             Set(titles).count == titles.count &&
+                            buttons.filter { $0.title == "Quit" }.count == 1 &&
                             titles.filter { $0.hasPrefix("Retry ") } == (retry.map { [$0] } ?? []),
                             "\(surface): wrong action rows \(groups)")
+                let isDropdown = view !== content
+                let settings = buttons.filter { $0.title == "Settings…" || $0.title == "Settings & Inspection…" }
+                try require(settings.count == (isDropdown ? 1 : 0), "\(surface): missing or duplicate Settings shortcut")
+                if isDropdown {
+                    let row = (pair ? [api, model] : ["Restart Server", "Unload Model"] +
+                               (applying == "Apply Model" ? ["Apply Model"] : [])) + ["Settings…"]
+                    try require(groups.contains(row) && settings.first?.isEnabled == true,
+                                "\(surface): Settings should be enabled inline in \(row), got \(groups)")
+                }
+                try require(titles.filter { $0.hasPrefix("Apply ") } == (applying.map { [$0] } ?? []),
+                            "\(surface): misplaced or missing Apply action")
                 for title in titles {
                     try require(visibleButton(title, in: view) != nil, "\(surface): \(title) is clipped")
                 }
@@ -2145,6 +2158,21 @@ struct MenuObservability {
                                     .map { $0.convert(.zero, to: view).x }.sorted()) &&
                             bounds.minY >= readout.convert(readout.visibleRect, to: view).maxY,
                             "\(surface): top actions are not first and left to right")
+
+                let visibleActions = rows.sorted { $0.convert($0.bounds, to: view).midY > $1.convert($1.bounds, to: view).midY }
+                    .flatMap { $0.arrangedSubviews.filter { !$0.isHidden } }
+                let actionIDs = Set(visibleActions.map(ObjectIdentifier.init))
+                let first = visibleActions[0]
+                var keyOrder = [first]
+                var visited: Set<ObjectIdentifier> = [ObjectIdentifier(first)]
+                var key = first.nextKeyView
+                while let current = key, visited.insert(ObjectIdentifier(current)).inserted {
+                    if actionIDs.contains(ObjectIdentifier(current)) { keyOrder.append(current) }
+                    key = current.nextKeyView
+                }
+                func labels(_ views: [NSView]) -> [String] { views.compactMap { ($0 as? NSButton)?.title } }
+                try require(key === first && keyOrder.elementsEqual(visibleActions, by: { $0 === $1 }),
+                            "\(surface): key order \(labels(keyOrder)) doesn't follow visual action order \(labels(visibleActions))")
             }
             func expect(_ title: String, enabled: Bool, in view: NSView, _ surface: String) throws {
                 guard let control = visibleButton(title, in: view) else {
@@ -2235,6 +2263,10 @@ struct MenuObservability {
                         (try launches()) == started && requests("/v1/chat/completions").count == 2 &&
                         [compact, content].allSatisfy { button("Retry Chat Check", in: $0) == nil },
                         "explicit Chat check did not recover in place and remove the retry")
+            // Ready Single Server at stock dropdown size is the documented screenshot layout.
+            try require(shown?.contentSize == NSSize(width: 490, height: 454), "ready dropdown is not at stock size")
+            try expectActions(in: compact, "Dropdown (ready single screenshot state)")
+            try expectActions(in: content, "Settings (ready single)")
             let tuned = try argv(owned(old)!.runtime)
             try require(tuned.firstIndex(of: "--ctx-size").map { tuned[$0 + 1] } == "4096", "Start ignored saved context")
             let arrival = home.appending(path: "newly-discovered.gguf")
@@ -2265,6 +2297,7 @@ struct MenuObservability {
                 let spawns = try launches()
                 try select(file, in: view)
                 try require(owned(old)?.runtime == prior && (try launches()) == spawns, "\(surface) selection replaced the child")
+                try expectActions(in: view, "\(surface) (Apply Model)", applying: "Apply Model")
                 try expect("Start Server", enabled: false, in: view, surface)
                 for title in ["Stop Server", "Restart Server", "Unload Model", "Apply Model"] {
                     try expect(title, enabled: true, in: view, surface)
@@ -2439,7 +2472,7 @@ struct MenuObservability {
                 try choose("Server Profile", "Single Server")
                 let singleView = surface == "Dropdown" ? try dropdown() : content
                 try select("alternate.gguf", in: singleView)
-                try expectActions(in: singleView, "\(surface) (pair under Single Server)")
+                try expectActions(in: singleView, "\(surface) (pair under Single Server)", applying: "Apply Single")
                 try require(chatRuntime() == chat && embedRuntime() == embed && menu.confirmations == confirmations,
                             "\(surface) profile or model selection touched the pair")
                 menu.allowReplacement = false
@@ -3042,9 +3075,9 @@ struct MenuObservability {
               wait(.default, 1, { shownPopover != nil }),
               let popover = shownPopover, popover.behavior == .transient, popover.positioningRect == primary.bounds,
               let dropdownContent = popover.contentViewController?.view, let dropdown = dropdownContent.window,
-              let settings = button("Settings & Inspection…", in: dropdownContent),
+              let settings = button("Settings…", in: dropdownContent),
               dropdown.frame.height < 520, dropdown.frame.width < 600 else {
-            throw Failure(message: "\(target): no compact native dropdown with an explicit settings row (anchor visible: \(anchorWindow.isVisible), rect: \(primary.visibleRect), popover: \(shownPopover != nil), new visible windows: \(otherVisibleWindows.map(\.frame)))")
+            throw Failure(message: "\(target): no compact native dropdown with a Settings button (anchor visible: \(anchorWindow.isVisible), rect: \(primary.visibleRect), popover: \(shownPopover != nil), new visible windows: \(otherVisibleWindows.map(\.frame)))")
         }
         var panel = dropdown
         var content = dropdownContent

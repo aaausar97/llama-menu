@@ -5,7 +5,7 @@ See the [README](../README.md) for the no-install build and private app ZIP inst
 ## Status Dropdown
 
 ```
-[Start Server] [Stop Server] [Open Web Chat]
+[Start Server] [Stop Server] [Open Web Chat] [Quit]
 
 Chat · Ready · 127.0.0.1:11434
 Model: Qwen3.5-9B-Q4_K_M.gguf
@@ -17,17 +17,16 @@ RAM: 6.4 GiB · Swap: 0 B · Pressure: ● Normal
 Models
 Qwen3.5-9B-Q4_K_M.gguf (5.3 GB) ✓
 gemma-4-12B-it-Q4_K_M.gguf (7.1 GB)
-[Restart Server] [Unload Model]
+[Restart Server] [Unload Model] [Settings…]
 
-[Copy API Endpoint (/v1)] [Copy Advertised Model ID] [Quit]
-[Settings & Inspection…]
+[Copy API Endpoint (/v1)] [Copy Advertised Model ID]
 ```
 
-The dropdown and **Settings & Inspection…** show one model, active endpoint and readiness summary per managed role. The readout uses the advertised model when available, otherwise the launch filename. A verified Chat address is not repeated above the controls. While Chat is pending or has failed, the Web chat notice can appear without repeating that address. When stopped, the notice labels the configured Web chat address, not a live listener. The copy actions still require a verified live listener.
+The dropdown and **Settings & Inspection** show one model, active endpoint and readiness summary per managed role. The readout uses the advertised model when available, otherwise the launch filename. A verified Chat address is not repeated above the controls. While Chat is pending or has failed, the Web chat notice can appear without repeating that address. When stopped, the notice labels the configured Web chat address, not a live listener. The copy actions still require a verified live listener.
 
 **RAM** is the resident memory (RSS) of each live server process started by the app, including while starting if measured. In paired mode, **Chat** and **Emb** identify the two processes. RSS excludes descendants and outside servers. **Swap** and **Pressure** on the same line are system-wide. Pressure is **Normal**, **Warning**, or **Critical** regardless of the swap amount; only Warning and Critical suggest trying a smaller model. These are readings, not automatic stop conditions. Unavailable fields are omitted independently; measured zero bytes are shown as `0 B`.
 
-In **Settings & Inspection… → More Settings**, choose **Server Log…** for an app-owned server. The read-only snapshot labels the launch profile and role and shows up to 128 recent lifecycle and recognized diagnostic lines, not raw server output. Reopen it to update. Stop or a failed spawn retains the last log; a successful spawn replaces only that slot’s history, even if the new server later fails readiness. Logs are in memory only; outside servers have no log action.
+In **Settings & Inspection → More Settings**, choose **Server Log…** for an app-owned server. The read-only snapshot labels the launch profile and role and shows up to 128 recent lifecycle and recognized diagnostic lines, not raw server output. Reopen it to update. Stop or a failed spawn retains the last log; a successful spawn replaces only that slot’s history, even if the new server later fails readiness. Logs are in memory only; outside servers have no log action.
 
 ## Models
 
@@ -35,11 +34,11 @@ See the [model guide](MODELS.md) for GGUF download examples and Apple Silicon me
 
 ## Chat + Embeddings setup
 
-**Single Server** is the default. In **Settings & Inspection…**, leave **Server Role** on **Auto** for normal chat and known Nomic Embed Text v1, v1.5 and v2 models. Auto uses bounded GGUF metadata and a narrow canonical Nomic filename fallback, not generic “embed” or BERT names. Choose **Chat** or **Embeddings** explicitly for ambiguous models. The choice applies on the next launch. Generated Nomic embedding launches use `--embeddings --pooling mean`; other explicit embedding models use native pooling. If native pooling produces no pooled vector, use a verified pooling setting in single-server **Custom Flags**. Custom Flags replace generated argv; the role chooses what to verify, not which flags to add. CLI generated launches use Auto by default; use `LLAMA_SERVER_ROLE=chat` or `LLAMA_SERVER_ROLE=embeddings` on `llama start` or `models serve` to override it.
+**Single Server** is the default. In **Settings & Inspection**, leave **Server Role** on **Auto** for normal chat and known Nomic Embed Text v1, v1.5 and v2 models. Auto uses bounded GGUF metadata and a narrow canonical Nomic filename fallback, not generic “embed” or BERT names. Choose **Chat** or **Embeddings** explicitly for ambiguous models. The choice applies on the next launch. Generated Nomic embedding launches use `--embeddings --pooling mean`; other explicit embedding models use native pooling. If native pooling produces no pooled vector, use a verified pooling setting in single-server **Custom Flags**. Custom Flags replace generated argv; the role chooses what to verify, not which flags to add. CLI generated launches use Auto by default; use `LLAMA_SERVER_ROLE=chat` or `LLAMA_SERVER_ROLE=embeddings` on `llama start` or `models serve` to override it.
 
 For two independent listeners:
 
-1. Place a chat GGUF and an embedding GGUF (for example, Nomic Embed Text v1.5) in `~/.models/`. Open the attached dropdown and choose **Settings & Inspection…**. Select **Server Profile → Chat + Embeddings**, then choose **Chat Model** and **Embeddings Model**. Both children share this Mac’s memory; start with models that fit together. Embeddings launches omit chat templates, speculative decoding, sampling and chat KV/context tuning.
+1. Place a chat GGUF and an embedding GGUF (for example, Nomic Embed Text v1.5) in `~/.models/`. Open the attached dropdown and choose **Settings…**. Select **Server Profile → Chat + Embeddings**, then choose **Chat Model** and **Embeddings Model**. Both children share this Mac’s memory; start with models that fit together. Embeddings launches omit chat templates, speculative decoding, sampling and chat KV/context tuning.
 2. Leave **Server Host** at `127.0.0.1` for local or SSH-forwarded use. Both launches use this host. **Chat Port** defaults to `11434`; **Embeddings Port** defaults to `8081`. Use two different free ports. Each port has its own Edit and Reset actions. Reset restores just that port’s default. Existing explicit values are kept on upgrade and when you reopen settings. **Chat Port** is the same saved primary setting called **Server Port** in Single Server. `LLAMA_SERVER_PORT`, if set, still overrides the primary port only. **Chat + Embeddings** requires generated arguments; if you have Custom Flags, choose **More Settings → Clear Custom Flags** or keep **Single Server**.
 3. Choose **Start Pair**. The app verifies both launch plans and checks the exact addresses before replacing any owned child. Both children start without waiting for the other model to load. A verified, unchanged child is kept. Saved settings do not change the live listener or the copy address until applied. **Start** or **Restart** for either role checks only that role’s model and listener; the configured ports must still differ. Use **Start Pair** to change the shared host while both roles are running. **Stop Pair** stops both app-owned children, or the remaining child if one has already exited. **Stop Chat** and **Stop Embeddings** affect only the named role.
 
@@ -204,9 +203,9 @@ Checks don't overlap. Missing measurements are not zero. An unrelated Prometheus
 
 ### Settings & Inspection
 
-Click the menu bar icon to open the dropdown. Both views put **Start Server**, **Stop Server**, and **Open Web Chat** first. In **Chat + Embeddings**, the first two are **Start Pair** and **Stop Pair**. Model files are rescanned automatically while either view is open, and listener health and metrics also update in place. Only **Open Web Chat** opens your browser. Use Up/Down to select a model, then Tab to an enabled action and press Space. **Restart Server** stays visible below the model list even when unavailable. Click away, click the icon again, or press Escape to dismiss the dropdown. **Quit** exits the app and stops its managed server.
+Click the menu bar icon to open the dropdown. Both views put **Start Server**, **Stop Server**, **Open Web Chat**, and **Quit** in that order on the first row. In **Chat + Embeddings**, the first two are **Start Pair** and **Stop Pair**. Model files are rescanned automatically while either view is open, and listener health and metrics also update in place. Only **Open Web Chat** opens your browser. Use Up/Down to select a model, then Tab to an enabled action and press Space. **Restart Server** stays visible below the model list even when unavailable. Click away, click the icon again, or press Escape to dismiss the dropdown. **Quit** exits the app and stops its managed server.
 
-Choose **Settings & Inspection…** to close the dropdown and open the settings window. Host and Port each have **Edit** and **Reset** buttons, with model tuning directly below them. Memory, priority, flash attention, speculative decoding, sampling, Custom Flags and Reset to Defaults are under **More Settings**.
+Choose **Settings…** beside **Restart Server** and **Unload Model** (or beside the API copy actions in paired mode) to close the dropdown and open **Settings & Inspection**. Host and Port each have **Edit** and **Reset** buttons, with model tuning directly below them. Memory, priority, flash attention, speculative decoding, sampling, Custom Flags and Reset to Defaults are under **More Settings**.
 
 ### Model Tuning and Settings
 - **Context Size** — pick 4K, 8K, 16K (default), 32K, 64K, 128K
@@ -498,7 +497,7 @@ env -i HOME="$HOME" PATH=/usr/bin:/bin TMPDIR="$scratch" \
     "$scratch/build/llama-menu.app/Contents/MacOS/llama-menu"
 ```
 
-Click the status icon and verify the dropdown is attached to the icon and no settings window opens. Verify that **Start Server**, **Stop Server**, and **Open Web Chat** are the first row of actions. Tab through the controls, and verify that clicking away, clicking the status icon again, and pressing Escape each dismiss the dropdown without reopening it. Then choose **Settings & Inspection…** explicitly. Verify that **Server Host** is `127.0.0.1`, **Server Port** is `11434` (overridden to `49181` for the next launch), and no server is running. Open **More Settings** and edit Host and Port in succession. Check that invalid Host input can be corrected without losing the window, valid edits persist, **Close** and Escape dismiss settings, and **Quit** exits. The fixtures and bundle signature do not establish logged-in pointer/menu interaction or network reachability.
+Click the status icon and verify the dropdown is attached to the icon and no settings window opens. Verify that **Start Server**, **Stop Server**, **Open Web Chat**, and **Quit** are the first row of actions. Tab through the controls, and verify that clicking away, clicking the status icon again, and pressing Escape each dismiss the dropdown without reopening it. Then choose **Settings…** beside **Restart Server** and **Unload Model**. Verify that **Server Host** is `127.0.0.1`, **Server Port** is `11434` (overridden to `49181` for the next launch), and no server is running. Open **More Settings** and edit Host and Port in succession. Check that invalid Host input can be corrected without losing the window, valid edits persist, **Close** and Escape dismiss settings, and **Quit** exits. The fixtures and bundle signature do not establish logged-in pointer/menu interaction or network reachability.
 
 ### llama.cpp response assumptions
 

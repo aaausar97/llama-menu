@@ -15,6 +15,7 @@ private final class FixtureMenu: AppDelegate {
     var modelLaunches = 0
     var webOpens = 0
     var completedDetails = 0
+    var completedDecodes: [UInt16: Int] = [:]
     var holdDetails = false
     var holdDetailsAt: Bind?
     var heldDetails: CheckedContinuation<Void, Never>?
@@ -48,6 +49,9 @@ private final class FixtureMenu: AppDelegate {
             return (owner, Inventory(rows: [.init(observation: .init(runtime: owner, destination: target, sockets: [listener]),
                                                  health: .ready)]))
         }
+        // A new poll invalidates the lane's completion even while the old
+        // decode is still visible during health, authentication or details.
+        if childPID != nil, let target { completedDecodes[target.port] = nil }
         let (owner, report) = await super.inventory(childPID: childPID, target: target)
         ownedListener = report.preferred(owner)?.observation
         return (owner, report)
@@ -71,8 +75,12 @@ private final class FixtureMenu: AppDelegate {
         if holdDetails && (holdDetailsAt == nil || holdDetailsAt == selection.ownedEndpoint) {
             await withCheckedContinuation { heldDetails = $0 }
         }
-        defer { completedDetails += 1 }
-        return await super.fetchDetails(for: selection, key: key)
+        let details = await super.fetchDetails(for: selection, key: key)
+        completedDetails += 1
+        if let endpoint = selection.ownedEndpoint, case .success(let metrics) = details?.metrics {
+            completedDecodes[endpoint.port] = metrics.decodes
+        }
+        return details
     }
     override func updateMenu() {
         if statusItem == nil { rendered = makeMenu() }
@@ -220,8 +228,8 @@ struct MenuObservability {
         print("PASS: exact trace opt-in, fake-clock first-show window across reopen, cooldown/dedup, poll retention and hard cap")
     }
 
-    @MainActor private static func runProfileUI(_ env: [String: String], memory: Bool = false) throws {
-        if !memory && env["CAPTURE_BASELINE"] != "1" { try checkTracePolicy() }
+    @MainActor private static func runProfileUI(_ env: [String: String], memory: Bool = false, canaryOnly: Bool = false) throws {
+        if !memory && !canaryOnly && env["CAPTURE_BASELINE"] != "1" { try checkTracePolicy() }
         let suite = "llama-menu-profile-ui.\(UUID())"
         let defaults = UserDefaults(suiteName: suite)!
         let home = URL(fileURLWithPath: env["PROFILE_FIXTURE"]!, isDirectory: true)
@@ -451,49 +459,54 @@ struct MenuObservability {
               let start = button("Start Pair"), start.isEnabled,
               let readout = views(content, NSTextView.self).first
         else { throw Failure(message: "settings has no usable single-server or combined profile controls") }
-        guard !readout.string.contains("Model tuning:"), !readout.string.contains("Binding is not authentication"),
-              !readout.string.contains("\n\n"), !readout.string.hasSuffix("\n"),
-              !readout.string.contains("share this Mac’s memory"), !readout.string.contains("generated arguments"),
-              readout.string.contains("Chat + Embeddings · Stopped"), webBanner(content) == nil,
-              content.bounds.height < 702, readout.visibleRect.height < 95 else {
-            throw Failure(message: "Settings spacing or notes: \(content.bounds) \(readout.string)")
-        }
-        try compactGeometry(readout, nil, label: "idle pair Settings", required: ["Chat + Embeddings · Stopped"],
-                            forbidden: ["PID:", "Telemetry:", "Gen: checking", "Started outside"])
-        try checkPorts("11434", "8081", in: panel)
-        guard button("Edit Server Port") == nil, button("Reset Server Port") == nil else {
-            throw Failure(message: "combined primary port actions still use the single-server accessibility labels")
-        }
+        if canaryOnly {
+            menu.launchEnvironment.env["LLAMA_SERVER_PORT"] = chatPort
+            defaults.set(embedPort, forKey: "embeddingsPort")
+        } else {
+            guard !readout.string.contains("Model tuning:"), !readout.string.contains("Binding is not authentication"),
+                  !readout.string.contains("\n\n"), !readout.string.hasSuffix("\n"),
+                  !readout.string.contains("share this Mac’s memory"), !readout.string.contains("generated arguments"),
+                  readout.string.contains("Chat + Embeddings · Stopped"), webBanner(content) == nil,
+                  content.bounds.height < 702, readout.visibleRect.height < 95 else {
+                throw Failure(message: "Settings spacing or notes: \(content.bounds) \(readout.string)")
+            }
+            try compactGeometry(readout, nil, label: "idle pair Settings", required: ["Chat + Embeddings · Stopped"],
+                                forbidden: ["PID:", "Telemetry:", "Gen: checking", "Started outside"])
+            try checkPorts("11434", "8081", in: panel)
+            guard button("Edit Server Port") == nil, button("Reset Server Port") == nil else {
+                throw Failure(message: "combined primary port actions still use the single-server accessibility labels")
+            }
 
-        start.performClick(nil)
-        try checkCopies("11434", "8081")
-        guard readout.string.contains(":11434 — ready"), readout.string.contains(":8081 — ready") else {
-            throw Failure(message: "controlled default launches not shown at both exact endpoints: \(readout.string)")
-        }
-        var stopped = false
-        guard menu.prepareToQuit(reply: { stopped = $0 }) == .terminateLater, wait({ stopped }) else {
-            throw Failure(message: "controlled launch fixtures did not stop")
-        }
+            start.performClick(nil)
+            try checkCopies("11434", "8081")
+            guard readout.string.contains(":11434 — ready"), readout.string.contains(":8081 — ready") else {
+                throw Failure(message: "controlled default launches not shown at both exact endpoints: \(readout.string)")
+            }
+            var stopped = false
+            guard menu.prepareToQuit(reply: { stopped = $0 }) == .terminateLater, wait({ stopped }) else {
+                throw Failure(message: "controlled launch fixtures did not stop")
+            }
 
-        try edit("Chat Port", from: "11434", to: chatPort)
-        try checkPorts(chatPort, "8081", in: panel)
-        try edit("Embeddings Port", from: "8081", to: embedPort)
-        try checkPorts(chatPort, embedPort, in: panel)
-        try checkReopen(chatPort, embedPort)
-        try reset("Chat Port")
-        try checkPorts("11434", embedPort, in: panel)
-        try checkReopen("11434", embedPort)
-        try edit("Chat Port", from: "11434", to: chatPort)
-        try reset("Embeddings Port")
-        try checkPorts(chatPort, "8081", in: panel)
-        try checkReopen(chatPort, "8081")
-        try edit("Embeddings Port", from: "8081", to: embedPort)
-        guard choose("Single Server", in: profile), portShown("Server Port", chatPort, in: panel),
-              button("Edit Server Port")?.isEnabled == true, button("Reset Server Port")?.isEnabled == true,
-              choose("Chat + Embeddings", in: profile) else {
-            throw Failure(message: "profile switch changed the saved primary port or single-server controls")
+            try edit("Chat Port", from: "11434", to: chatPort)
+            try checkPorts(chatPort, "8081", in: panel)
+            try edit("Embeddings Port", from: "8081", to: embedPort)
+            try checkPorts(chatPort, embedPort, in: panel)
+            try checkReopen(chatPort, embedPort)
+            try reset("Chat Port")
+            try checkPorts("11434", embedPort, in: panel)
+            try checkReopen("11434", embedPort)
+            try edit("Chat Port", from: "11434", to: chatPort)
+            try reset("Embeddings Port")
+            try checkPorts(chatPort, "8081", in: panel)
+            try checkReopen(chatPort, "8081")
+            try edit("Embeddings Port", from: "8081", to: embedPort)
+            guard choose("Single Server", in: profile), portShown("Server Port", chatPort, in: panel),
+                  button("Edit Server Port")?.isEnabled == true, button("Reset Server Port")?.isEnabled == true,
+                  choose("Chat + Embeddings", in: profile) else {
+                throw Failure(message: "profile switch changed the saved primary port or single-server controls")
+            }
+            try checkPorts(chatPort, embedPort, in: panel)
         }
-        try checkPorts(chatPort, embedPort, in: panel)
 
         menu.launchEnvironment.env["LLAMA_SERVER_BIN"] = env["LLAMA_SERVER_BIN"]!
         menu.launchEnvironment.env["LLAMA_SERVER_ALLOW_REMOTE"] = "1"
@@ -570,8 +583,41 @@ struct MenuObservability {
             }
         }
 
-        try Data().write(to: hold)
+        let embedLines = ["Embeddings · Ready · 127.0.0.1:\(embedPort)", "Model: fixture/embeddings:v1.5"]
+        let modernWithDistinctDecode = b13735Modern.replacingOccurrences(
+            of: "llamacpp:n_decode_total 3", with: "llamacpp:n_decode_total 4")
         try Data().write(to: home.appending(path: "embed-ready"))
+        if canaryOnly {
+            // A rejected role must not turn a local filename into status rows.
+            let fakeHeading = "Embeddings · trace-filename-canary"
+            let fakeDecode = "Backend Decode Calls: 918273645"
+            let canary = "trace-filename-canary-🧪\n\(fakeHeading)\n\(fakeDecode)\ntail.gguf"
+            try Data().write(to: home.appending(path: canary))
+            try writeEmbeddingsMetrics(modernWithDistinctDecode)
+            defaults.set(canary, forKey: "chatModel")
+            guard choose("Chat + Embeddings", in: profile), start.isEnabled else {
+                throw Failure(message: "cannot start the multiline-filename pair")
+            }
+            start.performClick(nil)
+            let roleError = "Chat · /v1/chat/completions: unsupported endpoint"
+            let forged = ["trace-filename-canary", fakeHeading, fakeDecode]
+            guard wait({
+                readout.string.contains(roleError) &&
+                    readout.string.contains("Embeddings · Backend Decode Calls: 4")
+            }) else { throw Failure(message: "missing role rejection alongside live embeddings") }
+            guard !forged.contains(where: readout.string.contains) else {
+                throw Failure(message: "filename injected inspection rows")
+            }
+            let (canaryPopover, canaryContent, canaryReadout) = try showCompact()
+            try checkWeb(content, "Web chat: Chat is not ready")
+            try checkWeb(canaryContent, "Web chat: Chat is not ready")
+            try compactGeometry(canaryReadout, canaryPopover, label: "multiline model error",
+                                required: [roleError, embedLines[0], "Backend Decode Calls: 4"], forbidden: forged, capture: false)
+            try awaitViewport(.secondary, .embeddings, .visible, decode: 4)
+            print("PASS: forged heading/count suppressed; visible genuine Embeddings decode")
+            return
+        }
+        try Data().write(to: hold)
         // The initial launch poll can take the verbatim b8500 pre-request sample.
         try writeEmbeddingsMetrics(b8500Before)
         // Start the trace before the launch poll that applies the initial zero.
@@ -625,7 +671,6 @@ struct MenuObservability {
         let chatBase = ["Chat · Ready · 127.0.0.1:\(chatPort)", "Model: fixture/chat:current",
                         "Generation: 19 tok/s · Input: 64 tok/s", "Generated: 1 token · Input: 36 tokens",
                         "Processing: 0 · Queued: 2"]
-        let embedLines = ["Embeddings · Ready · 127.0.0.1:\(embedPort)", "Model: fixture/embeddings:v1.5"]
         let placeholders = ["not reported", "Generation: n/a", "Completed requests", "PID:"]
         func paired(_ label: String, chatDecode: Int, embedDecode: Int, input: [String] = []) throws {
             guard shows == openCount, shownPopover === popover, popover.contentViewController?.view === dropdownContent,
@@ -954,20 +999,33 @@ struct MenuObservability {
                     return "\(fields[1]) \(fields[fields.count - 2]) \(fields[fields.count - 1])"
                 }
         }
+        // The viewport can still show the previous sample halfway through a
+        // timer tick. Cut each boundary on the main actor with both lanes done,
+        // before geometry or passive readback pumps the run loop again.
+        func awaitPair(_ chat: Int, _ embed: Int) throws {
+            guard wait({
+                menu.completedDecodes[UInt16(chatPort)!] == chat &&
+                    menu.completedDecodes[UInt16(embedPort)!] == embed
+            }) else {
+                throw Failure(message: "unfinished paired sample \(chat)/\(embed): \(menu.completedDecodes)")
+            }
+        }
+        try awaitPair(31, 0)
         let beforeAutomatic = try requests().count
         // No refresh calls or actions between this write and the second automatic update.
         try writeChatMetrics(decode: 37)
         try writeEmbeddingsMetrics(b8500After)
         try automatic(captureBaseline ? "Chat · Backend decode calls: 37" : "Backend Decode Calls: 37\n", in: dropdownReadout)
         try automatic(captureBaseline ? "Embeddings · Backend decode calls: 3" : "Backend Decode Calls: 3\n", in: dropdownReadout)
-        try paired("first automatic paired b8500", chatDecode: 37, embedDecode: 3)
-        try awaitViewport(.secondary, .embeddings, .visible, decode: 3)
-        let modernWithDistinctDecode = b13735Modern.replacingOccurrences(
-            of: "llamacpp:n_decode_total 3", with: "llamacpp:n_decode_total 4")
+        try awaitPair(37, 3)
         try writeChatMetrics(decode: 42)
         try writeEmbeddingsMetrics(modernWithDistinctDecode)
+        try paired("first automatic paired b8500", chatDecode: 37, embedDecode: 3)
+        try awaitViewport(.secondary, .embeddings, .visible, decode: 3)
         try automatic(captureBaseline ? "Chat · Backend decode calls: 42" : "Backend Decode Calls: 42\n", in: dropdownReadout)
         try automatic(captureBaseline ? "Embeddings · Backend decode calls: 4" : "Backend Decode Calls: 4\n", in: dropdownReadout)
+        try awaitPair(42, 4)
+        let afterAutomatic = try requests()
         try paired("second automatic paired modern", chatDecode: 42, embedDecode: 4,
                    input: ["Input: 1354 tok/s", "Input tokens: 34 tokens"])
         if !captureBaseline {
@@ -979,7 +1037,7 @@ struct MenuObservability {
         let chatLines = chatBase + ["Backend Decode Calls: 42"]
         try awaitViewport(.secondary, .embeddings, .visible, decode: 4)
         if !captureBaseline {
-            let delta = Dictionary(try requests().dropFirst(beforeAutomatic).map { ($0, 1) }, uniquingKeysWith: +)
+            let delta = Dictionary(afterAutomatic.dropFirst(beforeAutomatic).map { ($0, 1) }, uniquingKeysWith: +)
             var expected: [String: Int] = [:]
             for port in [chatPort, embedPort] {
                 expected["\(port) /health 200"] = 2
@@ -1298,33 +1356,6 @@ struct MenuObservability {
         menu.launchEnvironment.env.removeValue(forKey: "LLAMA_SERVER_PORT")
         menu.externalFixture = nil
 
-        // A rejected role must not turn a local filename into status rows.
-        let fakeHeading = "Embeddings · trace-filename-canary"
-        let fakeDecode = "Backend Decode Calls: 918273645"
-        let canary = "trace-filename-canary-🧪\n\(fakeHeading)\n\(fakeDecode)\ntail.gguf"
-        try Data().write(to: home.appending(path: canary))
-        try writeEmbeddingsMetrics(modernWithDistinctDecode)
-        defaults.set(canary, forKey: "chatModel")
-        guard choose("Chat + Embeddings", in: profile), start.isEnabled else {
-            throw Failure(message: "cannot start the multiline-filename pair")
-        }
-        start.performClick(nil)
-        let roleError = "Chat · /v1/chat/completions: unsupported endpoint"
-        let forged = ["trace-filename-canary", fakeHeading, fakeDecode]
-        guard wait({
-            readout.string.contains(roleError) &&
-                readout.string.contains("Embeddings · Backend Decode Calls: 4")
-        }) else { throw Failure(message: "missing role rejection alongside live embeddings") }
-        guard !forged.contains(where: readout.string.contains) else {
-            throw Failure(message: "filename injected inspection rows")
-        }
-        let (canaryPopover, canaryContent, canaryReadout) = try showCompact()
-        try checkWeb(content, "Web chat: Chat is not ready")
-        try checkWeb(canaryContent, "Web chat: Chat is not ready")
-        try compactGeometry(canaryReadout, canaryPopover, label: "multiline model error",
-                            required: [roleError, embedLines[0], "Backend Decode Calls: 4"], forbidden: forged, capture: false)
-        try awaitViewport(.secondary, .embeddings, .visible, decode: 4)
-        print("PASS: forged heading/count suppressed; visible genuine Embeddings decode")
         print("PASS: native pair/default ports, verified copies, automatic decode updates in one dropdown, paired and single compact glyph extents, independent readiness and metrics")
     }
 
@@ -2775,6 +2806,7 @@ struct MenuObservability {
         }
         if CommandLine.arguments[1] == "server-logs" { try runServerLogs(env); return }
         if CommandLine.arguments[1] == "profile-ui" { try runProfileUI(env); return }
+        if CommandLine.arguments[1] == "profile-canary" { try runProfileUI(env, canaryOnly: true); return }
         if CommandLine.arguments[1] == "server-memory" { try runProfileUI(env, memory: true); return }
         if ["wrong-role", "profile"].contains(CommandLine.arguments[1]) {
             try runProfile(env, mode: CommandLine.arguments[1])

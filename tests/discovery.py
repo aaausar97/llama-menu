@@ -177,7 +177,7 @@ if sys.argv[2:] in (['--host-port'], ['--lifecycle-ui']):
     sys.exit(host_port_fixture(sys.argv[2][2:]))
 
 
-def check_refresh_trace(stderr, enabled):
+def check_refresh_trace(stderr, enabled, *, canary=False):
     events = [json.loads(line) for line in stderr.splitlines() if line.startswith('{"elapsed_ms":')]
     if not enabled:
         assert not events, 'trace emitted without exact launch opt-in'
@@ -232,8 +232,20 @@ def check_refresh_trace(stderr, enabled):
         assert set(payload) == enums.keys() | extra, (kind, payload)
         assert all(payload[name] in values for name, values in enums.items())
     first, *reopens = [p for _, kind, p in rows if kind == 'shown' and p['state'] == 'open']
-    assert reopens and all(p['surface'] == first['surface'] for p in reopens)
+    assert all(p['surface'] == first['surface'] for p in reopens)
     assert rows[0][1] == 'shown'
+    assert not any('trace-filename-canary' in line or '918273645' in line
+                   for line in stderr.splitlines() if line.startswith('{"elapsed_ms":')), 'multiline model error forged a trace value'
+    if canary:
+        canary_open = max(i for i, (_, kind, p) in enumerate(rows) if kind == 'shown' and p['state'] == 'open')
+        canary_viewports = [p for _, kind, p in rows[canary_open:] if kind == 'viewport' and p['observation'] == 'cooldown']
+        assert any(p['lane'] == 'primary' and p['role'] == 'chat' and p['state'] == 'absent'
+                   for p in canary_viewports), 'Chat without a telemetry row was not absent'
+        assert any(p['lane'] == 'secondary' and p['role'] == 'embeddings' and p['state'] == 'visible' and p['decode'] == 4
+                   for p in canary_viewports), 'multiline error hid or replaced the real Embeddings decode'
+        print('PASS: multiline model error neither forged a trace value nor hid the tagged Embeddings decode')
+        return
+    assert reopens
     paired_open = next(i for i, (_, kind, p) in enumerate(rows[1:], 1)
                        if kind == 'shown' and p['state'] == 'open')
     paired_close = next(i for i in range(paired_open + 1, len(rows)) if rows[i][1] == 'shown')
@@ -273,14 +285,6 @@ def check_refresh_trace(stderr, enabled):
                                                 'prompt_tokens_seconds': 999})
     assert any(kind == 'apply' and p['poll'] == reset_scrape['poll'] and p['state'] == 'reset'
                for _, kind, p in rows)
-    canary_open = max(i for i, (_, kind, p) in enumerate(rows) if kind == 'shown' and p['state'] == 'open')
-    canary_viewports = [p for _, kind, p in rows[canary_open:] if kind == 'viewport' and p['observation'] == 'cooldown']
-    assert not any('trace-filename-canary' in line or '918273645' in line
-                   for line in stderr.splitlines() if line.startswith('{"elapsed_ms":')), 'multiline model error forged a trace value'
-    assert any(p['lane'] == 'primary' and p['role'] == 'chat' and p['state'] == 'absent'
-               for p in canary_viewports), 'Chat without a telemetry row was not absent'
-    assert any(p['lane'] == 'secondary' and p['role'] == 'embeddings' and p['state'] == 'visible' and p['decode'] == 4
-               for p in canary_viewports), 'multiline error hid or replaced the real Embeddings decode'
 
     single_live = next((i for i, (_, kind, p) in enumerate(rows)
                         if kind == 'viewport' and p['lane'] == 'primary' and p['role'] == 'embeddings'
@@ -300,12 +304,19 @@ def check_refresh_trace(stderr, enabled):
     assert stopped, 'no reopened Stopped viewport before the next primary poll'
     assert all('poll' not in p for p in stopped), (
         f'reopened Stopped viewport must not carry a poll (prior live Embeddings poll {live_poll}): {stopped}')
-    print('PASS: multiline model error neither forged a trace value nor hid the tagged Embeddings decode')
     print('PASS: reopened Stopped viewport has no poll before the next primary poll')
     print(f'PASS: trace JSONL, {len(rows)} bounded events, decode 0→3→4 in one open view, stable surface across reopen')
 
 
 def profile_fixture(mode):
+    result = run_profile_fixture(mode)
+    # Give the passive multiline check its own process, home and bounded trace.
+    if result == 0 and mode == 'profile-ui' and os.environ.get('CAPTURE_BASELINE') != '1':
+        return run_profile_fixture('profile-canary')
+    return result
+
+
+def run_profile_fixture(mode):
     home = root / mode
     home.mkdir(mode=0o700)
     for name in ('chat.gguf', 'nomic-embed-text-v1.5.Q4_K_M.gguf', 'reject.gguf'):
@@ -346,7 +357,7 @@ def profile_fixture(mode):
                 sys.stdout.buffer.write(stdout)
                 print('PASS: GUI stdout/stderr did not echo child lines in either auth mode')
                 return 0
-            if mode in ('profile-ui', 'server-memory'):
+            if mode in ('profile-ui', 'profile-canary', 'server-memory'):
                 controlled = home / 'controlled-llama-server'
                 shutil.copy2(root / 'llama-server', controlled)
                 fixture['CONTROLLED_SERVER'] = str(controlled)
@@ -355,7 +366,7 @@ def profile_fixture(mode):
                 fixture['SERVER_MEMORY_FIXTURE'] = str(home)
                 fixture.pop('LLAMA_MENU_REFRESH_TRACE', None)
                 fixture.pop('CAPTURE_BASELINE', None)
-            if mode != 'profile-ui':
+            if mode not in ('profile-ui', 'profile-canary'):
                 # Wrong-role also exercises six independent guarded child lifecycles.
                 return subprocess.run([root / 'menu-observability', mode], env=fixture,
                                       timeout=75 if mode == 'wrong-role' else 35).returncode
@@ -372,7 +383,7 @@ def profile_fixture(mode):
                 stderr = stderr_path.read_text()
                 sys.stderr.write(stderr)
             if result.returncode == 0 and not baseline:
-                check_refresh_trace(stderr, trace_enabled)
+                check_refresh_trace(stderr, trace_enabled, canary=mode == 'profile-canary')
             return result.returncode
 
 

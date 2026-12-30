@@ -1288,14 +1288,13 @@ struct MenuObservability {
         guard menu.selectedModel != selected && context.isEnabled else { throw Failure(message: "Settings click ignored") }
         key(settingsTable, "\u{f701}", 125)
         key(settingsTable, "\u{3}", 76)
-        button("Refresh Server")?.performClick(nil)
         panel.makeFirstResponder(context)
         app.sendAction(NSSelectorFromString("openInspection"), to: menu, from: nil)
         guard panel.firstResponder === settingsTable, settingsTable.selectedRow == 1, context.isEnabled,
               menu.selectedModel == selected, !menu.isRunning, menu.modelLaunches == launches else {
             throw Failure(message: "Settings refocus, selection or launch isolation failed")
         }
-        print("PASS: occupied dropdown and Settings click, arrows, Return/Enter, refresh, handoff and refocus")
+        print("PASS: occupied dropdown and Settings click, arrows, Return/Enter, handoff and refocus")
         menu.launchEnvironment.env.removeValue(forKey: "LLAMA_SERVER_PORT")
         menu.externalFixture = nil
 
@@ -1391,11 +1390,11 @@ struct MenuObservability {
                         compact.contains(where: { $0.contains("/v1/chat/completions") && $0.contains("unsupported") }),
                         "compact wrong-role status lost the actionable route error")
             let healthChecks = logs().filter { $0.contains("/health ") }.count
-            try send("Refresh Server")
+            try require(item("Retry Chat Check") == nil, "permanent wrong-role rejection exposed a retry")
             try require(wait { menu.checkHealth(); return logs().filter { $0.contains("/health ") }.count >= healthChecks + 2 },
-                        "wrong-role refresh did not finish")
+                        "wrong-role checks did not finish")
             try require(logs().filter { $0.hasSuffix("/v1/chat/completions 501") }.count == 1,
-                        "refresh replayed permanent wrong-role evidence or the initial probe was missing")
+                        "polling replayed permanent wrong-role evidence or the initial probe was missing")
             try Data("""
                 llamacpp:prompt_tokens_total 0
                 llamacpp:prompt_tokens_seconds 0
@@ -1607,9 +1606,9 @@ struct MenuObservability {
                     "periodic chat poll did not finish")
         try require(logs().filter { $0.contains("/v1/chat/completions ") }.count == 1 && !ready(chatPort),
                     "periodic poll replayed failed chat evidence")
-        try send("Refresh Server")
+        try send("Retry Chat Check")
         try require(wait { ready(chatPort) && item(api)?.isEnabled == true } && pid(chatPort, "chat.gguf") == original,
-                    "Refresh Server did not recover chat on the original listener")
+                    "explicit retry did not recover chat on the original listener")
         defaults.set(true, forKey: "combinedProfile")
         defaults.set("chat.gguf", forKey: "chatModel")
         defaults.set(embedding, forKey: "embeddingsModel")
@@ -1639,9 +1638,9 @@ struct MenuObservability {
                     "transient embedding failure affected chat readiness or exposed embeddings copies")
         let firstEmbed = pid(embedPort, embedding)!
         try FileManager.default.removeItem(at: embedGate)
-        try send("Refresh Server")
+        try send("Retry Embeddings Check")
         try require(wait { ready(embedPort) && ready(chatPort) } && pid(embedPort, embedding) == firstEmbed,
-                    "Refresh Server did not recover embeddings on the original listener")
+                    "explicit retry did not recover embeddings on the original listener")
         try require(firstEmbed != original, "pair did not have distinct children")
 
         try copy(api, "http://127.0.0.1:\(chatPort)/v1")
@@ -1658,11 +1657,12 @@ struct MenuObservability {
                     logs().filter { $0.hasSuffix("/v1/\(embedPath) 503") }.count == 1,
                     "transient role evidence was retried more than once")
         let samples = menu.completedDetails
-        try send("Refresh Server")
-        try require(wait { menu.completedDetails >= samples + 2 }, "Refresh Server did not resample both roles")
+        try require(item("Retry Chat Check") == nil && item("Retry Embeddings Check") == nil, "ready roles exposed a retry")
+        menu.checkHealth()
+        try require(wait { menu.completedDetails >= samples + 2 }, "health check did not resample both roles")
         try require(logs().filter { $0.contains("/v1/\(chatPath) ") || $0.contains("/v1/\(embedPath) ") }.count == 4,
-                    "Refresh Server replayed successful role evidence")
-        print("PASS: transient chat and embeddings evidence retried via explicit refresh on the same listeners; periodic poll and successful cache did not replay inference")
+                    "health check replayed successful role evidence")
+        print("PASS: explicit retries recovered transient role failures on the same listeners; polling did not replay inference")
         let chatBody = #"{"model":"fixture/chat:current","messages":[{"role":"user","content":"fixture request"}]}"#
         let embedBody = #"{"model":"fixture/embeddings:v1.5","input":"fixture request"}"#
         func post(_ port: String, _ path: String, _ body: String, expected: Int) throws {
@@ -1716,7 +1716,7 @@ struct MenuObservability {
                         "\(role) endpoint did not refuse a real connection: \(String(describing: observed))")
             let newTotal = embeddings ? "53" : "97"
             try Data(newTotal.utf8).write(to: home.appending(path: embeddings ? "chat-metrics" : "embed-metrics"), options: .atomic)
-            try send("Refresh Server")
+            menu.checkHealth()
             try require(wait {
                 failedCopies.allSatisfy { item($0)?.isEnabled == false } &&
                     menu.titles.contains(embeddings
@@ -1969,8 +1969,8 @@ struct MenuObservability {
         let menu = FixtureMenu(preferences: defaults, clipboard: { copied.append($0) })
         let app = NSApplication.shared
         let api = "Copy API Endpoint (/v1)", model = "Copy Advertised Model ID"
-        func wait(_ condition: () -> Bool) -> Bool {
-            let deadline = ContinuousClock.now + .seconds(4)
+        func wait(_ seconds: Int = 4, _ condition: () -> Bool) -> Bool {
+            let deadline = ContinuousClock.now + .seconds(seconds)
             while !condition(), ContinuousClock.now < deadline {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.02))
             }
@@ -2073,6 +2073,7 @@ struct MenuObservability {
         }
 
         if lifecycleUI {
+            panel.setContentSize(NSSize(width: 490, height: 702))
             guard let status = menu.statusItem.button, let parent = status.superview else {
                 throw Failure(message: "no status button anchor")
             }
@@ -2097,14 +2098,14 @@ struct MenuObservability {
             defer { NotificationCenter.default.removeObserver(observer) }
             func dropdown() throws -> NSView {
                 if shown?.isShown != true { status.performClick(nil) }
-                guard wait({ shown?.isShown == true }), let view = shown?.contentViewController?.view else {
+                guard wait(4, { shown?.isShown == true }), let view = shown?.contentViewController?.view else {
                     throw Failure(message: "no rendered dropdown")
                 }
                 return view
             }
             defer { shown?.close() }
             func descendants<T: NSView>(_ view: NSView, _ type: T.Type) -> [T] {
-                (view as? T).map { [$0] } ?? view.subviews.flatMap { descendants($0, type) }
+                ((view as? T).map { [$0] } ?? []) + view.subviews.flatMap { descendants($0, type) }
             }
             func visibleButton(_ title: String, in view: NSView) -> NSButton? {
                 view.layoutSubtreeIfNeeded()
@@ -2113,21 +2114,37 @@ struct MenuObservability {
                         b.bounds.width >= b.intrinsicContentSize.width - 1 ? b : nil
                 }
             }
-            func expectRefreshRow(in view: NSView, _ surface: String) throws {
-                try require(!descendants(view, NSButton.self).contains { $0.title == "Refresh Chat" },
-                            "\(surface) still contains Refresh Chat")
-                guard let refresh = visibleButton("Refresh Server", in: view), let refreshParent = refresh.superview,
-                      let web = visibleButton("Open Web Chat", in: view), let webParent = web.superview,
-                      let row = descendants(view, NSStackView.self).first(where: {
-                          $0.arrangedSubviews.first === refresh
-                      }) else {
-                    throw Failure(message: "\(surface): Refresh Server or Open Web Chat missing, hidden or clipped")
+            func expectActions(in view: NSView, _ surface: String, pair: Bool = false, retry: String? = nil) throws {
+                view.layoutSubtreeIfNeeded()
+                let buttons = descendants(view, NSButton.self)
+                try require(view.bounds.width == 490 && !buttons.contains { $0.title.hasPrefix("Refresh ") },
+                            "\(surface): expected width 490 and no obsolete refresh action, got \(view.bounds.width)")
+                let top = pair ? ["Start Pair", "Stop Pair", "Open Web Chat"] : ["Start Server", "Stop Server", "Open Web Chat"]
+                let rows = descendants(view, NSStackView.self).filter {
+                    !$0.isHiddenOrHasHiddenAncestor && $0.arrangedSubviews.allSatisfy {
+                        ($0 as? NSButton).map { !($0 is NSPopUpButton) } ?? false
+                    }
                 }
-                let refreshRect = refreshParent.convert(refresh.alignmentRect(forFrame: refresh.frame), to: view)
-                let webRect = webParent.convert(web.alignmentRect(forFrame: web.frame), to: view)
-                try require(row.arrangedSubviews.count == 2 && row.arrangedSubviews.last === web &&
-                            abs(webRect.minX - refreshRect.maxX - row.spacing) <= 1,
-                            "\(surface): Open Web Chat is not immediately beside Refresh Server")
+                let groups = rows.map { row in
+                    row.arrangedSubviews.compactMap { $0 as? NSButton }.filter { !$0.isHidden }.map(\.title)
+                }
+                let titles = groups.flatMap { $0 }
+                try require(groups.contains(top) && groups.allSatisfy { !$0.isEmpty } &&
+                            Set(titles).count == titles.count &&
+                            titles.filter { $0.hasPrefix("Retry ") } == (retry.map { [$0] } ?? []),
+                            "\(surface): wrong action rows \(groups)")
+                for title in titles {
+                    try require(visibleButton(title, in: view) != nil, "\(surface): \(title) is clipped")
+                }
+                let topRow = rows[groups.firstIndex(of: top)!]
+                let bounds = topRow.convert(topRow.bounds, to: view)
+                let readout = descendants(view, NSTextView.self).first!
+                try require(view.bounds.maxY - bounds.maxY <= 16 &&
+                            top.map { visibleButton($0, in: view)!.convert(.zero, to: view).x }
+                                .elementsEqual(topRow.arrangedSubviews.filter { !$0.isHidden }
+                                    .map { $0.convert(.zero, to: view).x }.sorted()) &&
+                            bounds.minY >= readout.convert(readout.visibleRect, to: view).maxY,
+                            "\(surface): top actions are not first and left to right")
             }
             func expect(_ title: String, enabled: Bool, in view: NSView, _ surface: String) throws {
                 guard let control = visibleButton(title, in: view) else {
@@ -2181,24 +2198,67 @@ struct MenuObservability {
                             RuntimeID.readLive(prior.pid) == nil, "\(surface) did not reap the exact child")
             }
 
+            func requests(_ route: String) -> [Substring] {
+                let log = (try? String(contentsOf: home.appending(path: "requests"), encoding: .utf8)) ?? ""
+                return log.split(separator: "\n").filter { $0.contains(" \(route) ") }
+            }
             let compact = try dropdown()
+            for view in [compact, content] {
+                try expect("Start Server", enabled: false, in: view, "no selected model")
+            }
             try select("fixture.gguf", in: compact)
             try changeSetting(NSSegmentedControl.self, "Context Size") { control in
                 control.selectedSegment = (0..<control.segmentCount).first { control.label(forSegment: $0) == "4K" }!
             }
             try require(!menu.isRunning && (try launches()).isEmpty, "selection or tuning launched a child")
-            try require(item("Refresh Chat") == nil, "single-server menu still contains Refresh Chat")
             for (surface, view) in [("Dropdown", compact), ("Settings", content)] {
-                try expectRefreshRow(in: view, "\(surface) (Single Server)")
+                try expectActions(in: view, "\(surface) (Single Server)")
                 try expect("Start Server", enabled: true, in: view, surface)
                 for title in ["Stop Server", "Restart Server", "Unload Model"] {
                     try expect(title, enabled: false, in: view, surface)
                 }
             }
-            try require(click("Start Server", in: compact, "Dropdown") && wait { owned(old) != nil },
-                        "initial visible Start did not become ready")
+            let roleGate = home.appending(path: "hold-chat-route")
+            try Data().write(to: roleGate)
+            try require(click("Start Server", in: compact, "Dropdown") && wait {
+                [compact, content].allSatisfy { visibleButton("Retry Chat Check", in: $0)?.isEnabled == true }
+            }, "transient single-server failure did not offer a visible retry in both views")
+            try expectActions(in: compact, "Dropdown (Chat check failed)", retry: "Retry Chat Check")
+            try expectActions(in: content, "Settings (Chat check failed)", retry: "Retry Chat Check")
+            let started = try launches()
+            let healthBeforeRetry = requests("/health").count
+            try FileManager.default.removeItem(at: roleGate)
+            try require(wait(7) { requests("/health").count > healthBeforeRetry } &&
+                        requests("/v1/chat/completions").count == 1 && owned(old) == nil,
+                        "automatic polling retried a failed role check")
+            try require(click("Retry Chat Check", in: compact, "Dropdown") && wait { owned(old) != nil } &&
+                        (try launches()) == started && requests("/v1/chat/completions").count == 2 &&
+                        [compact, content].allSatisfy { button("Retry Chat Check", in: $0) == nil },
+                        "explicit Chat check did not recover in place and remove the retry")
             let tuned = try argv(owned(old)!.runtime)
             try require(tuned.firstIndex(of: "--ctx-size").map { tuned[$0 + 1] } == "4096", "Start ignored saved context")
+            let arrival = home.appending(path: "newly-discovered.gguf")
+            let holdHealth = home.appending(path: "hold-chat")
+            let original = owned(old)!.runtime
+            try Data().write(to: arrival)
+            try Data().write(to: holdHealth)
+            try require(wait(7) {
+                [compact, content].allSatisfy { view in
+                    descendants(view, NSTableView.self).first?.numberOfRows == 4 &&
+                        button(api, in: view)?.isEnabled == false
+                }
+            }, "timer did not discover the new model and withhold copies in both open views")
+            try FileManager.default.removeItem(at: holdHealth)
+            try FileManager.default.removeItem(at: arrival)
+            try Data("llamacpp:n_decode_total 47\n".utf8).write(to: home.appending(path: "chat-metrics"), options: .atomic)
+            try require(wait(7) {
+                [compact, content].allSatisfy { view in
+                    descendants(view, NSTableView.self).first?.numberOfRows == 3 &&
+                        button(api, in: view)?.isEnabled == true &&
+                        descendants(view, NSTextView.self).first?.string.contains("Backend Decode Calls: 47") == true
+                }
+            } && owned(old)?.runtime == original && requests("/v1/chat/completions").count == 2,
+                        "timer did not recover health, remove the model and update telemetry without inference")
             for (surface, view) in [("Dropdown", compact), ("Settings", content)] {
                 let prior = owned(old)!.runtime
                 let file = (try argv(prior))[1].hasSuffix("/fixture.gguf") ? "alternate.gguf" : "fixture.gguf"
@@ -2291,7 +2351,7 @@ struct MenuObservability {
                             "\(surface) busy Start did not protect the unrelated listener")
                 try assertNoOccupied(view, surface)
                 stopSentinel(outside)
-                // Leave the old inventory injected, and do not press Refresh.
+                // Retry with the old inventory still injected.
                 try require(click("Start Server", in: view, surface) && wait { owned(bind) != nil } &&
                             (try health(bind)) == .ready, "\(surface) Start did not recover the freed port")
                 menu.externalFixture = nil
@@ -2318,19 +2378,45 @@ struct MenuObservability {
             for surface in ["Dropdown", "Settings"] {
                 try choose("Server Profile", "Chat + Embeddings")
                 try edit("Embeddings Port", defaults.string(forKey: "embeddingsPort") ?? "8081", String(late.port))
+                let view = surface == "Dropdown" ? try dropdown() : content
+                try expectActions(in: view, "\(surface) (stopped pair)", pair: true)
+                if surface == "Dropdown" {
+                    menu.failure = nil
+                    let before = try launches()
+                    try require(click("Start Pair", in: view, surface) &&
+                                wait { descendants(view, NSTextView.self).first?.string.contains("Select both") == true } &&
+                                (try launches()) == before,
+                                "pair launch inferred model selections")
+                }
                 try choose("Chat Model", "fixture.gguf")
                 try choose("Embeddings Model", embedding)
-                let view = surface == "Dropdown" ? try dropdown() : content
                 for role in ["Chat", "Embeddings"] {
                     try expect("Start \(role)", enabled: true, in: view, surface)
                     try expect("Stop \(role)", enabled: false, in: view, surface)
                     try expect("Restart \(role)", enabled: false, in: view, surface)
                 }
-                try require(click("Start Chat", in: view, surface) && wait { chatRuntime() != nil } &&
-                            click("Start Embeddings", in: view, surface) && wait { embedRuntime() != nil },
-                            "\(surface) did not start both role controls")
-                try require(item("Refresh Chat") == nil, "paired menu still contains Refresh Chat")
-                try expectRefreshRow(in: view, "\(surface) (Chat + Embeddings)")
+                let gate = home.appending(path: "hold-embed-route")
+                let embedProbes = requests("/v1/embeddings").count
+                let chatProbes = requests("/v1/chat/completions").count
+                try Data().write(to: gate)
+                try require(click("Start Pair", in: view, surface) &&
+                            wait { chatRuntime() != nil && visibleButton("Retry Embeddings Check", in: view)?.isEnabled == true },
+                            "\(surface) did not start pair with a contextual retry")
+                try expectActions(in: view, "\(surface) (paired failure)", pair: true, retry: "Retry Embeddings Check")
+                let beforeRetry = try launches()
+                try FileManager.default.removeItem(at: gate)
+                try require(click("Retry Embeddings Check", in: view, surface) && wait { embedRuntime() != nil } &&
+                            (try launches()) == beforeRetry &&
+                            requests("/v1/embeddings").count == embedProbes + 2 &&
+                            requests("/v1/chat/completions").count == chatProbes + 1,
+                            "\(surface) role retry relaunched or replayed the sibling probe")
+                try expectActions(in: view, "\(surface) (ready pair)", pair: true)
+                let stoppedChat = chatRuntime()!, stoppedEmbed = embedRuntime()!
+                try require(click("Stop Pair", in: view, surface) &&
+                            wait { RuntimeID.readLive(stoppedChat.pid) == nil && RuntimeID.readLive(stoppedEmbed.pid) == nil &&
+                                visibleButton("Start Pair", in: view)?.isEnabled == true } &&
+                            click("Start Pair", in: view, surface) && wait { chatRuntime() != nil && embedRuntime() != nil },
+                            "\(surface) pair stop and start did not reap and replace both fixture children")
                 for (role, identity) in [("Chat", chatRuntime), ("Embeddings", embedRuntime)] {
                     try expect("Start \(role)", enabled: false, in: view, surface)
                     try expect("Stop \(role)", enabled: true, in: view, surface)
@@ -2353,6 +2439,7 @@ struct MenuObservability {
                 try choose("Server Profile", "Single Server")
                 let singleView = surface == "Dropdown" ? try dropdown() : content
                 try select("alternate.gguf", in: singleView)
+                try expectActions(in: singleView, "\(surface) (pair under Single Server)")
                 try require(chatRuntime() == chat && embedRuntime() == embed && menu.confirmations == confirmations,
                             "\(surface) profile or model selection touched the pair")
                 menu.allowReplacement = false
@@ -2370,7 +2457,7 @@ struct MenuObservability {
                 try stopSingle(in: singleView, surface, old)
                 shown?.close()
             }
-            print("PASS: visible Chat and Embeddings Start/Stop/Restart plus pair→Single Cancel and confirm in both surfaces")
+            print("PASS: both 490pt views show ordered, unique, unclipped actions; pair and role controls, contextual retry, automatic refresh, and confirmed Single replacement")
             return
         }
 
@@ -2972,7 +3059,6 @@ struct MenuObservability {
         }
         guard var readout = controls(content, NSTextView.self).first,
               let table = controls(content, NSTableView.self).first,
-              let refreshServer = button("Refresh Server", in: content),
               let browser = button("Open Web Chat", in: content),
               var endpoint = button("Copy API Endpoint (/v1)", in: content),
               var model = button("Copy Advertised Model ID", in: content) else {
@@ -2985,7 +3071,7 @@ struct MenuObservability {
             [readout, endpoint, model].allSatisfy(visible) && menu.webOpens == 0 &&
                 otherVisibleWindows.allSatisfy { $0 === panel || $0 === modal } &&
                 (panel === dropdown
-                    ? popover.isShown && settingsWindow() == nil && [table, refreshServer, browser, settings].allSatisfy(visible)
+                    ? popover.isShown && settingsWindow() == nil && [table, browser, settings].allSatisfy(visible)
                     : settingsWindow() === panel && !popover.isShown)
         }
         func require(_ condition: Bool, _ reason: String) throws {
@@ -3065,34 +3151,29 @@ struct MenuObservability {
 
         let alternate = URL(fileURLWithPath: env["LLAMA_MODELS_DIR"]! + "/alternate.gguf")
         try Data().write(to: alternate)
-        let beforeRescan = menu.completedDetails
-        try require(panel.makeFirstResponder(refreshServer) && invoke(refreshServer) && sameSurface() &&
-                    table.numberOfRows == 2 && table.selectedRow == 1 && panel.firstResponder === refreshServer &&
-                    wait(.default, 2) { menu.completedDetails > beforeRescan },
-                    "Refresh Server did not recheck and discover the added model without losing selection")
+        try require(panel.makeFirstResponder(browser) && wait { table.numberOfRows == 2 } &&
+                    sameSurface() && table.selectedRow == 1 && panel.firstResponder === browser,
+                    "automatic model discovery lost focus or selection")
         guard let refreshedCell = cell(1) else { throw Failure(message: "model row missing after rescan") }
         let file = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
         try file.truncate(atOffset: 2_000_000)
         try file.close()
-        try require(panel.makeFirstResponder(table) && invoke(refreshServer) && sameSurface() &&
-                    cell(1) === refreshedCell && refreshedCell.stringValue.contains("(2 MB) ✓") &&
+        try require(panel.makeFirstResponder(table) && wait { refreshedCell.stringValue.contains("(2 MB) ✓") } &&
+                    sameSurface() && cell(1) === refreshedCell &&
                     panel.firstResponder === table && table.selectedRow == 1,
                     "a model label change replaced its cell or lost focus")
 
-        // Let the second refresh finish, then repeat the action while a check is in flight.
-        try require(wait(.default, 2) { menu.completedDetails > beforeRescan + 1 }, "second Refresh Server did not check")
-        let inventoryCount = menu.inventoryCalls
         menu.holdDetails = true
-        try require(panel.makeFirstResponder(refreshServer) && invoke(refreshServer) &&
-                    wait(.default, 2) { menu.heldDetails != nil } &&
-                    sameSurface() && menu.inventoryCalls == inventoryCount + 1 &&
-                    panel.firstResponder === refreshServer && table.selectedRow == 1 &&
+        try require(panel.makeFirstResponder(browser) && wait { menu.heldDetails != nil } &&
+                    sameSurface() && panel.firstResponder === browser && table.selectedRow == 1 &&
                     readout.string.contains("Chat · Ready · \(target)"),
-                    "Refresh Server did not recheck the current address in place")
-        try require(invoke(refreshServer) && invoke(refreshServer) &&
-                    !wait(.default, 1) { menu.inventoryCalls != inventoryCount + 1 } &&
-                    sameSurface() && panel.firstResponder === refreshServer && table.selectedRow == 1,
-                    "overlapping refreshes started a second poll or reset focus")
+                    "polling did not recheck the current address in place")
+        let inventoryCount = menu.inventoryCalls
+        menu.checkHealth()
+        menu.checkHealth()
+        try require(!wait(.default, 1) { menu.inventoryCalls != inventoryCount } &&
+                    sameSurface() && panel.firstResponder === browser && table.selectedRow == 1,
+                    "overlapping checks started a second poll or reset focus")
         let beforeRelease = menu.completedDetails
         menu.holdDetails = false
         menu.heldDetails?.resume()
@@ -3101,19 +3182,21 @@ struct MenuObservability {
 
         let readyGate = URL(fileURLWithPath: env["READY_GATE"]!)
         try FileManager.default.removeItem(at: readyGate)
-        try require(invoke(refreshServer) && wait(.default, 2) { readout.string.contains("Chat · Starting · \(target)") } &&
-                    sameSurface() && panel.firstResponder === refreshServer && table.selectedRow == 1 &&
+        menu.checkHealth()
+        try require(wait(.default, 2) { readout.string.contains("Chat · Starting · \(target)") } &&
+                    sameSurface() && panel.firstResponder === browser && table.selectedRow == 1 &&
                     !endpoint.isEnabled && !model.isEnabled,
-                    "Refresh Server did not render loading or withhold copies at the same address")
+                    "health check did not render loading or withhold copies at the same address")
         let launches = menu.modelLaunches
         try require(panel.makeFirstResponder(table), "could not focus the disabled model row")
         sendKey("\r", code: 36)
         try require(menu.modelLaunches == launches, "Return dispatched a disabled model launch")
         try Data().write(to: readyGate)
-        try require(panel.makeFirstResponder(refreshServer) && invoke(refreshServer) &&
+        menu.checkHealth()
+        try require(panel.makeFirstResponder(browser) &&
                     wait(.default, 2) { rate() > 0 && endpoint.isEnabled && model.isEnabled } &&
-                    sameSurface() && panel.firstResponder === refreshServer && table.selectedRow == 1,
-                    "Refresh Server did not render recovered readiness without losing focus")
+                    sameSurface() && panel.firstResponder === browser && table.selectedRow == 1,
+                    "health check did not render recovered readiness without losing focus")
 
         try require(panel.makeFirstResponder(table), "model list lost keyboard access")
         sendKey("\u{f700}", code: 126)
@@ -3150,7 +3233,7 @@ struct MenuObservability {
         try require(menu.modelLaunches == launches + 1 && menu.selectedModel == "fixture.gguf" &&
                     alternateCell.stringValue.hasSuffix(" ✓") && sameSurface() && table.selectedRow == 1 &&
                     panel.firstResponder === table, "model click launched or lost selection")
-        print("PASS: \(target) Refresh Server rescanned and rechecked without overlap; Tab, Up/Down, Return, keypad Enter and click worked on one dropdown")
+        print("PASS: \(target) automatic model rescan and non-overlapping health checks; Tab, Up/Down, Return, keypad Enter and click worked on one dropdown")
 
         endpoint.performClick(nil)
         try require(wait(.default, 4) { copied == ["http://\(target)/v1"] } && sameSurface(),

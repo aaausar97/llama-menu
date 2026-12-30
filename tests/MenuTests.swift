@@ -439,7 +439,7 @@ struct MenuTests {
         require(menu.serverURL == "http://127.0.0.1:8001" &&
                 menu.rendered?.item(withTitle: api)?.isEnabled == false,
                 "idle fallback did not use saved port or made an unverified port copyable")
-        invoke(menu.rendered!.item(withTitle: "Refresh Server")!)
+        menu.checkHealth()
         let refreshing = menu.rendered
         respond(.ready)
         require(menu.rendered !== refreshing && menu.title.contains("Stopped") && menu.inventoryTarget == loopback,
@@ -467,7 +467,7 @@ struct MenuTests {
         menu.gateProof = true
         menu.updateMenu()
         require(advanced("Custom Flags...")?.isEnabled == false, "auth enabled Custom Flags")
-        invoke(menu.rendered!.item(withTitle: "Refresh Server")!)
+        menu.checkHealth()
         respond(.failed(.refused))
         require(menu.rendered?.item(withTitle: "Start Server")?.isEnabled == true, "free configured port did not restore Start")
         let beforeAuth = history()
@@ -979,8 +979,8 @@ struct MenuTests {
         precondition(!menu.modelLoaded && menu.roleRequests == requests && menu.metricsRequests.isEmpty)
         precondition(copy("Embeddings") == latest && views().allSatisfy { !$0.contains("allocation failed") },
                      "cached proof fabricated new API evidence")
-        let refresh = menu.makeMenu().item(withTitle: "Refresh Server")!
-        _ = menu.perform(refresh.action!, with: refresh)
+        let retry = menu.makeMenu().item(withTitle: "Retry Embeddings Check")!
+        _ = menu.perform(retry.action!, with: retry)
         reply(.ready)
         wait(menu.metricsRequests.count == 1 && menu.modelLoaded, "fresh role proof did not recover")
         menu.metricsRequests.removeFirst().resume(returning: Metrics(generationRate: 0))
@@ -990,7 +990,7 @@ struct MenuTests {
         menu.stopServer()
         wait(!menu.isRunning, "recovered child did not stop")
         precondition(copy("Embeddings") == latest)
-        print("PASS: cached role failure blocks readiness without replaying evidence; manual refresh recovers")
+        print("PASS: cached role failure blocks readiness without replaying evidence; explicit role retry recovers")
         try launch("""
             sleep 1.5
             echo 'libc++abi: terminating due to uncaught exception of type std::bad_alloc: std::bad_alloc' >&2

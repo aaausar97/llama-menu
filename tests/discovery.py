@@ -166,6 +166,9 @@ def host_port_fixture(mode='host-port'):
                    PATH='/usr/bin:/bin', LLAMA_MODELS_DIR=str(home),
                    LLAMA_SERVER_BIN=str(root / 'llama-server'), HOST_PORT_FIXTURE=str(home),
                    SENTINEL_BIN=str(other))
+    if mode == 'lifecycle-ui':
+        fixture['PROFILE_FIXTURE'] = str(home)
+        (home / 'embed-ready').touch()
     fixture.update(zip(('OLD_PORT', 'EARLY_PORT', 'LATE_PORT', 'V6_PORT'), map(str, ports)))
     return subprocess.run([root / 'menu-observability', mode], env=fixture, timeout=55).returncode
 

@@ -138,7 +138,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         var observation = MenuObservation()
         var polling: Task<Void, Never>?
         var proof: (ObservationSelection, Result<String, ProbeError>)?
-        var retryRole = false
+        var retryRole: ObservationSelection?
+        var canRetryRole: Bool {
+            guard child?.stopping == false, showingRoleBlocker, case .failure(let error) = proof?.1 else { return false }
+            switch error {
+            case .timeout, .offline, .refused, .http(408), .http(429), .http(500...599),
+                 .allocation(408), .allocation(429), .allocation(500...599): return true
+            default: return false
+            }
+        }
         var rows: [String] = []
         var error: String? { didSet { startupTimedOut = false } }
         var startupTimedOut = false
@@ -365,10 +373,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         return (models, drafts)
     }
 
-    private func refreshModels() {
+    @discardableResult private func refreshModels() -> Bool {
         let files = scanModelFiles()
+        if let modelFiles, modelFiles.models.elementsEqual(files.models, by: ==),
+           modelFiles.drafts.elementsEqual(files.drafts, by: ==) { return false }
         modelFiles = files
         if !files.models.contains(where: { $0.file == selectedModel }) { selectedModel = "" }
+        return true
     }
 
     func formatSize(_ bytes: Int64) -> String {
@@ -410,7 +421,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         statusItem.button?.action = #selector(toggleDropdown)
         checkHealth()
         let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.checkHealth(retryTransientRole: false, origin: .timer) }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if self.statusPopover.isShown || self.inspection?.panel?.isVisible == true {
+                    if self.refreshModels() { self.updateMenu() }
+                }
+                self.checkHealth(origin: .timer)
+            }
         }
         RunLoop.main.add(timer, forMode: .common)
         let memoryTimer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
@@ -785,20 +802,27 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             item.isEnabled = !changing && enabled
         }
         let canStop = child?.stopping == false
-        if !combined {
+        if combined {
+            control("Start Pair", #selector(startPair), true, key: "s")
+            control("Stop Pair", #selector(stopServer), isRunning || embeddings.child != nil, key: "x")
+        } else {
             control("Start Server", #selector(startServer), canLaunch && !isRunning && !livePair, key: "s")
             control("Stop Server", #selector(stopServer), canStop && !livePair, key: "x")
+        }
+        let web = menu.addItem(withTitle: "Open Web Chat", action: #selector(openWeb), keyEquivalent: "w")
+        web.target = self
+        web.isEnabled = primaryRole != .embeddings && (!combined || modelLoaded) &&
+            (ownedEndpoint ?? next?.endpoint)?.directURL != nil
+        if !combined {
             control("Restart Server", #selector(restartServer), canLaunch && isRunning && !livePair, key: "r")
             control("Unload Model", #selector(unload), canStop && !livePair, key: "u")
             if switchingModel { control("Apply Model", #selector(applyModel), canLaunch) }
         }
         if pairControls {
-            if combined {
-                control("Start Pair", #selector(startPair), true, key: "s")
-            } else {
+            if !combined {
                 control("Apply Single", #selector(applySingle), canLaunch, key: "s")
+                control("Stop Pair", #selector(stopServer), isRunning || embeddings.child != nil, key: "x")
             }
-            control("Stop Pair", #selector(stopServer), isRunning || embeddings.child != nil, key: "x")
             if primaryRole == .embeddings {
                 // A Single Embeddings process still occupies the primary slot.
                 control("Stop Embeddings", #selector(stopEmbeddings), canStop)
@@ -813,6 +837,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 control("Restart Embeddings", #selector(restartEmbeddings), embeddings.child?.stopping == false)
             }
         }
+        for server in [primary, embeddings] where server.canRetryRole {
+            guard let role = server.plan?.role else { continue }
+            let action = server === primary ? #selector(retryPrimaryRole) : #selector(retryEmbeddingsRole)
+            control("Retry \(role.title) Check", action, true)
+        }
         menu.addItem(NSMenuItem.separator())
         let gateway = copyAssociation()
         addCopyItem(.apiEndpoint, gateway: gateway, to: menu)
@@ -821,12 +850,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             addCopyItem(.apiEndpoint, gateway: nil, to: menu, forEmbeddings: true)
             addCopyItem(.modelID, gateway: nil, to: menu, forEmbeddings: true)
         }
-        let wl = NSMenuItem(title: "Open Web Chat", action: #selector(openWeb), keyEquivalent: "w"); wl.target = self; menu.addItem(wl)
-        menu.addItem(withTitle: "Refresh Server", action: #selector(refreshServer), keyEquivalent: "").target = self
         let q = NSMenuItem(title: "Quit", action: #selector(quitApp), keyEquivalent: "q"); q.target = self; menu.addItem(q)
-
-        wl.isEnabled = primary.plan?.role != .embeddings && (!combined || modelLoaded) &&
-            (ownedEndpoint ?? next?.endpoint)?.directURL != nil
         return menu
     }
 
@@ -1727,7 +1751,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
     private func cancelPolling(_ server: Managed) {
         server.polling?.cancel()
         server.polling = nil
-        server.retryRole = false
+        server.retryRole = nil
         server.health = nil
         server.memoryIdentity = nil
         server.rss = nil
@@ -2142,13 +2166,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         }
     }
 
-    @objc private func refreshServer() {
-        refreshModels()
-        checkHealth(retryTransientRole: true, origin: .manual)
-        updateMenu()
+    @objc private func retryPrimaryRole() { retryRole(primary) }
+    @objc private func retryEmbeddingsRole() { retryRole(embeddings) }
+
+    private func retryRole(_ server: Managed) {
+        guard !changing, server.canRetryRole, let selection = server.proof?.0 else { return }
+        server.retryRole = selection
+        if server.polling == nil { schedulePoll(server, attempts: 1, origin: .manual) }
     }
 
-    @objc func checkHealth() { checkHealth(retryTransientRole: false, origin: .check) }
+    @objc func checkHealth() { checkHealth(origin: .check) }
 
     private func traceRole(_ role: ServerRole) -> RefreshTrace.Role {
         role == .chat ? .chat : .embeddings
@@ -2163,7 +2190,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                                   state: state))
     }
 
-    private func checkHealth(retryTransientRole: Bool, origin: RefreshTrace.Origin) {
+    private func checkHealth(origin: RefreshTrace.Origin) {
         // Sample even when the HTTP poll is still in flight. These bounded,
         // synchronous reads never publish an asynchronous result to a new child.
         let mac = readMacMemory()
@@ -2197,14 +2224,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 traceSkip(server, origin: origin, state: .changing)
                 continue
             }
-            if retryTransientRole, case .failure(let error) = server.proof?.1 {
-                switch error {
-                case .timeout, .offline, .refused, .http(408), .http(429), .http(500...599),
-                     .allocation(408), .allocation(429), .allocation(500...599):
-                    server.retryRole = true
-                default: break
-                }
-            }
             guard server.polling == nil else {
                 traceSkip(server, origin: origin, state: .inFlight)
                 continue
@@ -2231,7 +2250,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         server.polling = Task {
             defer {
                 if !Task.isCancelled {
-                    server.retryRole = false
+                    server.retryRole = nil
                     server.polling = nil
                 }
             }
@@ -2343,10 +2362,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                                 continue
                             }
                         }
-                        let retry: Bool
-                        if case .failure = server.proof?.1 { retry = server.retryRole }
-                        else { retry = false }
-                        server.retryRole = false
+                        let retry = server.retryRole == selection
+                        server.retryRole = nil
                         if server.proof?.0 != selection || retry {
                             // Never keep the previous listener's ready/copy state while proving a new one.
                             publish(.loading)
@@ -2573,8 +2590,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         private var pickers: [NSSegmentedControl] = []
         private let readout = NSTextView.scrollableTextView()
         private let chat = NSTextField(wrappingLabelWithString: "")
-        private var refreshBelowBanner: NSLayoutConstraint!
-        private var refreshAtTop: NSLayoutConstraint!
+        private var readoutBelowBanner: NSLayoutConstraint!
+        private var readoutBelowActions: NSLayoutConstraint!
+        private var topActions: NSStackView!
+        private var transitionActions: NSStackView!
+        private var stopPairButton: NSButton!
+        private var trailingKeys: [NSView] = []
         private let modelList = ModelTable()
         private var modelItems: [NSMenuItem] = []
         private var actionButtons: [NSButton] = []
@@ -2587,6 +2608,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         private func settingsControls(target: AppDelegate) -> (NSStackView, [NSView]) {
             pickers = Self.tuningGroups.map { title in
                 let control = NSSegmentedControl(frame: .zero)
+                control.controlSize = .small
+                control.segmentDistribution = .fit
                 control.setAccessibilityLabel(title)
                 control.target = target
                 control.action = #selector(chooseInspectionSetting(_:))
@@ -2632,7 +2655,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             chatModel.identifier = NSUserInterfaceItemIdentifier("chatModel")
             embeddingsModel.identifier = NSUserInterfaceItemIdentifier("embeddingsModel")
             for control in [chatModel, embeddingsModel] {
-                control.widthAnchor.constraint(lessThanOrEqualToConstant: 420).isActive = true
+                control.widthAnchor.constraint(lessThanOrEqualToConstant: 330).isActive = true
                 control.cell?.lineBreakMode = .byTruncatingMiddle
                 control.menu?.autoenablesItems = false
             }
@@ -2674,12 +2697,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 row.spacing = 8
                 return row
             }
-            let refresh = actionRow(["Refresh Server", "Open Web Chat"])
+            let top = actionRow(["Start Server", "Start Pair", "Stop Server", "Stop Pair", "Open Web Chat"])
+            topActions = top
+            stopPairButton = actionButtons.first { $0.title == "Stop Pair" }
+            let transition = actionRow(["Apply Single"])
+            transitionActions = transition
             lifecycleRows = [
-                actionRow(["Start Server", "Stop Server", "Restart Server", "Unload Model"]),
-                actionRow(["Apply Model", "Apply Single", "Start Pair", "Stop Pair"]),
+                actionRow(["Restart Server", "Unload Model", "Apply Model"]),
+                transition,
                 actionRow(["Start Chat", "Stop Chat", "Restart Chat"]),
                 actionRow(["Start Embeddings", "Stop Embeddings", "Restart Embeddings"]),
+                actionRow(["Retry Chat Check", "Retry Embeddings Check"]),
             ]
             let footer = actionRow([CopyKind.apiEndpoint.title, CopyKind.modelID.title, "Quit"])
             let embeddingsCopies = actionRow(["Copy Embeddings Endpoint (/v1)", "Copy Embeddings Model ID"])
@@ -2692,11 +2720,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 panel.isReleasedWhenClosed = false
                 panel.hidesOnDeactivate = false
                 panel.delegate = self
-                panel.minSize = NSSize(width: 610, height: 540)
+                panel.minSize = NSSize(width: Self.compactSize.width, height: 540)
                 panel.center()
                 let close = NSButton(title: "Close", target: panel, action: #selector(NSWindow.close))
                 close.keyEquivalent = "\u{1b}"
                 close.keyEquivalentModifierMask = []
+                footer.spacing = 2
                 footer.addArrangedSubview(close)
                 (extra, extraKeys) = settingsControls(target: target)
             } else {
@@ -2725,7 +2754,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                                      (isInspection ? [extra, footer] : [footer, extra]))
             bottom.orientation = .vertical
             bottom.alignment = .leading
-            bottom.spacing = 8
+            bottom.spacing = 4
 
             if let text = readout.documentView as? NSTextView {
                 text.isEditable = false
@@ -2737,19 +2766,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             }
             readout.hasVerticalScroller = true
             readout.borderType = .bezelBorder
-            for view in [chat, refresh, readout, bottom] {
+            for view in [top, chat, readout, bottom] {
                 view.translatesAutoresizingMaskIntoConstraints = false
                 content.addSubview(view)
             }
-            refreshBelowBanner = refresh.topAnchor.constraint(equalTo: chat.bottomAnchor, constant: 8)
-            refreshAtTop = refresh.topAnchor.constraint(equalTo: content.topAnchor, constant: 12)
+            readoutBelowBanner = readout.topAnchor.constraint(equalTo: chat.bottomAnchor, constant: 8)
+            readoutBelowActions = readout.topAnchor.constraint(equalTo: top.bottomAnchor, constant: 8)
             NSLayoutConstraint.activate([
-                chat.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
-                chat.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+                top.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
+                top.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+                top.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor, constant: -12),
+                chat.topAnchor.constraint(equalTo: top.bottomAnchor, constant: 4),
+                chat.leadingAnchor.constraint(equalTo: top.leadingAnchor),
                 chat.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
-                refreshBelowBanner,
-                refresh.leadingAnchor.constraint(equalTo: chat.leadingAnchor),
-                readout.topAnchor.constraint(equalTo: refresh.bottomAnchor, constant: 8),
+                readoutBelowBanner,
                 readout.leadingAnchor.constraint(equalTo: chat.leadingAnchor),
                 readout.trailingAnchor.constraint(equalTo: chat.trailingAnchor),
                 readout.bottomAnchor.constraint(equalTo: bottom.topAnchor, constant: -8),
@@ -2759,12 +2789,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 modelScroll.widthAnchor.constraint(equalTo: bottom.widthAnchor),
                 modelScroll.heightAnchor.constraint(equalToConstant: 96),
             ])
-            let quickKeys = refresh.arrangedSubviews + [modelList] + lifecycleRows.flatMap(\.arrangedSubviews) +
-                embeddingsCopies.arrangedSubviews
-            let keyViews = quickKeys + (isInspection ? extraKeys + footer.arrangedSubviews : footer.arrangedSubviews + extraKeys)
+            trailingKeys = embeddingsCopies.arrangedSubviews +
+                (isInspection ? extraKeys + footer.arrangedSubviews : footer.arrangedSubviews + extraKeys)
+            linkKeys()
+            panel?.initialFirstResponder = modelList
+        }
+
+        private func linkKeys() {
+            let keyViews = topActions.arrangedSubviews + [modelList] + lifecycleRows.flatMap(\.arrangedSubviews) + trailingKeys
             for (view, next) in zip(keyViews, keyViews.dropFirst()) { view.nextKeyView = next }
             keyViews.last?.nextKeyView = keyViews.first
-            panel?.initialFirstResponder = modelList
         }
 
         func decodeViewport(lane: RefreshTrace.Lane, shown: Bool) -> (RefreshTrace.Viewport, Int?) {
@@ -2775,7 +2809,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         func focusModels() {
             guard let window = content.window else { return }
             window.makeKey()
-            let first: NSView? = modelList.isHiddenOrHasHiddenAncestor ? actionButtons.first : modelList
+            let first = modelList.isHiddenOrHasHiddenAncestor
+                ? topActions.arrangedSubviews.first { !$0.isHidden } : modelList
             window.makeFirstResponder(first)
         }
 
@@ -2865,6 +2900,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             pairCopies?.isHidden = !target.pairControls
             for view in modelViews { view.isHidden = combined }
             for button in actionButtons { button.isHidden = actionItem(named: button.title) == nil }
+            let stopPairRow = combined ? topActions! : transitionActions!
+            if !stopPairRow.arrangedSubviews.contains(stopPairButton) {
+                // Reuse the action when the saved profile and live pair differ.
+                if combined {
+                    transitionActions.removeView(stopPairButton)
+                    topActions.insertArrangedSubview(stopPairButton, at: 3)
+                } else {
+                    topActions.removeView(stopPairButton)
+                    transitionActions.addArrangedSubview(stopPairButton)
+                }
+                linkKeys()
+            }
             for row in lifecycleRows { row.isHidden = row.arrangedSubviews.allSatisfy(\.isHidden) }
             guard panel != nil else { return }
             singleRoleRow?.isHidden = combined
@@ -2898,8 +2945,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
             if chat.stringValue != banner { chat.stringValue = banner }
             let hideBanner = chatStatus == nil
             if chat.isHidden != hideBanner {
-                (hideBanner ? refreshBelowBanner : refreshAtTop).isActive = false
-                (hideBanner ? refreshAtTop : refreshBelowBanner).isActive = true
+                (hideBanner ? readoutBelowBanner : readoutBelowActions).isActive = false
+                (hideBanner ? readoutBelowActions : readoutBelowBanner).isActive = true
                 chat.isHidden = hideBanner
             }
             updateModels(from: snapshot)
@@ -2923,7 +2970,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                     picker.segmentCount = items.count
                     for (index, item) in items.enumerated() {
                         let label = item.title.hasSuffix(" ✓") ? String(item.title.dropLast(2)) : item.title
-                        picker.setLabel(label, forSegment: index)
+                        if title == "KV Cache" {
+                            picker.setLabel(label, forSegment: index)
+                            picker.setWidth(46, forSegment: index)
+                        } else if title == "Workload Presets", let details = label.range(of: " (") {
+                            picker.setLabel(String(label[..<details.lowerBound]), forSegment: index)
+                            (picker.cell as? NSSegmentedCell)?.setToolTip(label, forSegment: index)
+                        } else {
+                            picker.setLabel(label, forSegment: index)
+                        }
                     }
                 }
                 let selected = items.firstIndex { $0.title.hasSuffix(" ✓") } ?? -1

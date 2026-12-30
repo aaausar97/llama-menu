@@ -5,7 +5,7 @@ See the [README](../README.md) for the no-install build and private app ZIP inst
 ## Status Dropdown
 
 ```
-[Refresh Server] [Refresh Chat] [Open Web Chat]
+[Refresh Server] [Open Web Chat]
 
 Chat · Ready · 127.0.0.1:11434
 Model: Qwen3.5-9B-Q4_K_M.gguf
@@ -44,7 +44,7 @@ For two independent listeners:
 3. Choose **Start Pair**. The app verifies both launch plans and checks the exact addresses before replacing any owned child. Both children start without waiting for the other model to load. A verified, unchanged child is kept. Saved settings do not change the live listener or the copy address until applied. **Start** or **Restart** for either role checks only that role’s model and listener; the configured ports must still differ. Use **Start Pair** to change the shared host while both roles are running. **Stop Pair** stops both app-owned children, or the remaining child if one has already exited. **Stop Chat** and **Stop Embeddings** affect only the named role.
 
 Selecting **Single Server** leaves running roles visible and controllable. Select a model, then choose **Apply Single** to replace the running pair. **Cancel** keeps the pair running; **Stop and Replace** waits for both exits before launching one server. If either stop fails, check the role’s status. No replacement starts on a failed stop.
-4. Wait for each role to show **ready**. Owned readiness requires one bounded request to that role’s real API using the exact returned model ID, after listener ownership and any configured authentication are verified. A valid assistant reply can contain an empty string if the one-token chat probe stops immediately. **Refresh Server** and **Refresh Chat** can retry transient probe failures. Periodic polls do not retry failed probes, and neither kind of refresh reruns a successful probe on the same listener. Wrong-role responses leave a role/path error instead of a ready label. **Open Web Chat** does not use an embeddings-only launch.
+4. Wait for each role to show **ready**. Owned readiness requires one bounded request to that role’s real API using the exact returned model ID, after listener ownership and any configured authentication are verified. A valid assistant reply can contain an empty string if the one-token chat probe stops immediately. **Refresh Server** can retry transient probe failures. Periodic polls do not retry failed probes, and **Refresh Server** does not rerun a successful probe on the same listener. Wrong-role responses leave a role/path error instead of a ready label. **Open Web Chat** does not use an embeddings-only launch.
 5. Copy **Copy API Endpoint (/v1)** and **Copy Advertised Model ID** for Chat. Copy **Copy Embeddings Endpoint (/v1)** and **Copy Embeddings Model ID** for Embeddings. Use the four live values, not saved port numbers or guessed filenames. The dropdown shows both active roles; **Settings & Inspection** shows separate metrics, stale/disabled states, and independent controls. The app never adopts or stops an outside listener. Its generated idle sleep tracks requests inside llama.cpp, not generation token counts, so embedding traffic does not look idle just because it generates no tokens.
 
 ### Authorized remote smoke test over existing SSH
@@ -204,7 +204,7 @@ Checks don't overlap. Missing measurements are not zero. An unrelated Prometheus
 
 ### Settings & Inspection
 
-Click the menu bar icon to open the dropdown. Refresh the server or chat readiness and switch models without closing it. Only **Open Web Chat** opens your browser. Use Up/Down to select a model, then Tab to an enabled action and press Space. **Start Server**, **Stop Server**, and **Restart Server** stay visible in both views even when unavailable. Click away, click the icon again, or press Escape to dismiss the dropdown. **Quit** exits the app and stops its managed server.
+Click the menu bar icon to open the dropdown. Use **Refresh Server** to rescan models and recheck readiness without closing it. You can also switch models in place. Only **Open Web Chat** opens your browser. Use Up/Down to select a model, then Tab to an enabled action and press Space. **Start Server**, **Stop Server**, and **Restart Server** stay visible in both views even when unavailable. Click away, click the icon again, or press Escape to dismiss the dropdown. **Quit** exits the app and stops its managed server.
 
 Choose **Settings & Inspection…** to close the dropdown and open the settings window. Host and Port each have **Edit** and **Reset** buttons, with model tuning directly below them. Memory, priority, flash attention, speculative decoding, sampling, Custom Flags and Reset to Defaults are under **More Settings**.
 
@@ -272,8 +272,7 @@ Optional authentication is configured separately. With the [Keychain opt-in](#na
 - **Open Web Chat** — opens the app-owned server address, or the configured address if stopped
 - **Copy API Endpoint (/v1)** — copies the verified listener's active HTTP URL, or HTTPS when one active, verified CLI gateway matches the selected read-only listener. The URL contains no credentials, query, or fragment. If the gateway changes, an already offered HTTPS copy action won't silently fall back to loopback. Wait for the readout to update or use **Refresh Server** before trying again.
 - **Copy Advertised Model ID** — copies one eligible ID from `/v1/models` exactly as advertised, not a filename or a configured default. Missing, failed, stale, or multi-model responses disable the action. For a published gateway this uses a bounded startup snapshot, which may be absent even when the gateway works.
-- **Refresh Server** — rechecks the server and rescans for models
-- **Refresh Chat** — rechecks the server without opening a browser or repeating a successful inference probe
+- **Refresh Server** — rescans for models and rechecks server readiness, retrying transient role probe failures without opening a browser
 
 ## Server Flags Explained
 
@@ -483,7 +482,7 @@ Set `TMPDIR` to a physical, existing scratch parent before running checks. The n
 
 `bash tests/discovery.sh` also runs focused local fixtures. For example, run it with `--wrong-role`, `--profile`, or `--profile-ui` for single-server role verification, two-child ownership and collisions (including explicit refresh after role HTTP 503s), or settings and copy behavior. The settings fixture checks exact default launch arguments and copies with socket-free children and injected listener/probe results. It then uses real loopback sockets on dynamically assigned override ports to check authenticated readiness, copies and metrics. It does not bind or connect to the default ports. `bash tests/auth-launch.sh` checks that a loading local child survives the CLI startup wait and that explicit status verifies and caches its role on the same listener, alongside authenticated launch refusals.
 
-`bash tests/discovery.sh --lifecycle-ui` checks fully visible, enabled AppKit lifecycle buttons in the dropdown and Settings using real loopback fixture children. It covers save-only tuning, a saved host that becomes unassigned (simulated), busy-port refusal and retry without refresh, and confirmed replacement of a pair with a single server.
+`bash tests/discovery.sh --lifecycle-ui` checks fully visible, enabled AppKit lifecycle buttons in the dropdown and Settings using real loopback fixture children. It also checks that **Refresh Server** and **Open Web Chat** are visible side by side in both views for single and paired servers. It covers save-only tuning, a saved host that becomes unassigned (simulated), busy-port refusal and retry without refresh, and confirmed replacement of a pair with a single server.
 
 `bash tests/discovery.sh --server-memory` exercises the dropdown with owned loopback fixtures and controlled memory readings. It checks that Warning advice is visible without scrolling and clears at Normal with swap unchanged, in the same open dropdown for both one and two servers. It does not induce memory pressure or assume the host's swap usage. The full discovery suite also runs it.
 

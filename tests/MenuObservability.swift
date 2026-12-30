@@ -1391,7 +1391,7 @@ struct MenuObservability {
                         compact.contains(where: { $0.contains("/v1/chat/completions") && $0.contains("unsupported") }),
                         "compact wrong-role status lost the actionable route error")
             let healthChecks = logs().filter { $0.contains("/health ") }.count
-            try send("Refresh Chat")
+            try send("Refresh Server")
             try require(wait { menu.checkHealth(); return logs().filter { $0.contains("/health ") }.count >= healthChecks + 2 },
                         "wrong-role refresh did not finish")
             try require(logs().filter { $0.hasSuffix("/v1/chat/completions 501") }.count == 1,
@@ -1639,9 +1639,9 @@ struct MenuObservability {
                     "transient embedding failure affected chat readiness or exposed embeddings copies")
         let firstEmbed = pid(embedPort, embedding)!
         try FileManager.default.removeItem(at: embedGate)
-        try send("Refresh Chat")
+        try send("Refresh Server")
         try require(wait { ready(embedPort) && ready(chatPort) } && pid(embedPort, embedding) == firstEmbed,
-                    "Refresh Chat did not recover embeddings on the original listener")
+                    "Refresh Server did not recover embeddings on the original listener")
         try require(firstEmbed != original, "pair did not have distinct children")
 
         try copy(api, "http://127.0.0.1:\(chatPort)/v1")
@@ -1657,13 +1657,11 @@ struct MenuObservability {
         try require(logs().filter { $0.hasSuffix("/v1/\(chatPath) 503") }.count == 1 &&
                     logs().filter { $0.hasSuffix("/v1/\(embedPath) 503") }.count == 1,
                     "transient role evidence was retried more than once")
-        for title in ["Refresh Server", "Refresh Chat"] {
-            let samples = menu.completedDetails
-            try send(title)
-            try require(wait { menu.completedDetails >= samples + 2 }, "\(title) did not resample both roles")
-            try require(logs().filter { $0.contains("/v1/\(chatPath) ") || $0.contains("/v1/\(embedPath) ") }.count == 4,
-                        "\(title) replayed successful role evidence")
-        }
+        let samples = menu.completedDetails
+        try send("Refresh Server")
+        try require(wait { menu.completedDetails >= samples + 2 }, "Refresh Server did not resample both roles")
+        try require(logs().filter { $0.contains("/v1/\(chatPath) ") || $0.contains("/v1/\(embedPath) ") }.count == 4,
+                    "Refresh Server replayed successful role evidence")
         print("PASS: transient chat and embeddings evidence retried via explicit refresh on the same listeners; periodic poll and successful cache did not replay inference")
         let chatBody = #"{"model":"fixture/chat:current","messages":[{"role":"user","content":"fixture request"}]}"#
         let embedBody = #"{"model":"fixture/embeddings:v1.5","input":"fixture request"}"#
@@ -2115,6 +2113,22 @@ struct MenuObservability {
                         b.bounds.width >= b.intrinsicContentSize.width - 1 ? b : nil
                 }
             }
+            func expectRefreshRow(in view: NSView, _ surface: String) throws {
+                try require(!descendants(view, NSButton.self).contains { $0.title == "Refresh Chat" },
+                            "\(surface) still contains Refresh Chat")
+                guard let refresh = visibleButton("Refresh Server", in: view), let refreshParent = refresh.superview,
+                      let web = visibleButton("Open Web Chat", in: view), let webParent = web.superview,
+                      let row = descendants(view, NSStackView.self).first(where: {
+                          $0.arrangedSubviews.first === refresh
+                      }) else {
+                    throw Failure(message: "\(surface): Refresh Server or Open Web Chat missing, hidden or clipped")
+                }
+                let refreshRect = refreshParent.convert(refresh.alignmentRect(forFrame: refresh.frame), to: view)
+                let webRect = webParent.convert(web.alignmentRect(forFrame: web.frame), to: view)
+                try require(row.arrangedSubviews.count == 2 && row.arrangedSubviews.last === web &&
+                            abs(webRect.minX - refreshRect.maxX - row.spacing) <= 1,
+                            "\(surface): Open Web Chat is not immediately beside Refresh Server")
+            }
             func expect(_ title: String, enabled: Bool, in view: NSView, _ surface: String) throws {
                 guard let control = visibleButton(title, in: view) else {
                     throw Failure(message: "\(surface): \(title) missing, hidden or clipped")
@@ -2173,7 +2187,9 @@ struct MenuObservability {
                 control.selectedSegment = (0..<control.segmentCount).first { control.label(forSegment: $0) == "4K" }!
             }
             try require(!menu.isRunning && (try launches()).isEmpty, "selection or tuning launched a child")
+            try require(item("Refresh Chat") == nil, "single-server menu still contains Refresh Chat")
             for (surface, view) in [("Dropdown", compact), ("Settings", content)] {
+                try expectRefreshRow(in: view, "\(surface) (Single Server)")
                 try expect("Start Server", enabled: true, in: view, surface)
                 for title in ["Stop Server", "Restart Server", "Unload Model"] {
                     try expect(title, enabled: false, in: view, surface)
@@ -2313,6 +2329,8 @@ struct MenuObservability {
                 try require(click("Start Chat", in: view, surface) && wait { chatRuntime() != nil } &&
                             click("Start Embeddings", in: view, surface) && wait { embedRuntime() != nil },
                             "\(surface) did not start both role controls")
+                try require(item("Refresh Chat") == nil, "paired menu still contains Refresh Chat")
+                try expectRefreshRow(in: view, "\(surface) (Chat + Embeddings)")
                 for (role, identity) in [("Chat", chatRuntime), ("Embeddings", embedRuntime)] {
                     try expect("Start \(role)", enabled: false, in: view, surface)
                     try expect("Stop \(role)", enabled: true, in: view, surface)
@@ -2955,7 +2973,6 @@ struct MenuObservability {
         guard var readout = controls(content, NSTextView.self).first,
               let table = controls(content, NSTableView.self).first,
               let refreshServer = button("Refresh Server", in: content),
-              let refreshChat = button("Refresh Chat", in: content),
               let browser = button("Open Web Chat", in: content),
               var endpoint = button("Copy API Endpoint (/v1)", in: content),
               var model = button("Copy Advertised Model ID", in: content) else {
@@ -2968,7 +2985,7 @@ struct MenuObservability {
             [readout, endpoint, model].allSatisfy(visible) && menu.webOpens == 0 &&
                 otherVisibleWindows.allSatisfy { $0 === panel || $0 === modal } &&
                 (panel === dropdown
-                    ? popover.isShown && settingsWindow() == nil && [table, refreshServer, refreshChat, browser, settings].allSatisfy(visible)
+                    ? popover.isShown && settingsWindow() == nil && [table, refreshServer, browser, settings].allSatisfy(visible)
                     : settingsWindow() === panel && !popover.isShown)
         }
         func require(_ condition: Bool, _ reason: String) throws {
@@ -3062,41 +3079,41 @@ struct MenuObservability {
                     panel.firstResponder === table && table.selectedRow == 1,
                     "a model label change replaced its cell or lost focus")
 
-        // Let the second server refresh finish, then leave the chat refresh in flight while clicking both controls again.
+        // Let the second refresh finish, then repeat the action while a check is in flight.
         try require(wait(.default, 2) { menu.completedDetails > beforeRescan + 1 }, "second Refresh Server did not check")
         let inventoryCount = menu.inventoryCalls
         menu.holdDetails = true
-        try require(panel.makeFirstResponder(refreshChat) && invoke(refreshChat) &&
+        try require(panel.makeFirstResponder(refreshServer) && invoke(refreshServer) &&
                     wait(.default, 2) { menu.heldDetails != nil } &&
                     sameSurface() && menu.inventoryCalls == inventoryCount + 1 &&
-                    panel.firstResponder === refreshChat && table.selectedRow == 1 &&
+                    panel.firstResponder === refreshServer && table.selectedRow == 1 &&
                     readout.string.contains("Chat · Ready · \(target)"),
-                    "Refresh Chat did not recheck the current address in place")
-        try require(invoke(refreshChat) && invoke(refreshServer) &&
+                    "Refresh Server did not recheck the current address in place")
+        try require(invoke(refreshServer) && invoke(refreshServer) &&
                     !wait(.default, 1) { menu.inventoryCalls != inventoryCount + 1 } &&
-                    sameSurface() && panel.firstResponder === refreshChat && table.selectedRow == 1,
+                    sameSurface() && panel.firstResponder === refreshServer && table.selectedRow == 1,
                     "overlapping refreshes started a second poll or reset focus")
         let beforeRelease = menu.completedDetails
         menu.holdDetails = false
         menu.heldDetails?.resume()
         menu.heldDetails = nil
-        try require(wait(.default, 2) { menu.completedDetails > beforeRelease }, "chat refresh did not complete")
+        try require(wait(.default, 2) { menu.completedDetails > beforeRelease }, "held refresh did not complete")
 
         let readyGate = URL(fileURLWithPath: env["READY_GATE"]!)
         try FileManager.default.removeItem(at: readyGate)
-        try require(invoke(refreshChat) && wait(.default, 2) { readout.string.contains("Chat · Starting · \(target)") } &&
-                    sameSurface() && panel.firstResponder === refreshChat && table.selectedRow == 1 &&
+        try require(invoke(refreshServer) && wait(.default, 2) { readout.string.contains("Chat · Starting · \(target)") } &&
+                    sameSurface() && panel.firstResponder === refreshServer && table.selectedRow == 1 &&
                     !endpoint.isEnabled && !model.isEnabled,
-                    "Refresh Chat did not render loading or withhold copies at the same address")
+                    "Refresh Server did not render loading or withhold copies at the same address")
         let launches = menu.modelLaunches
         try require(panel.makeFirstResponder(table), "could not focus the disabled model row")
         sendKey("\r", code: 36)
         try require(menu.modelLaunches == launches, "Return dispatched a disabled model launch")
         try Data().write(to: readyGate)
-        try require(panel.makeFirstResponder(refreshChat) && invoke(refreshChat) &&
+        try require(panel.makeFirstResponder(refreshServer) && invoke(refreshServer) &&
                     wait(.default, 2) { rate() > 0 && endpoint.isEnabled && model.isEnabled } &&
-                    sameSurface() && panel.firstResponder === refreshChat && table.selectedRow == 1,
-                    "Refresh Chat did not render recovered readiness without losing focus")
+                    sameSurface() && panel.firstResponder === refreshServer && table.selectedRow == 1,
+                    "Refresh Server did not render recovered readiness without losing focus")
 
         try require(panel.makeFirstResponder(table), "model list lost keyboard access")
         sendKey("\u{f700}", code: 126)
@@ -3133,7 +3150,7 @@ struct MenuObservability {
         try require(menu.modelLaunches == launches + 1 && menu.selectedModel == "fixture.gguf" &&
                     alternateCell.stringValue.hasSuffix(" ✓") && sameSurface() && table.selectedRow == 1 &&
                     panel.firstResponder === table, "model click launched or lost selection")
-        print("PASS: \(target) Refresh Server rescanned; Refresh Chat rechecked without overlap; Tab, Up/Down, Return, keypad Enter and click worked on one dropdown")
+        print("PASS: \(target) Refresh Server rescanned and rechecked without overlap; Tab, Up/Down, Return, keypad Enter and click worked on one dropdown")
 
         endpoint.performClick(nil)
         try require(wait(.default, 4) { copied == ["http://\(target)/v1"] } && sameSurface(),

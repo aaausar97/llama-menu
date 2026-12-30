@@ -823,7 +823,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
         }
         let wl = NSMenuItem(title: "Open Web Chat", action: #selector(openWeb), keyEquivalent: "w"); wl.target = self; menu.addItem(wl)
         menu.addItem(withTitle: "Refresh Server", action: #selector(refreshServer), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Refresh Chat", action: #selector(refreshChat), keyEquivalent: "").target = self
         let q = NSMenuItem(title: "Quit", action: #selector(quitApp), keyEquivalent: "q"); q.target = self; menu.addItem(q)
 
         wl.isEnabled = primary.plan?.role != .embeddings && (!combined || modelLoaded) &&
@@ -2145,11 +2144,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
 
     @objc private func refreshServer() {
         refreshModels()
-        refreshChat()
+        checkHealth(retryTransientRole: true, origin: .manual)
         updateMenu()
     }
-
-    @objc private func refreshChat() { checkHealth(retryTransientRole: true, origin: .manual) }
 
     @objc func checkHealth() { checkHealth(retryTransientRole: false, origin: .check) }
 
@@ -2677,7 +2674,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDel
                 row.spacing = 8
                 return row
             }
-            let refresh = actionRow(["Refresh Server", "Refresh Chat", "Open Web Chat"])
+            let refresh = actionRow(["Refresh Server", "Open Web Chat"])
             lifecycleRows = [
                 actionRow(["Start Server", "Stop Server", "Restart Server", "Unload Model"]),
                 actionRow(["Apply Model", "Apply Single", "Start Pair", "Stop Pair"]),

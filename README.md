@@ -61,6 +61,12 @@ After the digest matches, quit any older copy of llama-menu, substitute the veri
 
 Strict verification checks bundle integrity; an ad hoc signature doesn't establish publisher identity or notarization. If macOS denies the launch, stop. Don't remove quarantine, disable Gatekeeper, or bypass the refusal. The [source quickstart](#build-and-open-without-installing) is an alternative to using the ZIP, not a Gatekeeper bypass. Bundle verification is not graphical launch acceptance.
 
+## Repository map
+
+- [`build.sh`](build.sh) builds the app and `llama-launch`. [`llama`](llama) and [`models`](models) are the shell entrypoints to the CLI; [`setup.sh`](setup.sh) is for explicit installation.
+- [`Sources/Menu`](Sources/Menu) provides the Cocoa app, and [`Sources/CLI`](Sources/CLI) provides `llama-launch`. Both compile the same shared components: [Launch](Sources/Shared/Launch) for launch configuration and child ownership, [Discovery](Sources/Shared/Discovery) for probes and listener inventory, and [Tailnet](Sources/Shared/Tailnet) for tailnet status and gateway publication.
+- [`tests/check.sh`](tests/check.sh) is the main check entrypoint. Shell entrypoints and Python runners stay in [`tests/`](tests/), with Swift checks under [Menu](tests/Menu), [CLI](tests/CLI), and [Shared](tests/Shared), and the test listener and sample metrics under [fixtures](tests/fixtures).
+
 ## More information
 
 - [Guide](docs/guide.md): launch options, authentication, tailnet, metrics, checks, troubleshooting, and references

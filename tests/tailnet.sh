@@ -3,10 +3,10 @@
 set -eu
 
 run_tailnet_fixtures() {
-    local sources=(Sources/Shared/LaunchCore.swift Sources/Shared/Tailnet.swift tests/TailnetTests.swift) flags=()
+    local sources=(Sources/Shared/Launch/LaunchCore.swift Sources/Shared/Tailnet/Tailnet.swift tests/Shared/TailnetTests.swift) flags=()
     if [[ ${1:-} == --gateway ]]; then
-        sources+=(Sources/Shared/ProbeClient.swift Sources/Shared/ServerInventory.swift Sources/Shared/GatewayPublication.swift
-                  Sources/CLI/TailnetGateway.swift Sources/CLI/TailnetRelay.swift tests/TailnetGatewayTests.swift)
+        sources+=(Sources/Shared/Discovery/ProbeClient.swift Sources/Shared/Discovery/ServerInventory.swift Sources/Shared/Tailnet/GatewayPublication.swift
+                  Sources/CLI/TailnetGateway.swift Sources/CLI/TailnetRelay.swift tests/CLI/TailnetGatewayTests.swift)
         flags+=(-D TAILNET_GATEWAY_TEST)
     fi
     xcrun swiftc -target "$(uname -m)-apple-macosx14.0" ${flags[@]+"${flags[@]}"} -o "$TMPDIR/tailnet-tests" "${sources[@]}"

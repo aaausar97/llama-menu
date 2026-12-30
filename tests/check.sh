@@ -3,10 +3,10 @@ run_menu_fixture() {
     local tmp=$1 fixture=$2
     shift 2
     xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -D MENU_TEST -o "$tmp/menu-tests" \
-        Sources/Shared/LaunchCore.swift Sources/Shared/OwnedChild.swift Sources/Shared/ProbeClient.swift \
-        Sources/Shared/ServerInventory.swift Sources/Shared/Tailnet.swift Sources/Shared/GatewayPublication.swift \
+        Sources/Shared/Launch/LaunchCore.swift Sources/Shared/Launch/OwnedChild.swift Sources/Shared/Discovery/ProbeClient.swift \
+        Sources/Shared/Discovery/ServerInventory.swift Sources/Shared/Tailnet/Tailnet.swift Sources/Shared/Tailnet/GatewayPublication.swift \
         Sources/CLI/TailnetGateway.swift Sources/CLI/TailnetRelay.swift \
-        Sources/Menu/MemoryProtection.swift Sources/Menu/MenuObservation.swift Sources/Menu/llama-menu.swift tests/MenuTests.swift -framework Cocoa
+        Sources/Menu/MemoryProtection.swift Sources/Menu/MenuObservation.swift Sources/Menu/llama-menu.swift tests/Menu/MenuTests.swift -framework Cocoa
     if [[ -n "$fixture" ]]; then
         LLAMA_SERVER_BIN=/bin/bash LLAMA_MODELS_DIR="$tmp" "$tmp/menu-tests" "$tmp" "$fixture"
     else
@@ -65,7 +65,7 @@ run_bundle_rebuild_fixture() {
 run_probe_fixture() {
     local tmp=$1 mode=$2
     xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -o "$tmp/probe-tests" \
-        Sources/Shared/LaunchCore.swift Sources/Shared/ProbeClient.swift tests/ProbeTests.swift
+        Sources/Shared/Launch/LaunchCore.swift Sources/Shared/Discovery/ProbeClient.swift tests/Shared/ProbeTests.swift
     if [[ "$mode" == --offline ]]; then
         "$tmp/probe-tests" --offline
     else
@@ -84,14 +84,14 @@ trap 'rm -rf "$tmp"' EXIT
 for script in llama models ./*.sh scripts/*.sh tests/*.sh; do bash -n "$script"; done
 echo 'PASS: shell syntax (including setup.sh and scripts/setup-wired-memory.sh)'
 
-xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -o "$tmp/core-tests" Sources/Shared/LaunchCore.swift tests/LaunchCoreTests.swift
+xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -o "$tmp/core-tests" Sources/Shared/Launch/LaunchCore.swift tests/Shared/LaunchCoreTests.swift
 "$tmp/core-tests" "$tmp"
 xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -o "$tmp/memory-tests" \
-    Sources/Shared/{LaunchCore,ProbeClient,ServerInventory,OwnedChild}.swift \
-    Sources/Menu/MemoryProtection.swift tests/MemoryProtectionTests.swift
+    Sources/Shared/Launch/LaunchCore.swift Sources/Shared/Discovery/{ProbeClient,ServerInventory}.swift Sources/Shared/Launch/OwnedChild.swift \
+    Sources/Menu/MemoryProtection.swift tests/Menu/MemoryProtectionTests.swift
 "$tmp/memory-tests"
 xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -o "$tmp/child-tests" \
-    Sources/Shared/LaunchCore.swift Sources/Shared/OwnedChild.swift tests/OwnedChildTests.swift
+    Sources/Shared/Launch/LaunchCore.swift Sources/Shared/Launch/OwnedChild.swift tests/Shared/OwnedChildTests.swift
 profile='(version 1)(allow default)(deny network*)(deny signal)(allow signal (target self) (target children))'
 if [[ "$offline" == --offline ]]; then
     "$tmp/child-tests"

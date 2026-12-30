@@ -9,8 +9,8 @@ if [[ ${1:-} != --fixture ]]; then
     trap 'rm -rf "$tmp"' EXIT
     cd "$root"
     xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -D PROBE_TEST -D SHELL_TEST -o "$tmp/llama-launch" \
-        Sources/Shared/LaunchCore.swift Sources/Shared/OwnedChild.swift Sources/Shared/ProbeClient.swift \
-        Sources/Shared/ServerInventory.swift Sources/Shared/Tailnet.swift Sources/Shared/GatewayPublication.swift \
+        Sources/Shared/Launch/LaunchCore.swift Sources/Shared/Launch/OwnedChild.swift Sources/Shared/Discovery/ProbeClient.swift \
+        Sources/Shared/Discovery/ServerInventory.swift Sources/Shared/Tailnet/Tailnet.swift Sources/Shared/Tailnet/GatewayPublication.swift \
         Sources/CLI/TailnetGateway.swift Sources/CLI/TailnetRelay.swift Sources/CLI/llama-launch.swift
     if [[ ${1:-} != --build-only ]]; then
         /usr/bin/python3 tests/fixture.py "$tmp" /bin/bash tests/shell-launch.sh --fixture "$tmp"

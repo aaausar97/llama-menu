@@ -8,22 +8,22 @@ unset LLAMA_SERVER_ALLOW_REMOTE
 tmp=$(mktemp -d "${TMPDIR:?}/llama-discovery.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 target="$(uname -m)-apple-macosx14.0"
-xcrun swiftc -target "$target" tests/Listener.swift -o "$tmp/llama-server"
+xcrun swiftc -target "$target" tests/fixtures/Listener.swift -o "$tmp/llama-server"
 case "${1:-}" in
     --selection-ui|--host-port|--lifecycle-ui|--profile|--wrong-role|--profile-ui|--server-logs|--server-memory) ;;
     *)
         xcrun swiftc -target "$target" -D PROBE_TEST -o "$tmp/llama-launch" \
-            Sources/Shared/LaunchCore.swift Sources/Shared/OwnedChild.swift Sources/Shared/ProbeClient.swift \
-            Sources/Shared/ServerInventory.swift Sources/Shared/Tailnet.swift Sources/Shared/GatewayPublication.swift \
+            Sources/Shared/Launch/LaunchCore.swift Sources/Shared/Launch/OwnedChild.swift Sources/Shared/Discovery/ProbeClient.swift \
+            Sources/Shared/Discovery/ServerInventory.swift Sources/Shared/Tailnet/Tailnet.swift Sources/Shared/Tailnet/GatewayPublication.swift \
             Sources/CLI/TailnetGateway.swift Sources/CLI/TailnetRelay.swift Sources/CLI/llama-launch.swift
         xcrun swiftc -target "$target" -D PROBE_TEST -o "$tmp/inventory-tests" \
-            Sources/Shared/LaunchCore.swift Sources/Shared/ProbeClient.swift Sources/Shared/ServerInventory.swift tests/InventoryTests.swift
+            Sources/Shared/Launch/LaunchCore.swift Sources/Shared/Discovery/{ProbeClient,ServerInventory}.swift tests/Shared/InventoryTests.swift
         ;;
 esac
 xcrun swiftc -target "$target" -D PROBE_TEST -D MENU_TEST -o "$tmp/menu-observability" \
-    Sources/Shared/LaunchCore.swift Sources/Shared/OwnedChild.swift Sources/Shared/ProbeClient.swift \
-    Sources/Shared/ServerInventory.swift Sources/Shared/Tailnet.swift Sources/Shared/GatewayPublication.swift \
-    Sources/Menu/MemoryProtection.swift Sources/Menu/MenuObservation.swift Sources/Menu/llama-menu.swift tests/MenuObservability.swift -framework Cocoa
+    Sources/Shared/Launch/LaunchCore.swift Sources/Shared/Launch/OwnedChild.swift Sources/Shared/Discovery/ProbeClient.swift \
+    Sources/Shared/Discovery/ServerInventory.swift Sources/Shared/Tailnet/Tailnet.swift Sources/Shared/Tailnet/GatewayPublication.swift \
+    Sources/Menu/MemoryProtection.swift Sources/Menu/MenuObservation.swift Sources/Menu/llama-menu.swift tests/Menu/MenuObservability.swift -framework Cocoa
 if [[ ${1:-} == --build-only ]]; then exit 0; fi
 profile='(version 1)(allow default)(deny network*)(deny signal)
     (deny mach-lookup (global-name "com.apple.cfprefsd.agent")

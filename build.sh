@@ -37,9 +37,9 @@ fi
 
 target="$(uname -m)-apple-macosx14.0"
 src="$root/Sources"
-shared=("$src/Shared/LaunchCore.swift" "$src/Shared/OwnedChild.swift"
-    "$src/Shared/ProbeClient.swift" "$src/Shared/ServerInventory.swift"
-    "$src/Shared/Tailnet.swift" "$src/Shared/GatewayPublication.swift")
+shared=("$src/Shared/Launch/LaunchCore.swift" "$src/Shared/Launch/OwnedChild.swift"
+    "$src/Shared/Discovery/ProbeClient.swift" "$src/Shared/Discovery/ServerInventory.swift"
+    "$src/Shared/Tailnet/Tailnet.swift" "$src/Shared/Tailnet/GatewayPublication.swift")
 stage=$(mktemp -d "$out/.llama-build.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 staged_app="$stage/llama-menu.app"

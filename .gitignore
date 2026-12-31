@@ -1,8 +1,12 @@
 .DS_Store
 *.log
 llama-menu-bin
+/.build/
+/resources/llama-menu.app/Contents/MacOS/llama-menu
 *.icns
+!/resources/llama-menu.app/Contents/Resources/llama.icns
 *.png
 gen-icon.swift
 Modelfile.*
 Icon\r
+!/resources/llama-menu.app/Icon?

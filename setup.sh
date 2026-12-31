@@ -1,42 +1,37 @@
 #!/bin/bash
-# setup.sh — Restore llama-menu app and scripts
-# Run from the repo directory: cd ~/llama-menu-app && bash setup.sh
+# setup.sh — Build and install the app and CLI from this checkout.
+set -eu
 
-set -e
+root=$(cd -- "$(dirname -- "$0")" && pwd)
+build=$(mktemp -d "${TMPDIR:-/tmp}/llama-menu-setup.XXXXXXXX")
+trap 'rm -rf "$build"' EXIT
 
 echo "=== Setting up llama-menu ==="
+bash "$root/build.sh" "$build"
 
-# Check for llama.cpp
-if ! command -v llama-server &> /dev/null; then
+if ! "$build/llama-launch" server-bin > /dev/null; then
+    [[ -z "${LLAMA_SERVER_BIN:-}" ]] || exit 1
     echo "Installing llama.cpp..."
     brew install --HEAD llama.cpp
 fi
 
-# Create .models directory
-mkdir -p ~/.models
+IFS= read -r -d '' models_dir < <("$build/llama-launch" model-dir)
+mkdir -p "$models_dir"
 
-# Copy scripts to /usr/local/bin
-echo "Installing scripts..."
-cp -f llama /usr/local/bin/llama
-cp -f models /usr/local/bin/models
-chmod +x /usr/local/bin/llama /usr/local/bin/models
+echo "Installing scripts and launch helper..."
+install -m 755 "$root/llama" "$root/models" "$build/llama-launch" /usr/local/bin/
 
-# Install app
 echo "Installing menu bar app..."
-cp -rf llama-menu.app /Applications/
-
-# Copy launchd plist
-cp -f com.llama.server.plist ~/Library/LaunchAgents/
-launchctl unload ~/Library/LaunchAgents/com.llama.server.plist 2>/dev/null
+ditto "$build/llama-menu.app" /Applications/llama-menu.app
 
 echo ""
 echo "=== Setup complete ==="
 echo ""
 echo "Next steps:"
-echo "  1. Download models:  models download all"
-echo "  2. Launch app:       open /Applications/llama-menu.app"
+echo "  1. Download a model:   models download unsloth/Qwen3.5-9B-GGUF"
+echo "  2. Launch app:         open /Applications/llama-menu.app"
 echo "  3. (Optional) Add to Login Items in System Settings"
 echo ""
 echo "Commands:"
 echo "  llama start / stop / restart / status"
-echo "  models list / serve <alias> / download <alias>"
+echo "  models list / serve <alias> / download <HF_repo>"

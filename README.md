@@ -1,421 +1,75 @@
 # llama-menu
 
-Custom macOS menu bar app for managing a local llama.cpp server. Built for Apple Silicon Macs.
+A native menu bar app for managing local llama.cpp servers on **macOS 14+ (arm64)**. Building requires Xcode or Command Line Tools (`xcrun swiftc`). To serve a model, you also need a compatible `llama-server` (on `PATH`, at a standard Homebrew path, or set via `LLAMA_SERVER_BIN`) and an existing `.gguf` in `~/.models/` or your configured `LLAMA_MODELS_DIR`.
 
-## Why llama-menu?
+## Build and open without installing
 
-Running local LLMs on macOS shouldn't be complicated. **llama-menu** gives you the ease of Ollama with ~70% less overhead — no background daemon, no abstraction layer, no wasted RAM. Just a lean menu bar app that manages a llama.cpp server directly.
-
-**The problem:** Tools like Ollama and LM Studio are convenient but resource-hungry. They run background processes, use extra RAM for abstraction layers, and limit your control over server flags. On a 24GB MacBook Pro, every gigabyte counts.
-
-**The solution:** llama-menu is a lightweight native macOS app that:
-
-- Uses **zero background resources** when idle (no daemon, no process)
-- Gives you **direct control** over all llama.cpp server flags through a clean UI
-- **Auto-swaps models** seamlessly — agents like Pi, Claude Code, and Hermes keep working when you switch
-- Scans `~/.models/` automatically — drop in a `.gguf` file and it appears in the menu
-- Applies **Apple Silicon optimizations** out of the box (Flash Attention, KV cache quantization, wired memory)
-- Shows **live performance metrics** — token throughput, generation speed, and more
-
-**Use cases:**
-
-- **Local AI development** — fast model switching for testing different LLMs
-- **On-premise deployment** — standardized, reproducible local LLM workflow across teams
-- **Agentic coding** — Pi, Claude Code, Cursor all connect seamlessly via OpenAI-compatible API
-- **Privacy-first inference** — everything runs locally, no data leaves your machine
-
-![Menu Bar](https://img.shields.io/badge/menu%20bar-%F0%9F%A4%96-blue)
-![Platform](https://img.shields.io/badge/platform-macOS%20Apple%20Silicon-lightgrey)
-![License](https://img.shields.io/badge/license-MIT-green)
-
-## Features
-
-- 🤖 Menu bar icon with live status: model name, generation speed, idle time
-- **Zero-config model management** — just drop `.gguf` files into `~/.models/`
-- **One-click model switching** — click any model in the menu to load it
-- **Live performance metrics** — real-time token throughput in status line + detailed metrics submenu
-- **Seamless agent integration** — Pi, Claude Code, and other agents keep working when you swap models (inspired by llama-swap)
-- **Context Size** picker (4K–128K) — pop-out submenu
-- **KV Cache Type** picker (F16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL) — pop-out submenu
-- **Batch Size** picker (512, 1024, 2048, 4096) — pop-out submenu
-- **Memory Lock** and **High Priority** toggles (OFF by default)
-- **Flash Attention** toggle (ON by default)
-- **Speculative Decoding** — submenu with draft model selection
-- **Sampling Presets** — Standard, Reasoning, Creative, Structured modes
-- **Custom Flags** — paste any llama-server command for full control
-- **Unload Model** — stops server, frees RAM
-- **Open Web Chat** — opens `http://127.0.0.1:11434` in browser
-- **Refresh** — re-scans `~/.models/` for new files
-- Server does NOT auto-start on launch — you control when models load
-- Auto-unloads model from RAM after 3 minutes of idle time
-
-## Screenshot
-
-```
-🤖 ● Qwen3.5-9B-Q4_K_M.gguf ~33 tok/s
-─────────────────────────────────────────────
-Qwen3.5-9B-Q4_K_M.gguf (5.3 GB) ✓
-gemma-4-12B-it-Q4_K_M.gguf (7.1 GB)
-google_gemma-4-26B-A4B-it-Q4_K_M.gguf (16 GB)
-─────────────────────────────────────────────
-Advanced Settings
-  Memory Lock: OFF
-  High Priority: OFF
-  Flash Attention: ON
-  ▸ Context: 16K        ← pop-out: 4K, 8K, 16K ✓, 32K, 64K, 128K
-  ▸ KV Cache: q8_0      ← pop-out: F16, Q8_0 ✓, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL
-  ▸ Batch Size: 2048     ← pop-out: 512, 1024, 2048 ✓, 4096
-  ─────────────────────
-  ▸ Speculative Decoding
-    Enable
-    Draft: Qwen3.5-0.8B-Q4_K_M.gguf (553 MB)
-  ▸ Sampling: Standard    ← pop-out: Standard ✓, Reasoning, Creative, Structured
-  📊 Metrics              ← live performance data
-  ─────────────────────
-  Custom Flags...
-  Reset to Defaults
-─────────────────────────────────────────────
-Unload Model
-─────────────────────────────────────────────
-Start Server  Stop Server  Restart Server
-─────────────────────────────────────────────
-Open Web Chat  Refresh  Quit
-```
-
-## Requirements
-
-- macOS 14+ (Apple Silicon)
-- [Homebrew](https://brew.sh)
-- ~20GB free disk space (for models)
-
-## Quick Start
+Quit any older copy of llama-menu before opening the new build. From the root of an authorized checkout or extracted **source archive**, run:
 
 ```bash
-# 1. Install llama.cpp (HEAD build for latest Apple Silicon optimizations)
-brew install --HEAD llama.cpp
-
-# 2. Clone this repo
-git clone https://github.com/aaausar97/llama-menu.git ~/dev/llama-menu
-cd ~/dev/llama-menu
-
-# 3. Run the setup script
-bash setup.sh
-
-# 4. Download a model (any HuggingFace repo ID works)
-models download unsloth/Qwen3.5-9B-GGUF
-
-# 5. Set wired memory limit (one-time, persists across reboots)
-bash setup-wired-memory.sh
-
-# 6. Launch the menu bar app
-open /Applications/llama-menu.app
+bash build.sh &&
+  /usr/bin/codesign --verify --deep --strict "$(pwd -P)/.build/llama-menu.app" &&
+  /usr/bin/open "$(pwd -P)/.build/llama-menu.app"
 ```
 
-## Model Management
+The build produces `.build/llama-menu.app` and `.build/llama-launch`. It doesn't install anything or edit the asset template. [`setup.sh`](setup.sh) is for [explicit installation](docs/guide.md#explicit-installation), not required here.
 
-### Downloading from HuggingFace
+Click the **llama-menu icon in the macOS menu bar** to open its dropdown. The server doesn't start automatically. Select a model, then choose **Start Server**. Selection alone lets you tune it in **Settings & Inspection** without launching. Use **Apply Model** to switch models on the running endpoint, or **Restart Server** to load the selected model and apply saved Host/Port settings. **Stop Server** stops the app-owned process. Wait for **Ready**, then use **Copy API Endpoint (/v1)** and **Copy Advertised Model ID** for the verified live values.
 
-Any HuggingFace repo ID works — no registry needed:
+## Memory Protection (off by default)
+
+In **Settings & Inspection → More Settings**, toggle **Memory Protection**. This saved menu-app preference is separate from Memory Lock. Reset to Defaults turns it off. With protection off, pressure warnings are advisory and pair launches can run in parallel. In either mode, switching from Single Embeddings to a pair requires confirmed exit of that server before either new process starts.
+
+When enabled, the app checks macOS memory pressure before replacing a server and again before launch. Critical or unreadable pressure blocks the operation. Start Pair waits for Chat to be Ready before checking again for Embeddings. A later refusal cannot restore a server already stopped. After a Critical block or cancellation, wait for five uninterrupted seconds of Normal readings, then start manually. Nothing retries automatically.
+
+During startup, the app samples once per second. Three continuous seconds of Critical pressure plus a final check can trigger one graceful stop of the newest verified app-owned load. A gap over 1.5 seconds or a non-Critical reading resets the countdown. The app requires a matching process birth identity, an exclusive listener and an explicit loading response. Missing evidence, generic HTTP errors, Warning, resident RAM (RSS) and system swap alone never trigger a stop. Ready, serving and external servers are not targets. A timeout does not force termination. Manual controls remain available after the stop attempt.
+
+The app checks `/metrics` without credentials for zero processing and queued requests, then confirms `/health` still says “Loading model” on the same listener. If startup metrics are unavailable, require a key, or conflict with loading, the app leaves the process alone. On those builds you may see only a warning during a load. Warning or unknown readings from a status refresh also interrupt both countdowns.
+
+This is best effort: the Mac can stall before a check runs, and the server can change state between the final check and the stop request.
+
+## Checkout CLI
+
+After building, `./llama tailnet` with no subcommand prints usage and exits nonzero without querying Tailscale or starting exposure. The example below uses a fresh home and model directory to isolate files from your real models and CLI state. `./models list` still dispatches `list-status` and can check a local listener's status.
 
 ```bash
-# Download by repo ID (auto-detects Q4_K_M quantization)
-models download unsloth/Qwen3.5-9B-GGUF
-models download bartowski/gemma-4-12B-it-GGUF
-models download bartowski/google_gemma-4-26B-A4B-it-GGUF
-
-# Check what's downloaded
-models list
+(
+  set -e
+  scratch=$(mktemp -d "${TMPDIR:-/tmp}/llama-menu-list.XXXXXXXX")
+  trap 'rm -rf -- "$scratch"' EXIT
+  mkdir "$scratch/models"
+  HOME="$scratch" LLAMA_MODELS_DIR="$scratch/models" ./models list
+)
 ```
 
-Files are saved to `~/.models/` and appear in the menu bar app automatically.
+## Open a private app ZIP
 
-### Model Lineup (tested on M5 Pro 24GB)
+A private **app ZIP** contains a built, ad hoc signed `llama-menu.app` at its root; unlike a source archive, it doesn't need a build. Use only the ZIP from a trusted handoff. Compare `/usr/bin/shasum -a 256 /absolute/path/to/llama-menu-signed.zip` with the SHA-256 supplied through a trusted channel. Stop if they differ.
 
-| Model | File Size | RAM Usage | Best For |
-|-------|-----------|-----------|----------|
-| Qwen3.5-9B-Instruct Q4_K_M | 5.3GB | ~6.5GB | Daily driver — agentic, tool calling |
-| Gemma 4 12B Instruct Q4_K_M | 7.1GB | ~7.5GB | Coding, 128K context, multimodal |
-| Gemma 4 26B-A4B Q4_K_M | 16GB | ~16GB | Best reasoning, MoE (4B active) |
-| Qwen3.5-0.8B Q4_K_M (draft) | 553MB | ~0.5GB | Speculative decoding (hidden from main list) |
-
-## Seamless Model Switching (llama-swap inspired)
-
-When you switch models in the menu bar app, the server restarts with the new model. **Connected agents like Pi and Claude Code keep working** — they just use the new model on the next request.
-
-### How it works
-
-llama-server ignores the `model` field in OpenAI API requests — it always uses whatever model was loaded with `-m`. So agents can send any model name (e.g., `local-model`) and the server uses the currently loaded model.
-
-### Configuring third-party agents
-
-Point agents to `http://127.0.0.1:11434/v1` and set the model name to anything (e.g., `local-model`):
-
-**Pi** (`~/.pi/agent/models.json` and `~/.pi/agent/settings.json`):
-```json
-{
-  "providers": {
-    "llamacpp": {
-      "baseUrl": "http://127.0.0.1:11434/v1",
-      "models": [{"id": "local-model"}]
-    }
-  }
-}
-```
-```json
-{
-  "defaultModel": "local-model",
-  "defaultProvider": "llamacpp"
-}
-```
-
-**Claude Code** (`~/.claude/settings.json`):
-```json
-{
-  "model": "local-model"
-}
-```
-
-**Hermes** (`~/.hermes/config.yaml`):
-```yaml
-providers:
-  llamacpp:
-    api: http://127.0.0.1:11434/v1
-    default_model: local-model
-    models: ["local-model"]
-    name: llama.cpp
-```
-
-When you switch models in the menu bar, the next agent request uses the new model automatically. No need to restart agents.
-
-## Live Performance Metrics
-
-llama-menu displays real-time performance data with near-zero overhead:
-
-**Status line** (always visible):
-- `● ModelName ~33 tok/s` — actively generating tokens
-- `● ModelName reading...` — processing prompt
-- `● ModelName idle 3m` — loaded but idle
-- `● ModelName loading...` — server starting
-- `○ Stopped` — no server
-
-**Metrics submenu** (Advanced → 📊 Metrics):
-- `Gen: 33 tok/s` — generation throughput
-- `Prompt: 120 tok/s` — prompt processing throughput
-- `Generated: 847 tokens` — total tokens generated this session
-- `Decodes: 971` — total decode iterations
-
-Metrics are polled every 5 seconds from llama-server's native `/metrics` endpoint.
-
-## Menu Bar App Usage
-
-### Status Line
-- **Generating**: `● ModelName ~33 tok/s` — shows live generation speed
-- **Reading**: `● ModelName reading...` — processing prompt input
-- **Ready**: `● ModelName idle 3m` — loaded, waiting for requests
-- **Loading**: `● ModelName loading...` — server starting up
-- **Stopped**: `○ Stopped` — click a model to start
-
-### Quick Settings (always visible in Advanced)
-- **Context Size** — pick 4K, 8K, 16K (default), 32K, 64K, 128K
-- **KV Cache** — pick F16, Q8_0 (default), Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL
-- **Batch Size** — pick 512, 1024, 2048 (default), 4096
-- **Memory Lock** — toggle --mlock on/off (OFF by default)
-- **High Priority** — toggle --prio 2 on/off (OFF by default)
-- **Flash Attention** — toggle -fa on/off (ON by default)
-
-### Speculative Decoding (hover to expand)
-- Enable/disable toggle
-- Pick draft model from available files in `~/.models/`
-- Requires a small draft model (e.g., Qwen3.5-0.8B)
-
-### Sampling Presets (hover to expand)
-- **Standard** — balanced for general tasks (temp 0.7, top-p 0.9, top-k 40)
-- **Reasoning** — raw sampling for chain-of-thought models (temp 1.0, top-p 1.0, top-k 0). For QwQ, DeepSeek-R1, gpt-oss.
-- **Creative** — DRY + XTC for fiction/roleplay (temp 0.8, top-p 0.95)
-- **Structured** — low temp for JSON/grammar outputs (temp 0.3, top-p 0.7)
-
-### Metrics (hover to expand)
-- Live generation throughput (tok/s)
-- Live prompt processing throughput (tok/s)
-- Total tokens generated
-- Total decode calls
-
-### Server Control
-- **Start Server** — loads model and starts serving
-- **Stop Server** — kills server process, frees RAM
-- **Restart Server** — stop + start (applies new settings)
-- **Unload Model** — stops server, frees model RAM
-
-### Other
-- **Open Web Chat** — opens `http://127.0.0.1:11434` in browser
-- **Refresh** — re-scans `~/.models/` for new files
-
-## Server Flags Explained
-
-### Default Flags (Smart Defaults for Apple Silicon)
-
-Applied automatically when you click "Start Server":
+After the digest matches, quit any older copy of llama-menu, substitute the verified ZIP's absolute path, and run:
 
 ```bash
--m /path/to/model.gguf    # Model file path
--ngl 99                    # Offload ALL layers to Metal GPU
---ctx-size 16384           # Context window (configurable in menu)
---threads 8                # CPU threads (match P-cores)
---cache-type-k q8_0        # KV cache K quantization (configurable)
---cache-type-v q8_0        # KV cache V quantization (configurable)
--fa auto                   # Flash Attention (auto-enable)
---tools all                # Built-in server tools
---jinja                    # Jinja templates (function calling)
---ui-mcp-proxy             # MCP server CORS proxy
---metrics                  # Enable metrics endpoint
---host 127.0.0.1           # Bind address
---port 11434               # Port
---sleep-idle-seconds 180   # Auto-unload after 3 min idle
+(
+  set -e
+  zip='/absolute/path/to/llama-menu-signed.zip'
+  dest=$(mktemp -d "$HOME/Downloads/llama-menu-open.XXXXXXXX")
+  /usr/bin/ditto -x -k "$zip" "$dest"
+  /usr/bin/codesign --verify --deep --strict "$dest/llama-menu.app"
+  /usr/bin/open "$dest/llama-menu.app"
+)
 ```
 
-### What Each Flag Does
+Strict verification checks bundle integrity; an ad hoc signature doesn't establish publisher identity or notarization. If macOS denies the launch, stop. Don't remove quarantine, disable Gatekeeper, or bypass the refusal. The [source quickstart](#build-and-open-without-installing) is an alternative to using the ZIP, not a Gatekeeper bypass. Bundle verification is not graphical launch acceptance.
 
-| Flag | Why |
-|------|-----|
-| `-ngl 99` | Offloads all model layers to the Metal GPU. Without this, inference falls back to CPU (100x slower). |
-| `--ctx-size` | Maximum context window. Higher = more memory. 16K is the sweet spot for most tasks. |
-| `--threads 8` | Number of CPU threads. Set to your P-core count (not total cores). |
-| `--cache-type-k/v q8_0` | Quantizes KV cache to 8-bit. Halves KV cache RAM with negligible quality loss. Requires Flash Attention. Allowed values: `f16`, `q8_0`, `q4_0`, `q4_1`, `q5_0`, `q5_1`, `iq4_nl`. |
-| `-fa auto` | Enables Metal Flash Attention. Faster prefill, smaller memory per token. **Required** for KV cache quantization to work. |
-| `--tools all` | Enables built-in server-side tools: read_file, write_file, exec_shell, grep_search, file_glob_search, edit_file, apply_diff, get_datetime. |
-| `--jinja` | Enables Jinja template engine. Required for modern model chat templates and function calling. |
-| `--ui-mcp-proxy` | Proxies MCP server connections through llama-server. Fixes CORS errors when connecting MCP servers from the web UI. |
-| `--metrics` | Enables the `/metrics` endpoint for live performance monitoring. |
-| `--mlock` | Pins model and KV cache in physical RAM. Prevents macOS from paging to disk. Safe if model uses <70% of RAM. OFF by default. |
-| `--prio 2` | Higher scheduling priority. Reduces chance of inference threads being interrupted. OFF by default. |
-| `--sleep-idle-seconds 180` | Auto-unloads model from RAM after 3 minutes of no requests. Server stays running, model reloads on next request. |
+## Repository map
 
-### Advanced Flags (in Advanced Settings submenu)
+- [`build.sh`](build.sh) builds the app and `llama-launch`. [`llama`](llama) and [`models`](models) are the shell entrypoints to the CLI; [`setup.sh`](setup.sh) is for explicit installation.
+- [`Sources/Menu`](Sources/Menu) provides the Cocoa app, and [`Sources/CLI`](Sources/CLI) provides `llama-launch`. Both compile the same shared components: [Launch](Sources/Shared/Launch) for launch configuration and child ownership, [Discovery](Sources/Shared/Discovery) for probes and listener inventory, and [Tailnet](Sources/Shared/Tailnet) for tailnet status and gateway publication.
+- [`tests/check.sh`](tests/check.sh) is the main check entrypoint. Shell entrypoints and Python runners stay in [`tests/`](tests/), with Swift checks under [Menu](tests/Menu), [CLI](tests/CLI), and [Shared](tests/Shared), and the test listener and sample metrics under [fixtures](tests/fixtures).
 
-| Flag | Default | When to Use |
-|------|---------|-------------|
-| `--no-mmap` | OFF | Workaround if model loading hangs at ~75% on Apple Silicon |
-| `-cb` (continuous batching) | OFF | Multi-user server setups |
-| `-np N` (parallel slots) | 1 | Multiple concurrent users/agents. Each slot needs its own KV cache. |
-| `--temp` | 0.7 | Sampling temperature. 0.7 for general tasks, 1.0 for reasoning models. |
-| `--top-p` | 0.9 | Nucleus sampling. 0.9 for general, 1.0 for reasoning models. |
-| `--min-p` | 0.05 | Minimum probability threshold. |
-| `--repeat-penalty` | 1.1 | Penalize repetition. 1.1 for general, 1.0 for reasoning models. |
+## More information
 
-### Flags That Do Nothing on Apple Silicon
+- [Guide](docs/guide.md): launch options, authentication, tailnet, metrics, checks, troubleshooting, and references
+- [Models](docs/MODELS.md): GGUF examples and historical measurements
 
-From the [Tuning llama.cpp on Apple Silicon](https://medium.com/@michael.hannecke/tuning-llama-cpp-on-apple-silicon-843f37a6c3dc) article:
-
-- `--numa` — NUMA is for multi-socket x86. Apple Silicon has unified memory.
-- `--main-gpu`, `--tensor-split`, `--split-mode` — Multi-GPU coordination. Macs have one GPU.
-- `--cpu-mask`, `--cpu-strict`, `--poll` — CPU affinity. macOS ignores these.
-- `--no-kv-offload` — Forces KV cache to CPU. Bad on Apple Silicon (shared memory).
-- `--cuda-*`, ROCm flags — NVIDIA/AMD only.
-
-## Wired Memory Setup
-
-The single most important tuning step for Apple Silicon. The GPU driver has a wired memory limit that can prevent large models from loading even when you have enough RAM.
-
-```bash
-# Run once — sets limit to 70% of your RAM and persists across reboots
-bash setup-wired-memory.sh
-```
-
-For a 24GB Mac, this sets the limit to ~16GB. This is a **ceiling**, not a reservation — the GPU only uses what it needs.
-
-## Bash Scripts
-
-### `models` — Model Management (no registry needed)
-
-All commands accept HF repo IDs, partial names, or exact filenames:
-
-```bash
-models list                                    # Show all .gguf files in ~/.models/
-models download unsloth/Qwen3.5-9B-GGUF       # Download any HF repo (auto-detects Q4_K_M)
-models serve Qwen3.5-9B-Q4_K_M.gguf          # Start server with model (by exact name)
-models serve unsloth/Qwen3.5-9B-GGUF          # Start server with model (by HF slug)
-models serve Qwen3.5-9B                       # Start server with model (by partial name)
-models delete Qwen3.5-9B-Q4_K_M.gguf         # Delete model file (by exact name)
-models delete unsloth/Qwen3.5-9B-GGUF         # Delete model file (by HF slug)
-models current                                 # Show running model
-```
-
-**Name resolution:** All commands (except `list` and `current`) accept:
-- **HF repo ID** — e.g. `unsloth/Qwen3.5-9B-GGUF` (matched by repo name components)
-- **Partial name** — e.g. `Qwen3.5-9B` (matched by filename substring)
-- **Exact filename** — e.g. `Qwen3.5-9B-Q4_K_M.gguf`
-
-### `llama` — Server Control
-
-```bash
-llama start              # Start with default model
-llama stop               # Stop server
-llama restart            # Restart with current model
-llama status             # Check health + which model is loaded
-```
-
-## Building from Source
-
-```bash
-cd ~/dev/llama-menu
-
-# Build the menu bar app
-swiftc -o llama-menu llama-menu.swift -framework Cocoa
-
-# Install
-cp llama-menu /Applications/llama-menu.app/Contents/MacOS/
-cp llama models /usr/local/bin/
-open /Applications/llama-menu.app
-```
-
-## Performance
-
-On an M5 Pro 24GB MacBook Pro:
-
-| Model | Context | Speed | RAM |
-|-------|---------|-------|-----|
-| Qwen3.5-9B Q4_K_M | 16K | ~33 tok/s | ~6.5GB |
-| Gemma 4 12B Q4_K_M | 16K | ~28 tok/s | ~7.5GB |
-| Gemma 4 26B-A4B Q4_K_M | 8K | ~12 tok/s | ~16GB |
-
-Measured with default flags: `-ngl 99 -fa auto --cache-type-k/v q8_0`
-
-## Troubleshooting
-
-### "Model won't load" / Metal allocation failures
-Run the wired memory setup:
-```bash
-bash setup-wired-memory.sh
-```
-
-### Model loading hangs at ~75%
-Enable `--no-mmap` in Advanced Settings (workaround for a known Apple Silicon bug).
-
-### MCP servers won't connect from web UI
-Make sure `--ui-mcp-proxy` is enabled (it is by default).
-
-### Server is slow
-- Make sure `-ngl 99` is set (GPU offload)
-- Make sure `-fa auto` is set (Flash Attention)
-- Check that you're not accidentally on CPU: `ps aux | grep llama-server` should show high GPU usage
-
-### Out of memory
-- Reduce context size (try 8K instead of 16K)
-- Use a more aggressive KV cache quantization (Q4_0)
-- Unload model when not in use (auto-unloads after 3 min idle)
-
-### Metrics not showing
-- Make sure the server is started with `--metrics` flag (enabled by default)
-- Check that the server is running: `curl http://127.0.0.1:11434/metrics`
-
-## References
-
-- [Tuning llama.cpp on Apple Silicon: 7 Flags That Matter](https://medium.com/@michael.hannecke/tuning-llama-cpp-on-apple-silicon-843f37a6c3dc)
-- [llama.cpp Apple Silicon docs](https://github.com/ggml-org/llama.cpp/blob/master/docs/build.md#metal)
-- [llama-swap](https://github.com/mostlygeek/llama-swap) — seamless model switching inspiration
-- [Google Gemma 4 docs](https://ai.google.dev/gemma/docs/core)
-- [Qwen3.5 docs](https://qwen.readthedocs.io/)
-
-## License
-
-MIT
+Public licensing is pending confirmation of the rights holder and terms; no public license grant is asserted.

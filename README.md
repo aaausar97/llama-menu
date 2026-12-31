@@ -114,30 +114,26 @@ Strict verification checks bundle integrity; an ad hoc signature doesn't establi
 
 ## Checkout CLI
 
-After building, `./llama tailnet` with no subcommand prints usage and exits nonzero without querying Tailscale or starting exposure. The example below isolates model files and CLI state from your real home. `./models list` still dispatches `list-status` and can check a local listener's status.
+After building, run these from the checkout root. They list your local GGUF files and report local server status without starting or stopping anything:
 
 ```bash
-(
-  set -e
-  scratch=$(mktemp -d "${TMPDIR:-/tmp}/llama-menu-list.XXXXXXXX")
-  trap 'rm -rf -- "$scratch"' EXIT
-  mkdir "$scratch/models"
-  HOME="$scratch" LLAMA_MODELS_DIR="$scratch/models" ./models list
-)
+./models list
+./llama status
 ```
 
-See the [CLI guide](docs/guide.md#bash-scripts) for commands and ownership rules.
+The CLI and the menu control separate servers. See the [CLI guide](docs/guide.md#bash-scripts) before starting or replacing a CLI-owned server.
 
 ## Repository map
 
 - [`build.sh`](build.sh) builds the app and `llama-launch`. [`llama`](llama) and [`models`](models) are the shell entrypoints to the CLI; [`setup.sh`](setup.sh) is for explicit installation.
-- [`Sources/Menu`](Sources/Menu) provides the Cocoa app, and [`Sources/CLI`](Sources/CLI) provides `llama-launch`. Both compile the same shared components: [Launch](Sources/Shared/Launch) for launch configuration and child ownership, [Discovery](Sources/Shared/Discovery) for probes and listener inventory, and [Tailnet](Sources/Shared/Tailnet) for tailnet status and gateway publication.
+- [`Sources/Menu`](Sources/Menu) provides the Cocoa app, and [`Sources/CLI`](Sources/CLI) provides `llama-launch`, including Tailscale detection and the gateway. Both use shared [Launch](Sources/Shared/Launch) configuration and ownership, [Discovery](Sources/Shared/Discovery) probes and inventory, and [Tailnet](Sources/Shared/Tailnet) address validation and gateway publication.
 - [`tests/check.sh`](tests/check.sh) is the main check entrypoint. Shell entrypoints and Python runners stay in [`tests/`](tests/), with Swift checks under [Menu](tests/Menu), [CLI](tests/CLI), and [Shared](tests/Shared), and the test listener and sample metrics under [fixtures](tests/fixtures).
 
 ## More information
 
-- [Guide](docs/guide.md): launch options, authentication, tailnet, metrics, checks, troubleshooting, and references
+- [Guide](docs/guide.md): launch options, authentication, metrics, checks, troubleshooting, and references
 - [Models](docs/MODELS.md): GGUF examples and historical measurements
+- [Optional tailnet gateway](docs/tailnet.md): CLI-only HTTPS forwarding and migration cautions
 
 Model switching was inspired by [llama-swap](docs/guide.md#references).
 

@@ -2,6 +2,13 @@
 
 Keep the newest five dated entries here. See the [README](README.md) for no-install use and the [guide](docs/guide.md#checks) for checks.
 
+## 2026-12-31 — v1 cleanup (t_17077e9e)
+
+- Removed the machine-specific server LaunchAgent sample. Setup does not migrate any installed legacy agent or Serve route. The separate wired-memory administrator tool remains isolated pending an owner decision.
+- The app and CLI share exact tailnet address and DNS validation and gateway publication. Tailscale status parsing and subprocess support are CLI inputs; the menu's gateway fixture still compiles the CLI producer to exercise the copy contract.
+- The README shows local CLI inspection; optional HTTPS gateway commands and safety guidance are in the [tailnet guide](docs/tailnet.md).
+- Shell syntax passed for all ten scripts. A scratch `bash build.sh` built both executables and the assembled app passed deep strict signature verification. Discovery, shell, auth, and menu gateway-copy test inputs compiled without running those fixtures.
+
 ## 2026-12-30 — Shared sources and tests grouped by purpose
 
 - Grouped shared Swift sources under Launch, Discovery, and Tailnet, and moved Swift checks and the test listener into purpose-specific folders. Updated compiler inputs and documented the layout in the README. Root commands, test shell entrypoints, and Python runners stayed in place.
@@ -27,13 +34,6 @@ Keep the newest five dated entries here. See the [README](README.md) for no-inst
 - Swift sources are grouped by compile consumer; the tracked app template is under `resources/`, legacy tools under `scripts/`, and detailed guidance under `docs/`. Root build and CLI entry points and `.build/` outputs are unchanged. `setup.sh` remains explicit installation only.
 - OMP implementation checks (exit 0): `bash tests/tailnet.sh --bundle-rebuild` passed fresh build, rebuild, deep strict signature verification, and protected-output refusal checks. In a scratch source copy, `bash build.sh` produced both default `.build/` outputs and `/usr/bin/codesign --verify --deep --strict .build/llama-menu.app` passed.
 - Independent replay evidence is a separate handoff. Graphical acceptance was not run.
-
-## 2026-12-28 — Role readouts and memory in the status dropdown (t_dbaacd90, t_e53f9103)
-
-- Both readouts show managed model, active endpoint and readiness once per role. The duplicate verified Web chat address is omitted; stopped, pending and error notices remain distinct. Copy actions still use verified live values, not saved settings.
-- **Server RAM** in the dropdown is RSS for live app-owned children, including while starting. Mac-wide swap and macOS pressure are independent, as are missing readings and measured zeros. Only Warning and Critical show advice. Neither pressure nor swap stops a server or confers readiness or control. Memory refresh remains independent of HTTP.
-- Test-first REDs (exit 1): `bash tests/discovery.sh --profile-ui` found the repeated Chat address/readiness, embedding placeholders and incorrect token copy. `bash tests/discovery.sh --server-memory` found the Warning row without the advice and pressure glyph. Final GREEN (0): both commands, plus `LLAMA_MENU_REFRESH_TRACE=1 bash tests/discovery.sh --profile-ui`. Native fixtures check both readouts, tagged decode rows, and same-open Warning→Normal with unchanged nonzero swap and no automatic stop; supported metrics and elevated advice fit the initial dropdown viewport.
-- `bash tests/check.sh --offline` passed (0), including scratch bundle signature verification. One run passed signing but exited 1 at the known intermittent `A preset changed lifecycle, PID or endpoint` assertion; the replay passed. No packaged app was opened.
 
 ## Ongoing launch and verification guidance
 

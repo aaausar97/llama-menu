@@ -136,7 +136,7 @@ struct TailnetInterface: Equatable {
         }
         guard foundV4, foundV6, let binding else { return nil }
         guard !rows.contains(where: { $0.name == binding.name && $0.ip != ipv4 && $0.ip != ipv6 &&
-            TailnetStatus.address($0.ip) != nil }) else { return nil }
+            TailnetValidation.address($0.ip) != nil }) else { return nil }
         return binding
     }
 }

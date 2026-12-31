@@ -39,13 +39,13 @@ target="$(uname -m)-apple-macosx14.0"
 src="$root/Sources"
 shared=("$src/Shared/Launch/LaunchCore.swift" "$src/Shared/Launch/OwnedChild.swift"
     "$src/Shared/Discovery/ProbeClient.swift" "$src/Shared/Discovery/ServerInventory.swift"
-    "$src/Shared/Tailnet/Tailnet.swift" "$src/Shared/Tailnet/GatewayPublication.swift")
+    "$src/Shared/Tailnet/TailnetValidation.swift" "$src/Shared/Tailnet/GatewayPublication.swift")
 stage=$(mktemp -d "$out/.llama-build.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 staged_app="$stage/llama-menu.app"
 
 xcrun swiftc -target "$target" -o "$stage/llama-launch" "${shared[@]}" \
-    "$src/CLI/TailnetGateway.swift" "$src/CLI/TailnetRelay.swift" "$src/CLI/llama-launch.swift"
+    "$src/CLI/Tailnet.swift" "$src/CLI/TailnetGateway.swift" "$src/CLI/TailnetRelay.swift" "$src/CLI/llama-launch.swift"
 ditto "$template" "$staged_app"
 mkdir -p "$staged_app/Contents/MacOS"
 xcrun swiftc -target "$target" -o "$staged_app/Contents/MacOS/llama-menu" \

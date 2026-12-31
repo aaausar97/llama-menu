@@ -3,7 +3,8 @@
 set -eu
 
 run_tailnet_fixtures() {
-    local sources=(Sources/Shared/Launch/LaunchCore.swift Sources/Shared/Tailnet/Tailnet.swift tests/Shared/TailnetTests.swift) flags=()
+    local sources=(Sources/Shared/Launch/LaunchCore.swift Sources/Shared/Tailnet/TailnetValidation.swift
+                   Sources/CLI/Tailnet.swift tests/Shared/TailnetTests.swift) flags=()
     if [[ ${1:-} == --gateway ]]; then
         sources+=(Sources/Shared/Discovery/ProbeClient.swift Sources/Shared/Discovery/ServerInventory.swift Sources/Shared/Tailnet/GatewayPublication.swift
                   Sources/CLI/TailnetGateway.swift Sources/CLI/TailnetRelay.swift tests/CLI/TailnetGatewayTests.swift)

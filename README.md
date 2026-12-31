@@ -72,4 +72,4 @@ Strict verification checks bundle integrity; an ad hoc signature doesn't establi
 - [Guide](docs/guide.md): launch options, authentication, tailnet, metrics, checks, troubleshooting, and references
 - [Models](docs/MODELS.md): GGUF examples and historical measurements
 
-Public licensing is pending confirmation of the rights holder and terms; no public license grant is asserted.
+Licensed under the [MIT License](LICENSE). Copyright (c) 2026 Negative Space Holdings.

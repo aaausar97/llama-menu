@@ -293,12 +293,17 @@ def check_refresh_trace(stderr, enabled, *, canary=False):
     live_poll = rows[single_live][2]['poll']
     assert any(kind == 'apply' and p['poll'] == live_poll and p['state'] == 'live'
                for _, kind, p in rows[:single_live]), 'single Embeddings decode did not come from a live apply'
-    closed, reopened, *later = [i for i in range(single_live + 1, len(rows)) if rows[i][1] == 'shown']
-    assert rows[closed][2]['state'] == 'closed' and rows[reopened][2]['state'] == 'open'
-    next_poll = next((i for i in range(closed + 1, later[0])
-                      if rows[i][1] == 'tick' and rows[i][2]['lane'] == 'primary'
-                      and rows[i][2]['state'] == 'scheduled'), later[0])
-    stopped = [p for _, kind, p in rows[reopened + 1:next_poll]
+    shown_after_live = (i for i in range(single_live + 1, len(rows)) if rows[i][1] == 'shown')
+    closed = next(shown_after_live, None)
+    assert closed is not None and rows[closed][2]['state'] == 'closed', 'expected close after single live viewport'
+    reopened = next(shown_after_live, None)
+    assert reopened is not None and rows[reopened][2]['state'] == 'open', 'expected reopen after single live close'
+    boundary = next((i for i in range(closed + 1, len(rows))
+                     if (rows[i][1] == 'tick' and rows[i][2]['lane'] == 'primary'
+                         and rows[i][2]['state'] == 'scheduled')
+                     or (i > reopened and rows[i][1] == 'shown')), None)
+    assert boundary is not None, 'no primary scheduled tick or later shown after single live close'
+    stopped = [p for _, kind, p in rows[reopened + 1:boundary]
                if kind == 'viewport' and p['lane'] == 'primary' and p['role'] == 'unknown'
                and p['state'] == 'absent']
     assert stopped, 'no reopened Stopped viewport before the next primary poll'

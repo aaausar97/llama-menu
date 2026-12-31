@@ -35,8 +35,10 @@ if ! xcrun --find swiftc >/dev/null; then
     exit 1
 fi
 
+# Keep temporary checkout paths out of Swift's embedded source locations.
+cd -- "$root"
 target="$(uname -m)-apple-macosx14.0"
-src="$root/Sources"
+src=Sources
 shared=("$src/Shared/Launch/LaunchCore.swift" "$src/Shared/Launch/OwnedChild.swift"
     "$src/Shared/Discovery/ProbeClient.swift" "$src/Shared/Discovery/ServerInventory.swift"
     "$src/Shared/Tailnet/TailnetValidation.swift" "$src/Shared/Tailnet/GatewayPublication.swift")
@@ -44,11 +46,18 @@ stage=$(mktemp -d "$out/.llama-build.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 staged_app="$stage/llama-menu.app"
 
-xcrun swiftc -target "$target" -o "$stage/llama-launch" "${shared[@]}" \
+xcrun swiftc -target "$target" -file-prefix-map "$root=." -Xlinker -reproducible \
+    -o "$stage/llama-launch" "${shared[@]}" \
     "$src/CLI/Tailnet.swift" "$src/CLI/TailnetGateway.swift" "$src/CLI/TailnetRelay.swift" "$src/CLI/llama-launch.swift"
 ditto "$template" "$staged_app"
-mkdir -p "$staged_app/Contents/MacOS"
-xcrun swiftc -target "$target" -o "$staged_app/Contents/MacOS/llama-menu" \
+iconset="$stage/Robot.iconset"
+mkdir -p "$iconset" "$staged_app/Contents/Resources" "$staged_app/Contents/MacOS"
+xcrun swift scripts/render-app-icon.swift "$iconset"
+/usr/bin/iconutil -c icns -o "$staged_app/Contents/Resources/Robot.icns" "$iconset"
+
+# Selector stubs can make the app's objc_msgSend GOT slot vary between links.
+xcrun swiftc -target "$target" -file-prefix-map "$root=." -Xlinker -reproducible \
+    -Xfrontend -disable-objc-msgsend-selector-stubs -o "$staged_app/Contents/MacOS/llama-menu" \
     "${shared[@]}" "$src/Menu/MemoryProtection.swift" "$src/Menu/MenuObservation.swift" "$src/Menu/llama-menu.swift" -framework Cocoa
 /usr/bin/codesign --force --sign - --timestamp=none "$staged_app"
 /usr/bin/codesign --verify --deep --strict "$staged_app"

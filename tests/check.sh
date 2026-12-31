@@ -21,8 +21,11 @@ run_bundle_rebuild_fixture() {
 
     /bin/bash "$root/build.sh" "$build"
     [[ -x "$build/llama-launch" && -x "$app/Contents/MacOS/llama-menu" ]]
+    local icon
+    icon=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$app/Contents/Info.plist")
+    [[ -f "$app/Contents/Resources/$icon" ]]
     /usr/bin/codesign --verify --deep --strict "$app"
-    echo 'PASS: fresh build and deep strict assembled app signature'
+    echo 'PASS: fresh build, configured app icon, and deep strict assembled app signature'
 
     touch "$app/Contents/Resources/stale-resource"
     cp "$app/Contents/MacOS/llama-menu" "$app/Contents/MacOS/stale-executable"

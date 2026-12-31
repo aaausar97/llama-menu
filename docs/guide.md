@@ -314,7 +314,7 @@ See the [optional tailnet gateway guide](tailnet.md) for CLI-only HTTPS forwardi
 
 ## Explicit installation
 
-[`bash setup.sh`](../setup.sh) is separate from the no-install build. It builds both Swift executables for macOS 14+, may install llama.cpp via [Homebrew](https://brew.sh) if no server is found, and installs the new app to `/Applications/llama-menu.app` and `llama`, `models`, and their sibling `llama-launch` to `/usr/local/bin`. The installed CLI does not need Swift build tools. The tracked bundle at `resources/llama-menu.app` is an asset template, not a runnable app.
+[`bash setup.sh`](../setup.sh) is separate from the no-install build. It builds both Swift executables for macOS 14+, may install llama.cpp via [Homebrew](https://brew.sh) if no server is found, and installs the new app to `/Applications/llama-menu.app` and `llama`, `models`, and their sibling `llama-launch` to `/usr/local/bin`. The installed CLI does not need Swift build tools. The tracked bundle at `resources/llama-menu.app` is a template, not a runnable app. `build.sh` renders the same 🤖 used in the menu with macOS’s built-in emoji font and seals the generated icon inside the signed app; no icon assets or fonts are bundled in the source.
 
 Setup, the rebuilt app and both wrappers leave any existing legacy launch agent untouched. If you loaded the old server agent, arrange its removal separately and verify that its listener has stopped before reusing the port. Do not load a saved copy of the agent as part of setup.
 
@@ -325,7 +325,7 @@ bash tests/check.sh              # temporary build, core, HTTP, menu and shell r
 bash tests/check.sh --offline    # both builds and offline fixtures, always via the tailnet sandbox
 ```
 
-Set `TMPDIR` to a physical, existing scratch parent before running checks. The normal suite uses ephemeral loopback sockets. For socket-free checks, `bash tests/check.sh --offline` (equivalently `bash tests/tailnet.sh --check`) enters the same bounded sandbox as `bash tests/tailnet.sh --menu-endpoint`, `bash tests/tailnet.sh --gateway`, and `bash tests/tailnet.sh --bundle-rebuild`. The sandbox denies network and Mach lookup, restricts signals to self and children, blocks host home data outside the checkout and scratch, and confines writes to scratch. Offline checks build both release binaries and the integration helpers, without running socket fixtures, Tailscale, Caddy, real llama-server, or Keychain operations. The menu endpoint fixture injects address availability and socket observations; it doesn't establish live binding or reachability.
+Set `TMPDIR` to a physical, existing scratch parent before running checks. The normal suite uses ephemeral loopback sockets. For socket-free checks, `bash tests/check.sh --offline` (equivalently `bash tests/tailnet.sh --check`) enters the same bounded sandbox as `bash tests/tailnet.sh --menu-endpoint`, `bash tests/tailnet.sh --gateway`, and `bash tests/tailnet.sh --bundle-rebuild`. The sandbox denies network and Mach lookup except for `iconutil` reading the system type database, restricts signals to self and children, blocks host home data outside the checkout and scratch, and confines writes to scratch. Offline checks build both release binaries and the integration helpers, without running socket fixtures, Tailscale, Caddy, real llama-server, or Keychain operations. The menu endpoint fixture injects address availability and socket observations; it doesn't establish live binding or reachability.
 
 `bash tests/discovery.sh --menu-only` runs the headless AppKit fixtures with an authenticated GUI launch and a separate read-only CLI launch. They use fake loopback servers, an injected test key, isolated preferences and a recording copy sink, not a live model, Keychain or the system clipboard. `bash tests/discovery.sh --owned-direct <assigned-IPv4>` requires an explicit IPv4 assigned to this Mac. It exercises the attached dropdown and explicit settings window with exact-bound fixtures on loopback and that IPv4. It uses programmatic AppKit actions and responder events, including a simulated event-tracking run-loop mode. Both fixtures are local; they do not post desktop input, open a browser, or demonstrate traffic from a second Mac.
 
@@ -348,6 +348,25 @@ env -i HOME="$HOME" PATH=/usr/bin:/bin TMPDIR="$scratch" \
 ```
 
 Click the status icon and verify the dropdown is attached to the icon and no settings window opens. Verify that **Start Server**, **Stop Server**, **Open Web Chat**, and **Quit** are the first row of actions. Tab through the controls, and verify that clicking away, clicking the status icon again, and pressing Escape each dismiss the dropdown without reopening it. Then choose **Settings…** beside **Restart Server** and **Unload Model**. Verify that **Server Host** is `127.0.0.1`, **Server Port** is `11434` (overridden to `49181` for the next launch), and no server is running. Open **More Settings** and edit Host and Port in succession. Check that invalid Host input can be corrected without losing the window, valid edits persist, **Close** and Escape dismiss settings, and **Quit** exits. The fixtures and bundle signature do not establish logged-in pointer/menu interaction or network reachability.
+
+### Pull request CI
+
+The [macOS CI workflow](../.github/workflows/ci.yml) runs only for pull requests targeting `dev` or `main`, including docs-only changes and PR edits. A newer run for the same PR cancels stale runs. **PR gate** is the stable rollup: it runs after **Core checks**, **Rendered checks**, and **PR policy**, and passes only if all three succeeded. It is advisory until the owner enables branch rules. See the [branch policy and owner runbook](branch-policy.md).
+
+To dry-run either macOS job independently from the checkout root with Xcode or Command Line Tools already available:
+
+```bash
+bash .github/ci.sh core
+bash .github/ci.sh rendered
+```
+
+Each run exports `HEAD` to fresh scratch under the physical checkout path and removes it on exit. The export excludes staged, unstaged and untracked changes; use the underlying build and fixture commands below to test pending changes. The runner uses a scratch home, empty models directory and `TMPDIR`. [Main push CI](../.github/workflows/main-push.yml) runs the same two macOS jobs and adds the offline release tests; this separate push workflow supplies provenance for the [manual release dry run](release.md).
+
+- **Core checks** builds from scratch, verifies the assembled app with `codesign --verify --deep --strict`, checks nonzero `./llama tailnet` usage and `./models list` in a network-denying sandbox, then runs `bash tests/check.sh --offline`.
+- **Rendered checks** runs five separate sandboxed discovery invocations: `--selection-ui` for dropdown selection, `--lifecycle-ui` for save-only selection, rendered Start/Stop/Restart, busy-port recovery and timer refresh, `--host-port` for applying a saved bind only on restart, `--profile` for stopping both children or the remaining child, and `--profile-ui` with `LLAMA_MENU_REFRESH_TRACE=1` for timer polling through to visible telemetry.
+- **PR policy** runs `python3 -B tests/test_pr_policy.py` (offline, standard library only), then validates the current PR event file. It checks the title, body fields, and source of promotions to `main`; it never runs commands from the PR body.
+
+The hosted `macos-15` runner must support AppKit window creation and layout; failures aren't skipped. These fixtures dispatch actions programmatically with synthetic children on loopback, not through a signed-in desktop with real pointer input. CI does not install or open the packaged app, run real inference, use live settings or services, or establish notarization, Gatekeeper acceptance, or remote reachability.
 
 ### llama.cpp response assumptions
 

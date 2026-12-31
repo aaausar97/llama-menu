@@ -1,0 +1,67 @@
+name: macOS CI
+
+on:
+  pull_request:
+    branches: [dev, main]
+    types: [opened, synchronize, reopened, edited]
+
+concurrency:
+  group: ${{ github.workflow }}-pr-${{ github.event.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    name: Core checks
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build and run offline checks
+        run: bash .github/ci.sh core
+
+  rendered:
+    name: Rendered checks
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Run sandboxed AppKit fixtures
+        run: bash .github/ci.sh rendered
+
+  policy:
+    name: PR policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Test the PR policy
+        run: python3 -B tests/test_pr_policy.py
+      - name: Validate the pull request
+        run: python3 -B .github/pr_policy.py
+
+  gate:
+    name: PR gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [core, rendered, policy]
+    if: ${{ always() }}
+    steps:
+      - name: Require all CI jobs to succeed
+        env:
+          CORE_RESULT: ${{ needs.core.result }}
+          RENDERED_RESULT: ${{ needs.rendered.result }}
+          POLICY_RESULT: ${{ needs.policy.result }}
+        run: |
+          if [ "$CORE_RESULT" != success ] || [ "$RENDERED_RESULT" != success ] || [ "$POLICY_RESULT" != success ]; then
+            echo "Core checks, Rendered checks, and PR policy must all succeed."
+            exit 1
+          fi

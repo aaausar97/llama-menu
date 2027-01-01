@@ -1,12 +1,11 @@
 #!/bin/bash
-# setup-wired-memory.sh
-# Run once to set the wired memory limit for Apple Silicon GPU
-# This is the single most important tuning step per the article
+# Legacy administrator tool. Not part of normal setup.
+# Uses sudo and persists a system-wide GPU wired-memory ceiling across reboots.
 
 # Detect total RAM in GB
 TOTAL_RAM_GB=$(sysctl -n hw.memsize | awk '{printf "%.0f", $1/1073741824}')
 
-# Calculate 70% of total RAM in MB (the safe limit per the article)
+# Calculate the historical 70% ceiling in MB.
 WIRED_LIMIT_MB=$(echo "$TOTAL_RAM_GB * 0.7 * 1024" | bc | cut -d. -f1)
 
 echo "Detected RAM: ${TOTAL_RAM_GB}GB"

@@ -2,6 +2,9 @@
 (allow default)
 (deny network*)
 (deny mach-lookup)
+; iconutil needs LaunchServices' type database to recognize the iconset PNGs.
+(allow mach-lookup (require-all (process-path "/usr/bin/iconutil")
+                                (global-name "com.apple.lsd.mapdb")))
 (deny signal)
 (allow signal (target self) (target children))
 (deny file-write*)

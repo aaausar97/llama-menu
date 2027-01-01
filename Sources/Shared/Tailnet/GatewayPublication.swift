@@ -26,10 +26,10 @@ enum GatewayPublication {
         guard let parts = URLComponents(string: text), let encoded = parts.percentEncodedHost,
               let port = UInt16(exactly: parts.port ?? 443), port != 0 else { return false }
         let host = encoded.hasPrefix("[") && encoded.hasSuffix("]") ? String(encoded.dropFirst().dropLast()) : encoded
-        let dns = TailnetStatus.fqdn(host) == host && host.split(separator: ".").last?.utf8.contains(where: {
+        let dns = TailnetValidation.fqdn(host) == host && host.split(separator: ".").last?.utf8.contains(where: {
             (97...122).contains($0)
         }) == true
-        guard dns || TailnetStatus.address(host) == host else { return false }
+        guard dns || TailnetValidation.address(host) == host else { return false }
         let canonical = apiURL(host: host, port: port)
         // A byte-for-byte comparison also rejects escaped hosts, userinfo, query,
         // fragment, alternative port syntax, and every path other than /v1.

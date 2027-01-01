@@ -1,39 +1,37 @@
 # Maintenance
 
-Keep the newest five dated entries here. See the [README](README.md) for no-install use and the [guide](docs/guide.md#checks) for checks.
+Keep only the newest five dated entries here; drop the oldest when adding one. Keep ongoing guidance separate. See the [README](README.md) for no-install use and the [guide](docs/guide.md#checks) for checks.
 
-## 2026-12-30 — Shared sources and tests grouped by purpose
+## 2027-01-01 — Separate build and fixture deadlines (t_02d06364)
 
-- Grouped shared Swift sources under Launch, Discovery, and Tailnet, and moved Swift checks and the test listener into purpose-specific folders. Updated compiler inputs and documented the layout in the README. Root commands, test shell entrypoints, and Python runners stayed in place.
-- `bash -n` passed for all ten shell scripts. Local path checks passed, and all Swift files retained their exact bytes and modes. In physical scratch, `bash tests/check.sh --offline`, `bash tests/discovery.sh --lifecycle-ui`, and `LLAMA_MENU_REFRESH_TRACE=1 bash tests/discovery.sh --profile-ui` all exited 0; no live launch.
+- Hosted Core 53104968461 on Xcode 16.4 exited 124 after Cocoa compiled but before helper completion. [Offline checks](docs/guide.md#checks) now give trusted builds and sandboxed execution separate deadlines. Hosted Core and Rendered reruns are pending.
+- An independent `bash tests/tailnet.sh --bundle-rebuild` run with `TMPDIR` set to a physical scratch directory passed both builds, deep strict signature verification on each, stale resource and executable cleanup, and output path refusals.
+- `bash tests/tailnet-watchdog.sh` first caught the shared timeout (124 instead of 0). With scaled deadlines, the slow build now passes, hangs in either phase exit 124 and leave no child running, and failures propagate statuses 17 and 23. `/bin/bash -n` passed for all three changed scripts.
 
-## 2026-12-29 — First-row server controls and contextual role retry
+## 2027-01-01 — Offline Swift builds (t_93b914dc)
 
-- The dropdown and Settings put **Start Server**, **Stop Server**, and **Open Web Chat** first; Chat + Embeddings uses **Start Pair** and **Stop Pair**. No general refresh button. Restart, Unload, Apply, role controls, and explicit model selection remain available. Settings fits the same 490 pt width used by the dropdown.
-- Models are rescanned while either view is open. Health and telemetry keep polling without replaying role probes for the same listener. A transient failure offers a retry for the affected owned role only; it does not restart the server or repeat the sibling’s probe.
-- Passed `bash tests/discovery.sh` with `--lifecycle-ui`, `--selection-ui`, `--profile-ui`, `--profile`, `--wrong-role`, `--server-memory`, and `--host-port`; `tests/Menu/MenuTests.swift` also passed via `run_menu_fixture` under `tests/tailnet.sb`. The rendered lifecycle fixture checks action order, uniqueness and clipping in both 490 pt views, selection without launch, exact child replacement, busy/freed ports, contextual retry, and timer-driven model/health/telemetry updates without extra inference probes.
-- Checks used scratch preferences and synthetic fixture children. No packaged app, browser, logged-in pointer test, real inference, installation, or live service was used.
+- Hosted Core checks run 53076015062 on Xcode 16.4 denied the nested sandbox for Swift’s `@TaskLocal` plugin. [Offline checks](docs/guide.md#checks) now finish trusted builds before entering the unchanged fixture sandbox. Hosted rerun pending.
+- Local shell syntax, `git diff --check`, `bash tests/check.sh --offline` and `bash tests/tailnet.sh --bundle-rebuild` passed. Both runs confirmed the sandbox blocked writes to a private sentinel outside fixture scratch.
 
-## 2026-12-29 — P0: Explicit lifecycle controls and retryable bind conflicts
+## 2026-12-31 — Release reproducibility gate (t_20034ee0)
 
-- Model and profile selection and tuning edits are save-only. **Apply Model** switches models on the active Host/Port; separate **Restart Server** applies saved Host/Port. **Apply Single** replaces a running pair only after confirmation. Both views keep Start, Stop and Restart visible when disabled, with Unload Model visible in Single Server. Exact-child, same-bind ownership, pre-stop and post-stop checks still apply.
-- Inventory and endpoint previews no longer disable launch buttons or show a persistent occupied status. On-attempt conflict alerts point to the Host/Port settings or override to correct. Retry directly after freeing the port. The app neither adopts nor stops unrelated listeners.
-- Test-first RED (exit 1), `bash tests/discovery.sh --lifecycle-ui`: the rendered dropdown and Settings each lacked **Restart Server** after changing the selected model; Settings also left **Start Server** visible but disabled after the busy attempt from the dropdown. Saved output: `$TMPDIR/p0-lifecycle-red.log`.
-- Review GREEN (exit 0): `bash tests/discovery.sh --lifecycle-ui`, `--selection-ui`, `--profile-ui`, `--host-port`, `--profile`, `--wrong-role`, and `--server-memory`. Native fixtures distinguished fully visible disabled controls from missing or clipped ones, clicked Apply Model and Apply Single, checked conflict remedies and retry without refresh, and verified exact fixture-child replacement. `tests/Menu/MenuTests.swift` via `run_menu_fixture` under `tests/tailnet.sb` also passed: Apply Model kept active Host/Port through A→B→A with pending edits; separate Restart used both pending values. Logs: `$TMPDIR/p0-review-*.log`.
-- Physical scratch only. Confirmation choices were fixture-injected after real button dispatch. No release build, offline suite, installed app, logged-in compositor, assigned non-loopback listener, or remote check was run.
+- [Packaging](docs/release.md) now compares two independently built and verified release manifests before creating the version directory.
+- `python3.14 -B tests/test_release_package.py`: the divergent second app fixture first failed (`ValueError` not raised), then all six offline tests passed, including rejection without output.
 
-## 2026-12-28 — Source and asset layout (t_15151ed1)
+## 2026-12-31 — CI integration and generated robot icon (t_5bf270f5)
 
-- Swift sources are grouped by compile consumer; the tracked app template is under `resources/`, legacy tools under `scripts/`, and detailed guidance under `docs/`. Root build and CLI entry points and `.build/` outputs are unchanged. `setup.sh` remains explicit installation only.
-- OMP implementation checks (exit 0): `bash tests/tailnet.sh --bundle-rebuild` passed fresh build, rebuild, deep strict signature verification, and protected-output refusal checks. In a scratch source copy, `bash build.sh` produced both default `.build/` outputs and `/usr/bin/codesign --verify --deep --strict .build/llama-menu.app` passed.
-- Independent replay evidence is a separate handoff. Graphical acceptance was not run.
+- Integrated the approved `ci` delta while retaining the cleanup’s exact Tailnet validation and CLI sources, README, and MIT license. See the [CI job split and local replay](docs/guide.md#pull-request-ci) and [release runbook](docs/release.md).
+- Test-first red: `bash build.sh` built the old template, but `/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' .build/llama-menu.app/Contents/Info.plist` exited 1 because the key was absent.
+- Green: `bash build.sh`, `plutil -lint`, and the same plist lookup passed; `Robot.icns` was present, the old resources were absent, and deep strict signature verification passed. `iconutil -c iconset` yielded all ten expected sizes; pixel inspection found centered artwork with transparent margins on every side. A second icon render and conversion matched byte-for-byte.
+- `bash tests/tailnet.sh --bundle-rebuild` initially failed at `iconutil` under the Mach lookup ban. It passed after allowing only `/usr/bin/iconutil` to read the LaunchServices type database, with the network ban unchanged. Shell syntax passed for the three changed shell scripts. `python3 -B -m unittest discover -s tests` passed all 39 tests, including trace and offline release fixtures.
+- HEAD-based CI and native release packaging remain owner checks. No hosted operations, installation, service launches, or packaged-app launch were performed.
 
-## 2026-12-28 — Role readouts and memory in the status dropdown (t_dbaacd90, t_e53f9103)
+## 2026-12-31 — v1 cleanup (t_17077e9e)
 
-- Both readouts show managed model, active endpoint and readiness once per role. The duplicate verified Web chat address is omitted; stopped, pending and error notices remain distinct. Copy actions still use verified live values, not saved settings.
-- **Server RAM** in the dropdown is RSS for live app-owned children, including while starting. Mac-wide swap and macOS pressure are independent, as are missing readings and measured zeros. Only Warning and Critical show advice. Neither pressure nor swap stops a server or confers readiness or control. Memory refresh remains independent of HTTP.
-- Test-first REDs (exit 1): `bash tests/discovery.sh --profile-ui` found the repeated Chat address/readiness, embedding placeholders and incorrect token copy. `bash tests/discovery.sh --server-memory` found the Warning row without the advice and pressure glyph. Final GREEN (0): both commands, plus `LLAMA_MENU_REFRESH_TRACE=1 bash tests/discovery.sh --profile-ui`. Native fixtures check both readouts, tagged decode rows, and same-open Warning→Normal with unchanged nonzero swap and no automatic stop; supported metrics and elevated advice fit the initial dropdown viewport.
-- `bash tests/check.sh --offline` passed (0), including scratch bundle signature verification. One run passed signing but exited 1 at the known intermittent `A preset changed lifecycle, PID or endpoint` assertion; the replay passed. No packaged app was opened.
+- Removed the machine-specific server LaunchAgent sample. Setup does not migrate any installed legacy agent or Serve route. The separate wired-memory administrator tool remains isolated pending an owner decision.
+- The app and CLI share exact tailnet address and DNS validation and gateway publication. Tailscale status parsing and subprocess support are CLI inputs; the menu's gateway fixture still compiles the CLI producer to exercise the copy contract.
+- The README shows local CLI inspection; optional HTTPS gateway commands and safety guidance are in the [tailnet guide](docs/tailnet.md).
+- Shell syntax passed for all ten scripts. A scratch `bash build.sh` built both executables and the assembled app passed deep strict signature verification. Discovery, shell, auth, and menu gateway-copy test inputs compiled without running those fixtures.
 
 ## Ongoing launch and verification guidance
 

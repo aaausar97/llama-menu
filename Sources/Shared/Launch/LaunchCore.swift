@@ -689,7 +689,7 @@ enum LaunchCore {
                 (options.contains(where: { $0 == "--embedding" || $0 == "--embeddings" }) ||
                  NomicEmbeddingModel.matches(environment.absolute(custom[model + 1])))
             return LaunchPlan(executable: try environment.serverExecutable(),
-                              arguments: endpoint.arguments + custom[model...model + 1] + options, endpoint: endpoint,
+                              arguments: endpoint.arguments + Array(custom[model...model + 1]) + options, endpoint: endpoint,
                               role: selectRole(choice, embeddingModel: embeddingModel))
         }
         if case .gui = profile, let portOverride {

@@ -133,52 +133,7 @@ Compare dropdown values to `llamacpp:n_decode_total` and, when reported, `llamac
 
 ## Seamless Model Switching (llama-swap inspired)
 
-Select a different model and choose **Apply Model** to restart with it on the active Host and Port. Selection alone does not restart the server. **Connected agents like Pi and Claude Code keep working** — they just use the new model on the next request.
-
-### How it works
-
-llama-server ignores the `model` field in OpenAI API requests — it always uses whatever model was loaded with `-m`. So agents can send any model name (e.g., `local-model`) and the server uses the currently loaded model.
-
-### Configuring third-party agents
-
-Point agents to `http://127.0.0.1:11434/v1` and set the model name to anything (e.g., `local-model`):
-
-**Pi** (`~/.pi/agent/models.json` and `~/.pi/agent/settings.json`):
-```json
-{
-  "providers": {
-    "llamacpp": {
-      "baseUrl": "http://127.0.0.1:11434/v1",
-      "models": [{"id": "local-model"}]
-    }
-  }
-}
-```
-```json
-{
-  "defaultModel": "local-model",
-  "defaultProvider": "llamacpp"
-}
-```
-
-**Claude Code** (`~/.claude/settings.json`):
-```json
-{
-  "model": "local-model"
-}
-```
-
-**Hermes** (`~/.hermes/config.yaml`):
-```yaml
-providers:
-  llamacpp:
-    api: http://127.0.0.1:11434/v1
-    default_model: local-model
-    models: ["local-model"]
-    name: llama.cpp
-```
-
-When you switch models in the menu bar, the next agent request uses the new model automatically. No need to restart agents.
+Select a different model and choose **Apply Model** to restart with it on the active Host and Port. Selection alone does not restart the server. Requests can be interrupted during the switch. Wait for **Ready**, then copy the advertised model ID again for your OpenAI-compatible client. For clients on another machine, use the [SSH forwarding instructions](../README.md#connect-an-agent-from-another-machine).
 
 ## Live Performance Metrics
 
@@ -225,14 +180,20 @@ Choose **Settings…** beside **Restart Server** and **Unload Model** (or beside
 - Requires a small draft model (e.g., Qwen3.5-0.8B)
 
 ### Sampling Presets (in More Settings)
-- **Standard** — balanced for general tasks (temp 0.7, top-p 0.9, top-k 40)
-- **Reasoning** — raw sampling for chain-of-thought models (temp 1.0, top-p 1.0, top-k 0). For QwQ, DeepSeek-R1, gpt-oss.
-- **Creative** — DRY + XTC for fiction/roleplay (temp 0.8, top-p 0.95)
-- **Structured** — low temp for JSON/grammar outputs (temp 0.3, top-p 0.7)
+
+**Standard** passes no sampling flags; llama-server chooses the values. Other presets pass these flags on generated GUI chat launches:
+
+| Preset | `--temp` | `--top-p` | `--top-k` | `--min-p` | `--repeat-penalty` |
+|--------|----------|-----------|-----------|-----------|--------------------|
+| Reasoning | 1.0 | 1.0 | 0 | 0.0 | 1.0 |
+| Creative | 0.8 | 0.95 | 40 | 0.02 | 1.15 |
+| Structured | 0.3 | 0.7 | 20 | 0.1 | 1.0 |
+
+**Creative** also sets `--dry-multiplier 0.80`, `--dry-base 1.75`, `--dry-allowed-length 2`, `--xtc-probability 0.50`, and `--xtc-threshold 0.10`.
 
 ### Server Host and Server Port
 
-1. In **Settings & Inspection**, choose **Edit** next to **Server Host**. Keep `127.0.0.1` for local-only access, or enter one IP assigned to an active interface on this Mac. For example, enter `100.115.189.67` only if that exact IP is assigned locally. Enter IPv6 without brackets. DNS names, wildcards, multicast, broadcast, mapped IPv4 and scoped or link-local IPv6 are not accepted.
+1. In **Settings & Inspection**, choose **Edit** next to **Server Host**. Keep `127.0.0.1` for local-only access, or enter one IP assigned to an active interface on this Mac. Enter IPv6 without brackets. DNS names, wildcards, multicast, broadcast, mapped IPv4 and scoped or link-local IPv6 are not accepted.
 2. Choose **Edit** next to **Server Port** and enter an unused TCP port (`1`–`65535`, ASCII digits). The default is `11434`. Each row has its own **Reset** button; **More Settings → Reset to Defaults** clears both.
 
 Saving leaves the running server and copy address unchanged. Select a model and use **Start Server** if stopped, **Apply Model** to switch models without changing the running endpoint, or **Restart Server** to load the selected model and apply saved Host and Port. If the preflight finds that the address is unavailable or its port is occupied (including by a wildcard listener), the app refuses before stopping the current server. The alert tells you where to choose an assigned Host or a free Port. The app rechecks after a managed child exits and never stops an outside listener. After resolving a conflict, retry directly; no refresh is required.
@@ -241,24 +202,7 @@ Saving leaves the running server and copy address unchanged. Select a model and 
 
 A remote caller using a menu-owned server's exact non-loopback bind does not change its ownership. It still appears as **This app** and uses the same metrics display and server-reported counters as a managed loopback bind. The counters describe work on the server, not where callers connect from.
 
-**Upgrading from the draft GUI Tailnet feature:** The new app does not clean up legacy Serve routes or port reservations. If you previously shared a server, arrange cleanup separately and independently verify that the old route is gone and the reservation is released before reusing the endpoint.
-
-Once the server is ready, choose **Copy API Endpoint (/v1)**. The default base URL is `http://127.0.0.1:11434/v1`. For a server bound to the example IP on port `8001` it is `http://100.115.189.67:8001/v1`; IPv6 URLs have brackets, e.g. `http://[fd12::beef]:8001/v1`. Use the actual URL and the ID from **Copy Advertised Model ID** (or `/v1/models`). Run each example against the appropriate model on the selected endpoint, not two independent servers on the same address and port:
-
-```bash
-BASE_URL=http://100.115.189.67:8001/v1
-
-# Chat: load a chat model; replace the example ID with the advertised chat model ID.
-curl "$BASE_URL/chat/completions" -H 'Content-Type: application/json' \
-  -d '{"model":"Qwen_Qwen3.5-9B-Q4_K_M.gguf","messages":[{"role":"user","content":"Say hello."}]}'
-
-# Embeddings: launch an embedding model with embeddings enabled (--embeddings).
-# Replace the example ID with the advertised embedding model ID.
-curl "$BASE_URL/embeddings" -H 'Content-Type: application/json' \
-  -d '{"model":"nomic-embed-text-v1.5.Q4_K_M.gguf","input":"A sample sentence."}'
-```
-
-Optional authentication is configured separately. With the [Keychain opt-in](#native-backend-authentication), protected routes expect `Authorization: Bearer <backend token>`; keep the token out of the URL and logs and don't send it over remote plaintext HTTP.
+Once the server is ready, choose **Copy API Endpoint (/v1)** and **Copy Advertised Model ID**. The default base URL is `http://127.0.0.1:11434/v1`; IPv6 URLs put the address in brackets. See the [local API examples](../README.md#chat-and-embeddings-api), or use [SSH forwarding](../README.md#connect-an-agent-from-another-machine) for a client on another machine. If upgrading from the draft GUI Tailnet feature, see the [migration caution](tailnet.md).
 
 ### Server Control
 - **Start Server** — loads the selected model and starts serving
@@ -275,70 +219,25 @@ Optional authentication is configured separately. With the [Keychain opt-in](#na
 
 ## Server Flags Explained
 
-### Default Chat Flags (Smart Defaults for Apple Silicon)
+### Generated Flags
 
-Applied automatically when you click "Start Server":
+Generated launches request GPU offload with `-ngl 99`, set `--threads 8`, enable `/metrics`, and set llama-server’s request-based idle sleep to 180 seconds. Generated GUI chat launches use the selected [model tuning](#model-tuning-and-settings) for context, batch size, KV cache and parallel slots. Total context is shared across slots; **Automatic (native)** omits `--parallel`.
 
-```bash
--m /path/to/model.gguf    # Model file path
--ngl 99                    # Offload ALL layers to Metal GPU
---ctx-size 16384           # Context window (configurable in menu)
---batch-size 2048          # Prompt batch size (configurable in menu)
---threads 8                # CPU threads (match P-cores)
---cache-type-k q8_0        # KV cache K quantization (configurable)
---cache-type-v q8_0        # KV cache V quantization (configurable)
--fa auto                   # Flash Attention (auto-enable)
---jinja                    # Jinja templates (client function calling)
---metrics                  # Enable metrics endpoint
---host 127.0.0.1           # Default address (GUI Server Host or LLAMA_SERVER_HOST can override)
---port 11434               # Default TCP port (GUI Server Port or LLAMA_SERVER_PORT can override)
---sleep-idle-seconds 180   # Auto-unload after 3 min idle
-```
-
-### What Each Flag Does
-
-| Flag | Why |
-|------|-----|
-| `-ngl 99` | Offloads all model layers to the Metal GPU. Without this, inference falls back to CPU (100x slower). |
-| `--ctx-size` | Maximum context window. Higher = more memory. 16K is the sweet spot for most tasks. |
-| `--threads 8` | Number of CPU threads. Set to your P-core count (not total cores). |
-| `--cache-type-k/v q8_0` | Quantizes KV cache to 8-bit. Halves KV cache RAM with negligible quality loss. Requires Flash Attention. Allowed values: `f16`, `q8_0`, `q4_0`, `q4_1`, `q5_0`, `q5_1`, `iq4_nl`. |
-| `-fa auto` | Enables Metal Flash Attention. Faster prefill, smaller memory per token. **Required** for KV cache quantization to work. |
-| `--jinja` | Enables modern chat templates and client-side function calling. It does not enable built-in server tools. |
-| `--metrics` | Enables the `/metrics` endpoint for live performance monitoring. |
-| `--mlock` | Pins model and KV cache in physical RAM. Prevents macOS from paging to disk. Safe if model uses <70% of RAM. OFF by default. |
-| `--prio 2` | Higher scheduling priority. Reduces chance of inference threads being interrupted. OFF by default. |
-| `--sleep-idle-seconds 180` | Auto-unloads model from RAM after 3 minutes of no requests. Server stays running, model reloads on next request. |
+Chat also uses `--jinja` for chat templates and client-side function calling, not built-in server tools. The GUI’s Flash Attention toggle adds `-fa auto`, letting llama-server choose. Memory Lock (`--mlock`) requests that model memory stay resident; High Priority (`--prio 2`) requests a higher scheduling priority.
 
 ### Advanced Flags (in Custom Flags)
 
-| Flag | Default | When to Use |
-|------|---------|-------------|
-| `--no-mmap` | OFF | Workaround if model loading hangs at ~75% on Apple Silicon |
-| `-cb` (continuous batching) | OFF | Multi-user server setups |
-| `-np N` (parallel slots) | 1 | Multiple concurrent users/agents. Each slot needs its own KV cache. |
-| `--temp` | 0.7 | Sampling temperature. 0.7 for general tasks, 1.0 for reasoning models. |
-| `--top-p` | 0.9 | Nucleus sampling. 0.9 for general, 1.0 for reasoning models. |
-| `--min-p` | 0.05 | Minimum probability threshold. |
-| `--repeat-penalty` | 1.1 | Penalize repetition. 1.1 for general, 1.0 for reasoning models. |
+**More Settings → Custom Flags** is for **Single Server** without managed backend authentication. The editor starts with generated arguments, but the submitted list **replaces** them: keep exactly one local GGUF path (`-m` or `--model`), quote paths with spaces, and retain any flags you need, including `--metrics`, role-specific flags, and [sampling flags](#sampling-presets-in-more-settings). Role selection chooses the readiness check; it does not add flags.
 
-### Flags That Do Nothing on Apple Silicon
-
-From the [Tuning llama.cpp on Apple Silicon](https://medium.com/@michael.hannecke/tuning-llama-cpp-on-apple-silicon-843f37a6c3dc) article:
-
-- `--numa` — NUMA is for multi-socket x86. Apple Silicon has unified memory.
-- `--main-gpu`, `--tensor-split`, `--split-mode` — Multi-GPU coordination. Macs have one GPU.
-- `--cpu-mask`, `--cpu-strict`, `--poll` — CPU affinity. macOS ignores these.
-- `--no-kv-offload` — Forces KV cache to CPU. Bad on Apple Silicon (shared memory).
-- `--cuda-*`, ROCm flags — NVIDIA/AMD only.
+Omit `--host` or `--port` to use the corresponding environment override or saved setting. See [launch paths and overrides](#launch-paths-and-overrides) for restrictions. Use **Clear Custom Flags** to return to generated arguments on the next launch.
 
 ## Legacy wired-memory tool
 
-[`scripts/setup-wired-memory.sh`](../scripts/setup-wired-memory.sh) is a legacy administrator tool, not a build, install or launch prerequisite. It uses `sudo` to set the GPU wired-memory ceiling to roughly 70% of RAM (~16 GB on a 24 GB Mac, not a reservation) and installs and loads a system LaunchDaemon to persist it. Do not run it for routine setup or tests.
+[`scripts/setup-wired-memory.sh`](../scripts/setup-wired-memory.sh) is a standalone legacy administrator tool, not a build, install or launch prerequisite. It uses `sudo` to set the system-wide GPU wired-memory ceiling to roughly 70% of RAM (not a reservation) and installs a LaunchDaemon to persist it. Do not run it for routine setup or tests.
 
 ## Bash Scripts
 
-The examples in this section use installed CLI commands. After a checkout build, use `./llama` and `./models` from the source root instead; they find `.build/llama-launch`. For a local list smoke test, use the [isolated invocation](../README.md#checkout-cli).
+The examples in this section use installed CLI commands. After a checkout build, use `./llama` and `./models` from the source root instead; they find `.build/llama-launch`.
 
 ### `models` — Model Management (no registry needed)
 
@@ -346,7 +245,7 @@ The examples in this section use installed CLI commands. After a checkout build,
 
 ```bash
 models list                                    # Show all .gguf files in the model directory
-models download unsloth/Qwen3.5-9B-GGUF       # Download any HF repo (auto-detects Q4_K_M)
+models download unsloth/Qwen3.5-9B-GGUF       # Download a GGUF (prefers Q4_K_M)
 models serve Qwen3.5-9B-Q4_K_M.gguf          # Start server with model (by exact name)
 models serve unsloth/Qwen3.5-9B-GGUF          # Start server with model (by HF slug)
 models serve Qwen3.5-9B                       # Start server with model (by partial name)
@@ -366,9 +265,8 @@ models current                                 # Show CLI-owned model or endpoin
 llama start              # Start Qwen_Qwen3.5-9B-Q4_K_M.gguf
 llama start spec         # Also use Qwen_Qwen3.5-0.8B-Q4_K_M.gguf as draft
 llama stop               # Stop server
-llama restart [spec]     # Stop and start the default model, optionally with draft
+llama restart            # Restart the CLI-owned server with the default model (add spec for a draft)
 llama status             # Check health and CLI child details
-llama tailnet status     # Detect Tailscale; does not start exposure
 ```
 
 ### Who controls a server?
@@ -412,70 +310,26 @@ Public `/health` is not proof of authentication or inference. In authenticated m
 
 An authenticated launch that fails key verification shows **backend authentication not verified**. The CLI refuses and reaps a new child if authentication or the role check fails at startup. For ordinary local launches that are still loading when the startup wait ends, the CLI instead returns **Server still loading** and leaves the child running. Once `/health` reports ready, an explicit `llama status` can verify the role on that exact owned listener. CLI status rechecks socket identity and authentication when applicable without repeating a successful role probe; `models list` does not initiate a role probe. The app leaves a failed child under its role’s Stop control. A missing or rotated Keychain key can withhold the ready label until restart. `models current` is only a filename lookup.
 
-### Optional foreground tailnet gateway (CLI-owned backend only)
-
-`llama tailnet status` checks the standard [macOS Tailscale CLI paths](https://tailscale.com/docs/reference/tailscale-cli): the `/Applications/Tailscale.app` executable first (Standalone or App Store), then `/opt/homebrew/bin/tailscale` and `/usr/local/bin/tailscale`. There is no PATH lookup, shell evaluation, or fallback to another executable when the selected client fails. The command distinguishes a missing CLI, unavailable status, unsupported JSON/state, a disconnected client, and a running node with validated self IPs. MagicDNS and HTTPS certificate eligibility are reported only when the status provides evidence for them. Detection is not proof of a listener, an issued certificate, firewall policy or remote reachability.
-
-The gateway requires an existing Homebrew Caddy at `/opt/homebrew/bin/caddy` or `/usr/local/bin/caddy`, a ready **CLI-owned** authenticated backend (`llama start` or `models serve` with `LLAMA_SERVER_ALLOW_REMOTE=1`), and an independent client password. The gateway won't adopt a GUI-owned or external listener. It rechecks the backend's `/props` key proof and only passes bytes to connections accepted by the original child, not by a process that reuses its port. Stop the gateway before stopping, restarting or rotating the backend. Use a supported Tailscale/Caddy build; an unrecognized result is a refusal, not a fallback.
-
-The foreground CLI reports when forwarding is enabled. At that same transition it can publish a short-lived, credential-free copy address for its matching read-only backend in the menu: verified MagicDNS and HTTPS port for Serve, or the verified IP and port for direct HTTPS. The menu does not manage this CLI gateway or use the published address for probes, web chat, or launch. It won't choose between competing live gateways for one listener. Publication is a same-user local snapshot of the forwarding proof, not a reachability or TLS check; clients still need to verify HTTPS and authenticate separately.
-
-The private `~/.llama-menu/gateways` records are display data only. The gateway stops forwarding before removing its own record; an expired record is unusable but is not proof its writer is gone. If a fresh, unique match cannot be established, the menu offers local copy instead. An already offered HTTPS copy action rechecks both the gateway and listener before copying and never silently substitutes a loopback URL.
-
-Create a private file containing a Caddy bcrypt hash (cost 10–16), from an interactive terminal. Use a different strong password from the Keychain backend key. The gateway account is `llama`; clients must support HTTP Basic over verified HTTPS, including on `/health`, UI routes, `OPTIONS`, and API requests.
-
-```bash
-(umask 077; /opt/homebrew/bin/caddy hash-password --algorithm bcrypt --bcrypt-cost 12 > "$HOME/llama-gateway.hash")
-```
-
-Omit `--plaintext` so the password is not in argv. [Caddy v2.10.2](https://github.com/caddyserver/caddy/blob/v2.10.2/modules/caddyhttp/caddyauth/command.go) prompts without echo when stdin is a terminal and prints the raw bcrypt `$2a$…` hash, not a base64 wrapper (despite the CLI help text). The hash file does not contain the backend key. Caddy gets the generated configuration through stdin, with no admin endpoint, access logs or configuration persistence; its standard output and error are suppressed. The backend key is inserted only on the private upstream leg. The gateway and localhost traffic do not protect against root or a compromised process running as your user.
-
-**Preferred: operator-owned Tailscale Serve.** Use a node where you control Serve administration exclusively and MagicDNS and HTTPS are **already** enabled. The helper requires a completely empty Serve config before starting and rejects all conflicting, persistent, public, ambiguous or unknown configurations. It never writes Tailscale config or starts Serve, and never starts direct mode for you.
-
-```bash
-llama tailnet serve-check 443 19001
-llama tailnet gateway-serve 443 19001 "$HOME/llama-gateway.hash"
-```
-
-Use an unused loopback port that is different from both the backend and HTTPS listener. In a second terminal, run the exact foreground command printed by the helper: `TAILSCALE_BE_CLI=1 '<detected-cli>' serve --https=443 http://127.0.0.1:19001`. Do not use `--bg`, an alternate target or path, public ingress, or any override/reset. Cancel if Tailscale requests consent or changes to policy. Once the gateway observes one exact foreground HTTPS root mapping to its loopback listener, it permits forwarding. Serve terminates HTTPS; only the hop from Serve to the gateway uses plaintext HTTP on this Mac. `serve-check` reports configuration, not whether traffic can reach the gateway.
-
-In Tailscale v1.92.5 [the JSON status command](https://github.com/tailscale/tailscale/blob/v1.92.5/cmd/tailscale/cli/serve_legacy.go) marshals the full config, including `Foreground`. The [target parser](https://github.com/tailscale/tailscale/blob/v1.92.5/ipn/serve.go) preserves the explicit `http://127.0.0.1:19001` URL with no trailing slash. A target spelled `localhost` stays `localhost` in the v1.92.5 foreground command, so it does not pass the helper's exact check.
-
-Stop the foreground Serve command with Ctrl-C **first**, then verify `serve-check` reports an empty config and stop the gateway if it hasn't exited. The helper's [read-only checks](https://github.com/tailscale/tailscale/blob/main/ipn/serve.go) cannot atomically reserve a listener in Tailscale, prove who owns a matching foreground session, or prevent another administrator from racing a config change. The forwarding lease expires if checks stop; a detected conflict or changed session closes the gate. If either process crashes or is killed, the helper cannot remove a stale Tailscale mapping. Stop your foreground Serve process, verify the config is empty, and **do not reuse the gateway port until then**. A Caddy child left by a forced kill cannot reach the now-closed private backend socket. Do not use the workflow on an already-shared Serve node or where another operator can change those mappings concurrently.
-
-**Explicit alternative: direct HTTPS.** Use only on a trusted, exclusively managed Mac. Tailscale must report [`TUN: true`](https://github.com/tailscale/tailscale/blob/v1.92.5/ipn/ipnstate/ipnstate.go) and exactly one IPv4 and one IPv6 node address. In a single local interface snapshot, both addresses must appear exactly once, on the same active, running, non-loopback, point-to-point interface named `utun` followed only by digits, with the same nonzero interface index. An extra Tailscale node-range address on that interface blocks direct mode; ordinary link-local addresses do not. Single-stack, userspace-only, and ambiguous setups cannot establish this association. Use Serve instead if available.
-
-This check correlates CLI status with local interface addresses; it does not prove which process or VPN provider owns the interface. Trust the host and its configuration, and do not use direct mode with conflicting VPNs or administrators. The gateway rechecks status and the interface before binding and before each short forwarding lease is renewed. These are snapshot checks, not an atomic guarantee or a test of live reachability.
-
-Choose one of the two numeric IPs from `llama tailnet status`. The gateway binds only the requested IP and interface, not a wildcard or LAN address. Supply an existing PEM certificate (and chain) with the selected IP in its SAN and its PEM private key. Arrange client trust yourself; the helper does not obtain certificates, alter trust stores or change tailnet policy.
-
-```bash
-llama tailnet gateway-direct "$TAILNET_IP" 8443 /absolute/path/cert.pem /absolute/path/key.pem "$HOME/llama-gateway.hash"
-```
-
-For clients that omit SNI when connecting by IP, direct mode sets Caddy's [`default_sni`](https://github.com/caddyserver/caddy/blob/v2.10.2/modules/caddytls/connpolicy.go) to the selected IP. Do not put another proxy or Serve route in front of the direct listener. Verify TLS on clients; do not use `curl -k` or send passwords to an HTTP URL. Use Ctrl-C to close the gateway.
-
-**Owner-run smoke test (isolated test tailnet/node only):**
-
-1. Use a disposable node/account, a test backend, a new gateway password and a second test-tailnet peer. Check reported addresses and DNS against that node's Tailscale UI. Confirm `serve-check` is empty and keep an unused `19001` reserved for this test. Start the authenticated CLI backend and the Serve gateway, then run the printed foreground command. Check `serve-check 443 19001` now reports the exact mapping.
-2. From the peer, use the printed node's `https://` MagicDNS URL. Check that unauthenticated `/`, `/health`, `/v1/models` and `OPTIONS /health` all return 401, as does a wrong password entered at the `curl --user llama` prompt. Then use `curl --user llama https://NODE/v1/models` and try a streaming completion with a test model. An off-tailnet or ACL-denied peer should not connect. These are reachability and auth tests; the detection output alone proves neither.
-3. Stop Serve first. Check the config is empty, a new request cannot reach the gateway, and the unchanged backend still works only on loopback. On a disposable run, start the gateway before Serve and stop the gateway while Serve is still running: no backend traffic should pass, and the loopback gateway port must stay unused until you stop Serve and verify empty. Also check that a pre-existing route, external backend or unauthenticated backend is refused, without modifying the existing route.
-4. On a node that meets the direct-mode requirements, test each assigned IP separately. Test with a trusted cert, the same unauthorized route matrix and a LAN peer that cannot reach the interface-bound listener. Use brackets in the IPv6 HTTPS URL, not in the CLI IP argument. Verify disconnect or backend loss ends forwarding. None of these live checks is part of the offline test suite.
+See the [optional tailnet gateway guide](tailnet.md) for CLI-only HTTPS forwarding.
 
 ## Explicit installation
 
-[`bash setup.sh`](../setup.sh) is separate from the no-install build. It builds both Swift executables for macOS 14+, may install llama.cpp via [Homebrew](https://brew.sh) if no server is found, and installs the new app to `/Applications/llama-menu.app` and `llama`, `models`, and their sibling `llama-launch` to `/usr/local/bin`. The installed CLI does not need Swift build tools. The tracked bundle at `resources/llama-menu.app` is an asset template, not a runnable app.
+[`bash setup.sh`](../setup.sh) is separate from the no-install build. It builds both Swift executables for macOS 14+, may install llama.cpp via [Homebrew](https://brew.sh) if no server is found, and installs the new app to `/Applications/llama-menu.app` and `llama`, `models`, and their sibling `llama-launch` to `/usr/local/bin`. The installed CLI does not need Swift build tools. The tracked bundle at `resources/llama-menu.app` is a template, not a runnable app. `build.sh` renders the same 🤖 used in the menu with macOS’s built-in emoji font and seals the generated icon inside the signed app; no icon assets or fonts are bundled in the source.
 
-Setup, the rebuilt app and both wrappers leave any existing legacy launch agent untouched. [`scripts/com.llama.server.plist`](../scripts/com.llama.server.plist) is a legacy sample with machine-specific paths, not an authenticated or supported launch path; do not load it as part of setup.
+Setup, the rebuilt app and both wrappers leave any existing legacy launch agent untouched. If you loaded the old server agent, arrange its removal separately and verify that its listener has stopped before reusing the port. Do not load a saved copy of the agent as part of setup.
 
 ## Checks
 
 ```bash
 bash tests/check.sh              # temporary build, core, HTTP, menu and shell regressions
-bash tests/check.sh --offline    # both builds and offline fixtures, always via the tailnet sandbox
+bash tests/check.sh --offline    # trusted builds, then sandboxed offline fixtures
 ```
 
-Set `TMPDIR` to a physical, existing scratch parent before running checks. The normal suite uses ephemeral loopback sockets. For socket-free checks, `bash tests/check.sh --offline` (equivalently `bash tests/tailnet.sh --check`) enters the same bounded sandbox as `bash tests/tailnet.sh --menu-endpoint`, `bash tests/tailnet.sh --gateway`, and `bash tests/tailnet.sh --bundle-rebuild`. The sandbox denies network and Mach lookup, restricts signals to self and children, blocks host home data outside the checkout and scratch, and confines writes to scratch. Offline checks build both release binaries and the integration helpers, without running socket fixtures, Tailscale, Caddy, real llama-server, or Keychain operations. The menu endpoint fixture injects address availability and socket observations; it doesn't establish live binding or reachability.
+Set `TMPDIR` to a physical, existing scratch parent before running checks. The normal suite uses ephemeral loopback sockets. For socket-free checks, `bash tests/check.sh --offline` (equivalently `bash tests/tailnet.sh --check`) builds both release binaries and the integration helpers without running socket fixtures, Tailscale, Caddy, a real llama-server, or Keychain operations.
+
+All `tests/tailnet.sh` modes finish trusted builds outside the fixture sandbox in a clean environment with a private scratch home. The build watchdog allows 360 seconds for `--check`, 300 seconds for `--bundle-rebuild` (both builds and icon rendering together), and 180 seconds otherwise. After a successful build, a separate watchdog allows 120 seconds for `--check` and 90 seconds otherwise. Both phases apply the same resource limits. A timeout kills the phase’s process group and exits with status 124.
+
+Test binaries, wrapper checks and rejected build paths run only inside [the tailnet sandbox](../tests/tailnet.sb). It denies network access, restricts Mach lookups and signals, blocks host home data outside the checkout and scratch, and confines file writes to scratch. The `--menu-endpoint` fixture injects address availability and socket observations; it doesn't establish live binding or reachability.
 
 `bash tests/discovery.sh --menu-only` runs the headless AppKit fixtures with an authenticated GUI launch and a separate read-only CLI launch. They use fake loopback servers, an injected test key, isolated preferences and a recording copy sink, not a live model, Keychain or the system clipboard. `bash tests/discovery.sh --owned-direct <assigned-IPv4>` requires an explicit IPv4 assigned to this Mac. It exercises the attached dropdown and explicit settings window with exact-bound fixtures on loopback and that IPv4. It uses programmatic AppKit actions and responder events, including a simulated event-tracking run-loop mode. Both fixtures are local; they do not post desktop input, open a browser, or demonstrate traffic from a second Mac.
 
@@ -499,6 +353,29 @@ env -i HOME="$HOME" PATH=/usr/bin:/bin TMPDIR="$scratch" \
 
 Click the status icon and verify the dropdown is attached to the icon and no settings window opens. Verify that **Start Server**, **Stop Server**, **Open Web Chat**, and **Quit** are the first row of actions. Tab through the controls, and verify that clicking away, clicking the status icon again, and pressing Escape each dismiss the dropdown without reopening it. Then choose **Settings…** beside **Restart Server** and **Unload Model**. Verify that **Server Host** is `127.0.0.1`, **Server Port** is `11434` (overridden to `49181` for the next launch), and no server is running. Open **More Settings** and edit Host and Port in succession. Check that invalid Host input can be corrected without losing the window, valid edits persist, **Close** and Escape dismiss settings, and **Quit** exits. The fixtures and bundle signature do not establish logged-in pointer/menu interaction or network reachability.
 
+### Pull request CI
+
+Target `dev` for topic PRs. Use a Conventional Commits title such as `docs(ci): explain the PR gate`. Only this repository’s `dev` branch can open a promotion PR to `main`.
+
+Fill in `Ticket:`, `Tests:`, `UI before:`, `UI after:`, and `Rollback:` in the [PR template](../.github/pull_request_template.md) exactly once each, with each value on the same line as its label. Link before and after evidence for UI changes; otherwise use `N/A` for both UI fields.
+
+The [macOS CI workflow](../.github/workflows/ci.yml) runs only for pull requests targeting `dev` or `main`, including docs-only changes and PR edits. A newer run for the same PR cancels stale runs. **PR gate** is the stable rollup: it runs after **Core checks**, **Rendered checks**, and **PR policy**, and passes only if all three succeeded. It is advisory until the owner enables branch rules.
+
+To dry-run either macOS job independently from the checkout root with Xcode or Command Line Tools already available:
+
+```bash
+bash .github/ci.sh core
+bash .github/ci.sh rendered
+```
+
+Each run exports `HEAD` to fresh scratch under the physical checkout path and removes it on exit. The export excludes staged, unstaged and untracked changes; use the underlying build and fixture commands below to test pending changes. The runner uses a scratch home, empty models directory and `TMPDIR`. [Main push CI](../.github/workflows/main-push.yml) runs the same two macOS jobs and adds the offline release tests; this separate push workflow supplies provenance for the [manual release dry run](release.md).
+
+- **Core checks** builds from scratch, verifies the assembled app with `codesign --verify --deep --strict`, checks nonzero `./llama tailnet` usage and `./models list` in a network-denying sandbox, then runs `bash tests/check.sh --offline`.
+- **Rendered checks** runs five separate sandboxed discovery invocations: `--selection-ui` for dropdown selection, `--lifecycle-ui` for save-only selection, rendered Start/Stop/Restart, busy-port recovery and timer refresh, `--host-port` for applying a saved bind only on restart, `--profile` for stopping both children or the remaining child, and `--profile-ui` with `LLAMA_MENU_REFRESH_TRACE=1` for timer polling through to visible telemetry.
+- **PR policy** runs `python3 -B tests/test_pr_policy.py` (offline, standard library only), then validates the current PR event file. It checks the title, body fields, and source of promotions to `main`; it never runs commands from the PR body.
+
+The hosted `macos-15` runner must support AppKit window creation and layout; failures aren't skipped. These fixtures dispatch actions programmatically with synthetic children on loopback, not through a signed-in desktop with real pointer input. CI does not install or open the packaged app, run real inference, use live settings or services, or establish notarization, Gatekeeper acceptance, or remote reachability.
+
 ### llama.cpp response assumptions
 
 - `GET /health`: HTTP 200 with `{"status":"ok"}` means the backend reports healthy; 503 means loading. Owned role readiness also validates `POST /v1/chat/completions` (one non-streaming token) or `POST /v1/embeddings` (one short input and one finite numeric vector).
@@ -511,20 +388,16 @@ See [MAINTENANCE.md](../MAINTENANCE.md) for the handoff and check history.
 ## Troubleshooting
 
 ### Model won't load / Metal allocation failures
-Check that the GGUF fits in available memory. Try a smaller model or context and unload other models first. See the [legacy wired-memory tool](#legacy-wired-memory-tool) for the historical GPU ceiling adjustment and its system-wide effects.
+Check that the GGUF fits in available memory. Try a smaller model or context and unload other models first.
 
-### Model loading hangs at ~75%
-Add `--no-mmap` using **More Settings → Custom Flags** (workaround for a known Apple Silicon bug).
+### Model loading stalls
+If your llama-server build supports `--no-mmap`, try it in local, unauthenticated **Single Server** mode. In [Custom Flags](#advanced-flags-in-custom-flags), append it to the full argument list rather than entering it alone, then choose **Start**. If it does not help, clear Custom Flags and restart to restore generated settings.
 
 ### Server is slow
-- Make sure `-ngl 99` is set (GPU offload)
-- Make sure `-fa auto` is set (Flash Attention)
-- Check GPU activity in Activity Monitor.
+Check GPU activity in Activity Monitor. If you use Custom Flags, check whether you kept the GPU offload option from the generated arguments.
 
 ### Out of memory
-- Reduce context size (try 8K instead of 16K)
-- Use a more aggressive KV cache quantization (Q4_0)
-- Unload model when not in use (auto-unloads after 3 min idle)
+Try a smaller context or model, a lower-precision KV cache, or **Unload Model** when the server isn’t needed.
 
 ### Metrics not showing
 - If `/metrics` is disabled or missing, include `--metrics` on your next manual launch (the app’s generated launches already include it). This does not fix an authentication error.

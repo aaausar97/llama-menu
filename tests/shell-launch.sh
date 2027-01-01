@@ -10,8 +10,8 @@ if [[ ${1:-} != --fixture ]]; then
     cd "$root"
     xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -D PROBE_TEST -D SHELL_TEST -o "$tmp/llama-launch" \
         Sources/Shared/Launch/LaunchCore.swift Sources/Shared/Launch/OwnedChild.swift Sources/Shared/Discovery/ProbeClient.swift \
-        Sources/Shared/Discovery/ServerInventory.swift Sources/Shared/Tailnet/Tailnet.swift Sources/Shared/Tailnet/GatewayPublication.swift \
-        Sources/CLI/TailnetGateway.swift Sources/CLI/TailnetRelay.swift Sources/CLI/llama-launch.swift
+        Sources/Shared/Discovery/ServerInventory.swift Sources/Shared/Tailnet/TailnetValidation.swift Sources/Shared/Tailnet/GatewayPublication.swift \
+        Sources/CLI/Tailnet.swift Sources/CLI/TailnetGateway.swift Sources/CLI/TailnetRelay.swift Sources/CLI/llama-launch.swift
     if [[ ${1:-} != --build-only ]]; then
         /usr/bin/python3 tests/fixture.py "$tmp" /bin/bash tests/shell-launch.sh --fixture "$tmp"
     fi

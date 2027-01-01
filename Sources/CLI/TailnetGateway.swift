@@ -61,7 +61,7 @@ struct GatewayPlan {
             front = Bind(host: "127.0.0.1", port: local)
             directProof = nil
         case "direct" where args.count == 5:
-            guard let ip = TailnetStatus.address(args[1]),
+            guard let ip = TailnetValidation.address(args[1]),
                   let proof = DirectProof(ip: ip, status: status, localAddresses: localAddresses) else {
                 throw LaunchFailure("Direct mode requires TUN enabled and one reported IPv4 and IPv6, both assigned uniquely to the same active utun. Select one of those IPs, or use Serve if available.")
             }

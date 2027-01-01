@@ -14,15 +14,15 @@ case "${1:-}" in
     *)
         xcrun swiftc -target "$target" -D PROBE_TEST -o "$tmp/llama-launch" \
             Sources/Shared/Launch/LaunchCore.swift Sources/Shared/Launch/OwnedChild.swift Sources/Shared/Discovery/ProbeClient.swift \
-            Sources/Shared/Discovery/ServerInventory.swift Sources/Shared/Tailnet/Tailnet.swift Sources/Shared/Tailnet/GatewayPublication.swift \
-            Sources/CLI/TailnetGateway.swift Sources/CLI/TailnetRelay.swift Sources/CLI/llama-launch.swift
+            Sources/Shared/Discovery/ServerInventory.swift Sources/Shared/Tailnet/TailnetValidation.swift Sources/Shared/Tailnet/GatewayPublication.swift \
+            Sources/CLI/Tailnet.swift Sources/CLI/TailnetGateway.swift Sources/CLI/TailnetRelay.swift Sources/CLI/llama-launch.swift
         xcrun swiftc -target "$target" -D PROBE_TEST -o "$tmp/inventory-tests" \
             Sources/Shared/Launch/LaunchCore.swift Sources/Shared/Discovery/{ProbeClient,ServerInventory}.swift tests/Shared/InventoryTests.swift
         ;;
 esac
 xcrun swiftc -target "$target" -D PROBE_TEST -D MENU_TEST -o "$tmp/menu-observability" \
     Sources/Shared/Launch/LaunchCore.swift Sources/Shared/Launch/OwnedChild.swift Sources/Shared/Discovery/ProbeClient.swift \
-    Sources/Shared/Discovery/ServerInventory.swift Sources/Shared/Tailnet/Tailnet.swift Sources/Shared/Tailnet/GatewayPublication.swift \
+    Sources/Shared/Discovery/ServerInventory.swift Sources/Shared/Tailnet/TailnetValidation.swift Sources/Shared/Tailnet/GatewayPublication.swift \
     Sources/Menu/MemoryProtection.swift Sources/Menu/MenuObservation.swift Sources/Menu/llama-menu.swift tests/Menu/MenuObservability.swift -framework Cocoa
 if [[ ${1:-} == --build-only ]]; then exit 0; fi
 profile='(version 1)(allow default)(deny network*)(deny signal)

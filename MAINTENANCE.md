@@ -2,6 +2,11 @@
 
 Keep only the newest five dated entries here; drop the oldest when adding one. Keep ongoing guidance separate. See the [README](README.md) for no-install use and the [guide](docs/guide.md#checks) for checks.
 
+## 2027-01-01 — Offline Swift builds (t_93b914dc)
+
+- Hosted Core checks run 53076015062 on Xcode 16.4 denied the nested sandbox for Swift’s `@TaskLocal` plugin. [Offline checks](docs/guide.md#checks) now finish trusted builds before entering the unchanged fixture sandbox. Hosted rerun pending.
+- Local shell syntax, `git diff --check`, `bash tests/check.sh --offline` and `bash tests/tailnet.sh --bundle-rebuild` passed. Both runs confirmed the sandbox blocked writes to a private sentinel outside fixture scratch.
+
 ## 2026-12-31 — Release reproducibility gate (t_20034ee0)
 
 - [Packaging](docs/release.md) now compares two independently built and verified release manifests before creating the version directory.
@@ -26,11 +31,6 @@ Keep only the newest five dated entries here; drop the oldest when adding one. K
 
 - Added separate main-push CI and an owner-only manual release dry run with a protected, draft-only opt-in. The [release runbook](docs/release.md) covers local replay, the approved MIT license prerequisite, and recovery.
 - Offline fixtures cover the draft gate, mocked API, packaging with fake build tools, encrypted hand-off, and local branch cleanup. Native rehearsal found temporary Swift paths and selector-stub link variation; the build uses stable source paths and reproducible linking, and archives use UTC.
-
-## 2026-12-31 — Advisory pull request policy (t_f224f403)
-
-- PRs to `dev` and `main` check the title and template fields, including on edits. Only same-repository `dev` can target `main`. **PR gate** passes only when **Core checks**, **Rendered checks**, and **PR policy** succeed. See the [branch policy and owner runbook](docs/branch-policy.md).
-- Offline policy tests failed before enforcement and passed afterward (11 tests). The gate's shell step passed 125 combinations of dependency results. Hosted checks and rollout are owner work.
 
 ## Ongoing launch and verification guidance
 

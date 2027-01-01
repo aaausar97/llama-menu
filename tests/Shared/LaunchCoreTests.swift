@@ -478,12 +478,17 @@ struct LaunchCoreTests {
               editorArgs + spec, "GUI editor seed includes existing draft without requiring a main model")
         equal(try LaunchCore.plan(gui, model: name, draft: draft, environment: environment).arguments,
               guiArgs + spec, "GUI launch includes existing draft")
-        let llamaArgs = shared + ["--batch-size", "512"] + cache + ["-fa", "auto"] + templates + ["--metrics"] + idle
+        var cliTail: [String] = cache
+        cliTail.append(contentsOf: ["-fa", "auto"])
+        cliTail.append(contentsOf: templates)
+        cliTail.append("--metrics")
+        cliTail.append(contentsOf: idle)
+        let llamaArgs = shared + ["--batch-size", "512"] + cliTail
         equal(try LaunchCore.plan(.llama, model: name, environment: environment).arguments, base + llamaArgs, "llama default argv")
         equal(try LaunchCore.plan(.llama, model: name, draft: draft, environment: environment).arguments, base + spec + llamaArgs, "llama spec argv")
         let serve = try LaunchCore.plan(.modelsServe, model: name, environment: environment)
         equal(serve.executable, second, "plan resolves the executable")
-        equal(serve.arguments, base + shared + cache + ["-fa", "auto"] + templates + ["--metrics"] + idle, "models serve argv")
+        equal(serve.arguments, base + shared + cliTail, "models serve argv")
 
         var settings = GUISettings(contextSize: 4096, kvCacheType: "f16", useMlock: true,
                                    useHighPrio: true, useFlashAttn: false, sampling: .creative)

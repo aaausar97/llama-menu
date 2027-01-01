@@ -126,8 +126,10 @@ xcrun swiftc -target "$(uname -m)-apple-macosx14.0" -o "$tmp/child-tests" \
 build_probe_fixture "$tmp"
 bash build.sh "$tmp/build"
 echo 'PASS: macOS 14 Cocoa app and launch helper compiled'
+echo 'Building menu test fixture'
 build_menu_fixture "$tmp"
 if [[ ${2:-} == --offline ]]; then
+    echo 'Menu fixture compiled; building gateway, discovery, shell and auth helpers in parallel'
     build_tailnet_fixture --gateway &
     jobs=("$!")
     for script in tests/discovery.sh tests/shell-launch.sh tests/auth-launch.sh; do

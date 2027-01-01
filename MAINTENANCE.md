@@ -2,6 +2,12 @@
 
 Keep only the newest five dated entries here; drop the oldest when adding one. Keep ongoing guidance separate. See the [README](README.md) for no-install use and the [guide](docs/guide.md#checks) for checks.
 
+## 2027-01-01 — Separate build and fixture deadlines (t_02d06364)
+
+- Hosted Core 53104968461 on Xcode 16.4 exited 124 after Cocoa compiled but before helper completion. [Offline checks](docs/guide.md#checks) now give trusted builds and sandboxed execution separate deadlines. Hosted Core and Rendered reruns are pending.
+- An independent `bash tests/tailnet.sh --bundle-rebuild` run with `TMPDIR` set to a physical scratch directory passed both builds, deep strict signature verification on each, stale resource and executable cleanup, and output path refusals.
+- `bash tests/tailnet-watchdog.sh` first caught the shared timeout (124 instead of 0). With scaled deadlines, the slow build now passes, hangs in either phase exit 124 and leave no child running, and failures propagate statuses 17 and 23. `/bin/bash -n` passed for all three changed scripts.
+
 ## 2027-01-01 — Offline Swift builds (t_93b914dc)
 
 - Hosted Core checks run 53076015062 on Xcode 16.4 denied the nested sandbox for Swift’s `@TaskLocal` plugin. [Offline checks](docs/guide.md#checks) now finish trusted builds before entering the unchanged fixture sandbox. Hosted rerun pending.
@@ -26,11 +32,6 @@ Keep only the newest five dated entries here; drop the oldest when adding one. K
 - The app and CLI share exact tailnet address and DNS validation and gateway publication. Tailscale status parsing and subprocess support are CLI inputs; the menu's gateway fixture still compiles the CLI producer to exercise the copy contract.
 - The README shows local CLI inspection; optional HTTPS gateway commands and safety guidance are in the [tailnet guide](docs/tailnet.md).
 - Shell syntax passed for all ten scripts. A scratch `bash build.sh` built both executables and the assembled app passed deep strict signature verification. Discovery, shell, auth, and menu gateway-copy test inputs compiled without running those fixtures.
-
-## 2026-12-31 — Release rehearsal and local branch cleanup (t_85bea099)
-
-- Added separate main-push CI and an owner-only manual release dry run with a protected, draft-only opt-in. The [release runbook](docs/release.md) covers local replay, the approved MIT license prerequisite, and recovery.
-- Offline fixtures cover the draft gate, mocked API, packaging with fake build tools, encrypted hand-off, and local branch cleanup. Native rehearsal found temporary Swift paths and selector-stub link variation; the build uses stable source paths and reproducible linking, and archives use UTC.
 
 ## Ongoing launch and verification guidance
 

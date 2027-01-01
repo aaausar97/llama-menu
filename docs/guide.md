@@ -355,7 +355,11 @@ Click the status icon and verify the dropdown is attached to the icon and no set
 
 ### Pull request CI
 
-The [macOS CI workflow](../.github/workflows/ci.yml) runs only for pull requests targeting `dev` or `main`, including docs-only changes and PR edits. A newer run for the same PR cancels stale runs. **PR gate** is the stable rollup: it runs after **Core checks**, **Rendered checks**, and **PR policy**, and passes only if all three succeeded. It is advisory until the owner enables branch rules. See the [branch policy and owner runbook](branch-policy.md).
+Target `dev` for topic PRs. Use a Conventional Commits title such as `docs(ci): explain the PR gate`. Only this repository’s `dev` branch can open a promotion PR to `main`.
+
+Fill in `Ticket:`, `Tests:`, `UI before:`, `UI after:`, and `Rollback:` in the [PR template](../.github/pull_request_template.md) exactly once each, with each value on the same line as its label. Link before and after evidence for UI changes; otherwise use `N/A` for both UI fields.
+
+The [macOS CI workflow](../.github/workflows/ci.yml) runs only for pull requests targeting `dev` or `main`, including docs-only changes and PR edits. A newer run for the same PR cancels stale runs. **PR gate** is the stable rollup: it runs after **Core checks**, **Rendered checks**, and **PR policy**, and passes only if all three succeeded. It is advisory until the owner enables branch rules.
 
 To dry-run either macOS job independently from the checkout root with Xcode or Command Line Tools already available:
 

@@ -20,7 +20,7 @@ Keep only the newest five dated entries here; drop the oldest when adding one. K
 
 ## 2026-12-31 — CI integration and generated robot icon (t_5bf270f5)
 
-- Integrated the approved `ci` delta while retaining the cleanup’s exact Tailnet validation and CLI sources, README, and MIT license. See the [CI job split and local replay](docs/guide.md#pull-request-ci), [branch policy](docs/branch-policy.md), and [release runbook](docs/release.md).
+- Integrated the approved `ci` delta while retaining the cleanup’s exact Tailnet validation and CLI sources, README, and MIT license. See the [CI job split and local replay](docs/guide.md#pull-request-ci) and [release runbook](docs/release.md).
 - Test-first red: `bash build.sh` built the old template, but `/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' .build/llama-menu.app/Contents/Info.plist` exited 1 because the key was absent.
 - Green: `bash build.sh`, `plutil -lint`, and the same plist lookup passed; `Robot.icns` was present, the old resources were absent, and deep strict signature verification passed. `iconutil -c iconset` yielded all ten expected sizes; pixel inspection found centered artwork with transparent margins on every side. A second icon render and conversion matched byte-for-byte.
 - `bash tests/tailnet.sh --bundle-rebuild` initially failed at `iconutil` under the Mach lookup ban. It passed after allowing only `/usr/bin/iconutil` to read the LaunchServices type database, with the network ban unchanged. Shell syntax passed for the three changed shell scripts. `python3 -B -m unittest discover -s tests` passed all 39 tests, including trace and offline release fixtures.

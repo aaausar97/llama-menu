@@ -3186,7 +3186,8 @@ struct MenuObservability {
         sendKey("\t", code: 48)
         try require(panel.firstResponder is NSButton && panel.firstResponder !== firstQuickControl,
                     "Tab did not continue across quick controls")
-        try require(sameSurface() && table.numberOfRows == 1 && panel.makeFirstResponder(table),
+        try require(wait { table.numberOfRows == 1 && cell(0).map(visible) == true } &&
+                    sameSurface() && panel.makeFirstResponder(table),
                     "primary panel, model table or focus missing")
         guard let originalCell = cell(0) else { throw Failure(message: "initial model row missing") }
         try require(readout.string.components(separatedBy: "\n").first == "Stopped", "idle dropdown showed more than its stopped status")
@@ -3216,7 +3217,8 @@ struct MenuObservability {
 
         let alternate = URL(fileURLWithPath: env["LLAMA_MODELS_DIR"]! + "/alternate.gguf")
         try Data().write(to: alternate)
-        try require(panel.makeFirstResponder(browser) && wait { table.numberOfRows == 2 } &&
+        try require(panel.makeFirstResponder(browser) &&
+                    wait { table.numberOfRows == 2 && cell(1).map(visible) == true } &&
                     sameSurface() && table.selectedRow == 1 && panel.firstResponder === browser,
                     "automatic model discovery lost focus or selection")
         guard let refreshedCell = cell(1) else { throw Failure(message: "model row missing after rescan") }

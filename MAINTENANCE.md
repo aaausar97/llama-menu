@@ -2,6 +2,11 @@
 
 Keep only the newest five dated entries here; drop the oldest when adding one. Keep ongoing guidance separate. See the [README](README.md) for no-install use and the [guide](docs/guide.md#checks) for checks.
 
+## 2026-12-31 — Release reproducibility gate (t_20034ee0)
+
+- [Packaging](docs/release.md) now compares two independently built and verified release manifests before creating the version directory.
+- `python3.14 -B tests/test_release_package.py`: the divergent second app fixture first failed (`ValueError` not raised), then all six offline tests passed, including rejection without output.
+
 ## 2026-12-31 — CI integration and generated robot icon (t_5bf270f5)
 
 - Integrated the approved `ci` delta while retaining the cleanup’s exact Tailnet validation and CLI sources, README, and MIT license. See the [CI job split and local replay](docs/guide.md#pull-request-ci), [branch policy](docs/branch-policy.md), and [release runbook](docs/release.md).
@@ -26,10 +31,6 @@ Keep only the newest five dated entries here; drop the oldest when adding one. K
 
 - PRs to `dev` and `main` check the title and template fields, including on edits. Only same-repository `dev` can target `main`. **PR gate** passes only when **Core checks**, **Rendered checks**, and **PR policy** succeed. See the [branch policy and owner runbook](docs/branch-policy.md).
 - Offline policy tests failed before enforcement and passed afterward (11 tests). The gate's shell step passed 125 combinations of dependency results. Hosted checks and rollout are owner work.
-
-## 2026-12-30 — macOS pull request CI
-
-- Pull requests into `dev` or `main` run **Core checks** and **Rendered checks** separately. The rendered lane includes lifecycle, selection, bind and profile checks; `--profile-ui` runs with `LLAMA_MENU_REFRESH_TRACE=1`. See the [CI dry run and limits](docs/guide.md#pull-request-ci).
 
 ## Ongoing launch and verification guidance
 

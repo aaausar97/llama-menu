@@ -12,7 +12,9 @@ shasum -a 256 -c SHA256SUMS
 
 Use a full lowercase commit SHA already available in the local repo. Packaging ignores worktree edits, rejects local Git archive attribute overrides and builds from that commit's `git archive`. The clean commit must track the approved root MIT `LICENSE` with SHA-256 `5f8268594dbf386a625db79d45c4a959de155c26cd6a3e18dbe7f567df1d84e1` and the exact line `Copyright (c) 2026 Negative Space Holdings`. A missing or different license blocks packaging; an untracked copy doesn't count.
 
-The version directory must not already exist. It contains the binary ZIP (app, CLI, and license), source ZIP (matching commit, including license), `RELEASE-NOTES.md` and `SHA256SUMS`. The build sets both plist versions before signing, then checks the extracted license bytes, app and CLI signatures, and arm64-only architecture. Signatures are ad hoc, not notarized. Git archives use UTC and Swift compiles with stable source paths. For byte-for-byte comparisons use the same macOS (including its built-in emoji font), Xcode, Git, Python and compression toolchain as the original build; verify with two native builds in separate output directories. No install or launch is part of this command.
+The version directory must not already exist. Packaging builds the same SHA and version twice from fresh archives with separate home, temporary and output directories. It creates the version directory only if both builds pass verification and `SHA256SUMS` matches for the normalized signed binary ZIP (app, CLI and license), source ZIP and `RELEASE-NOTES.md`. This check also applies on older Swift toolchains without the optional selector-stub flag.
+
+Each build sets both plist versions before signing, then checks the extracted license bytes, app and CLI signatures, and arm64-only architecture. Signatures are ad hoc, not notarized. Git archives use UTC and Swift compiles with stable source paths. For comparisons across runs use the same macOS (including its built-in emoji font), Xcode, Git, Python and compression toolchain as the original build. No install or launch is part of this command.
 
 ## Owner rollout and dispatch
 

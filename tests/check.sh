@@ -19,7 +19,24 @@ run_bundle_rebuild_fixture() {
     local template="$root/resources/llama-menu.app" snapshot="$2/template.app" out
     /usr/bin/ditto "$template" "$snapshot"
 
-    /bin/bash "$root/build.sh" "$build"
+    # Model an older frontend on the first build; record actual menu arguments on both.
+    printf '%s\n' '#!/bin/bash
+if [[ $OLD_SWIFTC == yes && $* == "swiftc -frontend -help-hidden" ]]; then
+    echo "  -disable-objc-msgsend-selector-stubs-extra"
+    exit 0
+fi
+if [[ $1 == swiftc && " $* " == *" Sources/Menu/llama-menu.swift "* ]]; then
+    printf "%s\n" "$@" >"$TMPDIR/menu-args"
+fi
+exec /usr/bin/xcrun "$@"' >"$tmp/xcrun"
+    chmod +x "$tmp/xcrun"
+    local flag=-disable-objc-msgsend-selector-stubs help
+    PATH="$tmp:$PATH" OLD_SWIFTC=yes /bin/bash "$root/build.sh" "$build"
+    [[ -s "$tmp/menu-args" ]]
+    if grep -Fxq -- "$flag" "$tmp/menu-args"; then
+        echo "unsupported frontend flag passed: $flag" >&2
+        exit 1
+    fi
     [[ -x "$build/llama-launch" && -x "$app/Contents/MacOS/llama-menu" ]]
     local icon
     icon=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$app/Contents/Info.plist")
@@ -29,7 +46,12 @@ run_bundle_rebuild_fixture() {
 
     touch "$app/Contents/Resources/stale-resource"
     cp "$app/Contents/MacOS/llama-menu" "$app/Contents/MacOS/stale-executable"
-    /bin/bash "$root/build.sh" "$build"
+    help=$(xcrun swiftc -frontend -help-hidden)
+    PATH="$tmp:$PATH" OLD_SWIFTC=no /bin/bash "$root/build.sh" "$build"
+    if printf '%s\n' "$help" | grep -Eq "^[[:space:]]*$flag([[:space:]]|$)"; then
+        grep -Fxq -- "$flag" "$tmp/menu-args"
+        echo "PASS: native menu compile retained supported $flag"
+    fi
     [[ ! -e "$app/Contents/Resources/stale-resource" && ! -e "$app/Contents/MacOS/stale-executable" ]]
     /usr/bin/codesign --verify --deep --strict "$app"
     echo 'PASS: rebuild removed stale resource and executable and passed deep strict signature verification'

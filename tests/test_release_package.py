@@ -38,8 +38,9 @@ class PackageTest(unittest.TestCase):
         self.git('commit', '-qm', 'fixture')
         return self.git('rev-parse', 'HEAD')
 
-    def build(self, parent, sha=None, arch='arm64', bad_signature=False):
+    def build(self, parent, sha=None, arch='arm64', bad_signature=False, second_app=b'app'):
         verified = []
+        builds = set()
 
         def tools(args, **kwargs):
             if args[0] == '/bin/bash':
@@ -49,10 +50,14 @@ class PackageTest(unittest.TestCase):
                 self.assertEqual(plistlib.loads(plist), {'CFBundleVersion': '1.1.0',
                                                        'CFBundleShortVersionString': '1.1.0'})
                 out = Path(args[2])
+                paths = {cwd, out, Path(kwargs['env']['HOME']), Path(kwargs['env']['TMPDIR'])}
+                self.assertTrue(builds.isdisjoint(paths))
+                binary = second_app if builds else b'app'
+                builds.update(paths)
                 app = out / 'llama-menu.app/Contents'
                 (app / 'MacOS').mkdir(parents=True)
                 (app / 'Info.plist').write_bytes(plist)
-                (app / 'MacOS/llama-menu').write_bytes(b'app')
+                (app / 'MacOS/llama-menu').write_bytes(binary)
                 (out / 'llama-launch').write_bytes(b'cli')
                 (out / 'llama-launch').chmod(0o755)
             elif args[0] == '/usr/bin/ditto':
@@ -83,7 +88,7 @@ class PackageTest(unittest.TestCase):
               patch.object(self.package.platform, 'machine', return_value='arm64'),
               patch.object(self.package.subprocess, 'run', side_effect=tools)):
             output = self.package.package(self.repo, 'v1.1.0', sha or self.sha, self.repo / parent)
-            self.assertCountEqual(verified, ['llama-menu.app', 'llama-launch'])
+            self.assertCountEqual(verified, ['llama-menu.app', 'llama-launch'] * 2)
             return output
 
     def test_exact_clean_source_embeds_license_and_versions_and_bundle_validates(self):
@@ -129,6 +134,11 @@ class PackageTest(unittest.TestCase):
         (self.repo / '.gitattributes').write_text('LICENSE export-ignore\n')
         with self.assertRaisesRegex(ValueError, 'LICENSE'):
             self.build('output', self.commit())
+
+    def test_divergent_second_app_fails_without_version_directory(self):
+        with self.assertRaisesRegex(ValueError, 'not reproducible'):
+            self.build('output', second_app=b'alt')
+        self.assertFalse((self.repo / 'output/llama-menu-v1.1.0').exists())
 
     def test_non_arm64_fails_without_version_directory(self):
         with self.assertRaisesRegex(ValueError, 'arm64'):

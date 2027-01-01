@@ -132,8 +132,8 @@ def package(repo, version, sha, parent):
         raise FileExistsError(out)
     parent.mkdir(parents=True, exist_ok=True)
     binary, source, note, sums = asset_names(version)
-    with tempfile.TemporaryDirectory(prefix='.release-', dir=parent) as tmp:
-        stage = Path(tmp)
+
+    def build(stage):
         src, built, extracted, home, temp = (stage / p for p in ('src', 'built', 'extracted', 'home', 'tmp'))
         src.mkdir()
         home.mkdir()
@@ -182,6 +182,15 @@ def package(repo, version, sha, parent):
         (stage / note).write_text(notes(version, sha), encoding='utf-8')
         (stage / sums).write_text(''.join(f'{sha256(stage / name)}  {name}\n'
                                           for name in (binary, source, note)), encoding='ascii')
+
+    with (tempfile.TemporaryDirectory(prefix='.release-', dir=parent) as first,
+          tempfile.TemporaryDirectory(prefix='.release-', dir=parent) as second):
+        stage, repeat = Path(first), Path(second)
+        build(stage)
+        build(repeat)
+        # Each manifest hashes the normalized signed ZIP, source ZIP and notes.
+        if (stage / sums).read_bytes() != (repeat / sums).read_bytes():
+            raise ValueError('release builds are not reproducible: SHA256SUMS differ')
         out.mkdir()  # exclusive, including racing callers
         linked = []
         try:
